@@ -44,7 +44,8 @@ export type IssueCode =
 	| 'ambiguous_member'
 	| 'unsupported'
 	| 'configuration'
-	| 'custom_required';
+	| 'custom_required'
+	| 'unconfirmed';
 export interface Issue {
 	field: string;
 	code: IssueCode;
@@ -98,7 +99,8 @@ const codes: IssueCode[] = [
 	'ambiguous_member',
 	'unsupported',
 	'configuration',
-	'custom_required'
+	'custom_required',
+	'unconfirmed'
 ];
 export function object(raw: unknown): Record<string, unknown> {
 	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {

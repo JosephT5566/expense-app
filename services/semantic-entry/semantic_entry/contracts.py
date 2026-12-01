@@ -245,6 +245,7 @@ ISSUE_CODES = (
     "unsupported",
     "configuration",
     "custom_required",
+    "unconfirmed",
 )
 
 

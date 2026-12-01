@@ -44,7 +44,7 @@ def test_receipt_prompt_trust_boundaries_and_rules(mode):
     assert (
         DRAFT_VERSION == RECEIPT_PROMPT_VERSION == "semantic-receipt-v3-custom-shares"
     )
-    assert PROMPT_VERSION == "semantic-entry-v9-custom-shares"
+    assert PROMPT_VERSION == "semantic-entry-v10-split-date"
     assert "nonReceiptImages" not in system_prompt(CONTEXT)
 
 

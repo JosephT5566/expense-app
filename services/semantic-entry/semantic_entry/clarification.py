@@ -10,6 +10,11 @@ from itertools import combinations
 from uuid import NAMESPACE_URL, uuid5
 
 from .contracts import JSON
+from .enrich import (
+    _current_member,
+    _resolved_payer,
+    infer_unit_amount,
+)
 from .normalize import equal_shares, resolve_member, split_shares
 from .same_split import historical_shares
 
@@ -20,11 +25,18 @@ QUESTIONS = {
     "payerId": "這筆支出由誰付款？個人支出只能記錄你自己的付款。",
     "members": "請選擇尚未確認的付款人或分攤成員。",
     "splitMemberIds": "請選擇要一起分攤的成員。",
+    "sharedIntent": "這筆支出由別人付款。這是你們一起的支出嗎？",
+    "amountBasis": "這筆金額是每人還是總額？",
     "categoryId": "這筆支出屬於哪個既有分類？",
     "currency": "目前只支援台幣支出。你能提供實際支付的台幣金額嗎？不能由我換算匯率。",
     "shares": "請確認每人的整數分攤金額。",
 }
 ENTITY_FIELDS = ("payerId", "members", "splitMemberIds", "categoryId")
+SHARED_INTENT_OPTIONS = (
+    ("shared:together", "是，兩人分攤（{name}付款）"),
+    ("shared:more", "還有其他人一起分攤"),
+    ("shared:personal", "不是，這是我的個人支出（個人支出不能記錄別人付款）"),
+)
 
 
 def entity_options(field: str, context: JSON, page: int = 0) -> list[JSON]:
@@ -118,8 +130,46 @@ def split_options(split: JSON, context: JSON) -> list[JSON]:
     return [{**o, "label": o["label"][:80]} for o in options[:4]]
 
 
-def contextual_question(field: str, context: JSON, split: JSON | None = None) -> str:
+def _payer_display_name(context: JSON, extraction: JSON | None = None) -> str:
+    raw = extraction or {}
+    payer = _resolved_payer(raw, context) if raw else None
+    if payer and payer.get("email") != context.get("currentUserEmail"):
+        return payer.get("name") or payer.get("email") or "對方"
+    return "對方"
+
+
+def shared_intent_options(context: JSON, extraction: JSON | None = None) -> list[JSON]:
+    name = _payer_display_name(context, extraction)
+    return [
+        {"id": option_id, "label": label.format(name=name)}
+        for option_id, label in SHARED_INTENT_OPTIONS
+    ]
+
+
+def amount_basis_options(amount: int) -> list[JSON]:
+    return [
+        {"id": "amount-basis:per_person", "label": f"每人 {amount} 元"},
+        {"id": "amount-basis:total", "label": f"總額 {amount} 元"},
+    ]
+
+
+def contextual_question(
+    field: str,
+    context: JSON,
+    split: JSON | None = None,
+    extraction: JSON | None = None,
+) -> str:
     question = QUESTIONS[field]
+    if field == "sharedIntent":
+        name = _payer_display_name(context, extraction)
+        question = f"{name}付了這筆錢。這是你和{name}一起的支出嗎？"
+    if field == "amountBasis":
+        raw = extraction or {}
+        amount = raw.get("unitAmount") or raw.get("amount")
+        if not isinstance(amount, (int, float)) or amount != int(amount):
+            amount = infer_unit_amount("")
+        amount = int(amount) if amount else 0
+        question = f"{amount} 元是每人還是總額？"
     if field == "date":
         baseline = context.get("referenceDate", context.get("today"))
         if baseline:
@@ -149,6 +199,7 @@ def make_question(
     *,
     turn: int | None = None,
     split: JSON | None = None,
+    extraction: JSON | None = None,
 ) -> JSON:
     index = len(request.get("history", [])) if turn is None else turn
     page = 0
@@ -167,14 +218,29 @@ def make_question(
                 )
         if identifier == f"category-page:{page + 1}":
             page += 1
+    if field == "amountBasis":
+        raw = extraction or {}
+        basis_amount = raw.get("unitAmount") or raw.get("amount")
+        basis_amount = (
+            int(basis_amount)
+            if isinstance(basis_amount, (int, float))
+            and basis_amount == int(basis_amount)
+            else 0
+        )
+    else:
+        basis_amount = 0
     options = (
         entity_options(field, context, page)
         if field in ENTITY_FIELDS
         else split_options(split, context)
         if field == "shares" and split
+        else shared_intent_options(context, extraction)
+        if field == "sharedIntent"
+        else amount_basis_options(basis_amount)
+        if field == "amountBasis"
         else []
     )
-    question = contextual_question(field, context, split)
+    question = contextual_question(field, context, split, extraction)
     if field == "categoryId" and page:
         question += f"（第 {page + 1} 頁）"
     if options:
@@ -225,7 +291,8 @@ def clarification_result(
             (
                 i
                 for i in issues
-                if i["field"] in ("payerId", "members", "splitMemberIds")
+                if i["field"]
+                in ("sharedIntent", "payerId", "members", "splitMemberIds")
             ),
             issues[0],
         )
@@ -247,6 +314,7 @@ def clarification_result(
                 request,
                 context or {},
                 split=validation.get("splitContext"),
+                extraction=validation.get("extraction"),
             ),
         }
     return {"status": "rejected", "requestId": request["requestId"], "issues": issues}
@@ -293,7 +361,7 @@ def apply_answers(
         structured = "optionId" in turn
         matched = False
         candidates: list[tuple[str, JSON | None]] = [
-            (field, None) for field in ENTITY_FIELDS
+            (field, None) for field in (*ENTITY_FIELDS, "sharedIntent", "amountBasis")
         ]
         original_split = split_context(result, context, turn["question"])
         if historical is not None:
@@ -325,7 +393,9 @@ def apply_answers(
                         )
                     )
         for field, split in candidates:
-            expected = make_question(field, request, context, turn=index, split=split)
+            expected = make_question(
+                field, request, context, turn=index, split=split, extraction=result
+            )
             if expected["question"] != turn["question"]:
                 continue
             if structured:
@@ -350,7 +420,49 @@ def apply_answers(
                 if chosen is None:
                     continue
             matched = True
-            if field == "categoryId":
+            if field == "sharedIntent":
+                if chosen["id"] == "shared:together":
+                    result["sharedIntentConfirmed"] = "together"
+                    result["scope"] = "household"
+                    result["hasSharedIntent"] = True
+                    caller = _current_member(context)
+                    payer = _resolved_payer(result, context)
+                    if caller and payer:
+                        result["splitMemberIds"] = [caller["id"], payer["id"]]
+                        result["participantCount"] = 2
+                elif chosen["id"] == "shared:more":
+                    result["sharedIntentConfirmed"] = "more"
+                    result["scope"] = "household"
+                    result["hasSharedIntent"] = True
+                    payer = _resolved_payer(result, context)
+                    if payer and not result.get("splitMemberIds"):
+                        result["splitMemberIds"] = [payer["id"]]
+                elif chosen["id"] == "shared:personal":
+                    result["sharedIntentConfirmed"] = "personal"
+                    result["scope"] = "personal"
+                    result["hasSharedIntent"] = False
+                    result["splitMemberIds"] = None
+            elif field == "amountBasis":
+                amount = result.get("unitAmount") or result.get("amount")
+                if chosen["id"] == "amount-basis:per_person":
+                    result["amountBasis"] = "per_person"
+                    result["amountBasisConfirmed"] = "per_person"
+                    if (
+                        isinstance(amount, (int, float))
+                        and amount == int(amount)
+                        and amount > 0
+                    ):
+                        result["unitAmount"] = int(amount)
+                else:
+                    result["amountBasis"] = "total"
+                    result["amountBasisConfirmed"] = "total"
+                    if (
+                        isinstance(amount, (int, float))
+                        and amount == int(amount)
+                        and amount > 0
+                    ):
+                        result["amount"] = int(amount)
+            elif field == "categoryId":
                 result["categoryId"] = (
                     None if chosen["id"].startswith("category-page:") else chosen["id"]
                 )

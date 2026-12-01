@@ -30,9 +30,29 @@ def parse_extraction(raw: Any) -> JSON:
             "categoryId",
             "unsupportedReason",
         ],
-        ["shares", "splitDifference", "splitRatio"],
+        [
+            "shares",
+            "splitDifference",
+            "splitRatio",
+            "amountBasis",
+            "unitAmount",
+            "participantCount",
+            "sharedIntentConfirmed",
+            "amountBasisConfirmed",
+        ],
     )
     validate_split_fields(r)
+    basis = r.get("amountBasis")
+    if basis not in (None, "total", "per_person"):
+        raise ValueError("Invalid amount basis")
+    for key in ("unitAmount", "participantCount"):
+        value = r.get(key)
+        if value is not None and type(value) not in (int, float):
+            raise ValueError("Invalid amount basis")
+    if r.get("sharedIntentConfirmed") not in (None, "together", "more", "personal"):
+        raise ValueError("Invalid shared intent")
+    if r.get("amountBasisConfirmed") not in (None, "total", "per_person"):
+        raise ValueError("Invalid amount basis")
     for key in ("note", "currency", "payerId", "categoryId", "unsupportedReason"):
         if r[key] is not None and not isinstance(r[key], str):
             raise ValueError("Invalid extraction")
@@ -97,6 +117,9 @@ def valid_date(value: str) -> bool:
 def normalize_extraction(raw: Any, ctx: JSON) -> JSON:
     try:
         r = parse_extraction(raw)
+        from .enrich import apply_amount_basis
+
+        amount_basis_resolved = apply_amount_basis(r)
     except (ValueError, TypeError):
         return {
             "status": "rejected",
@@ -109,10 +132,11 @@ def normalize_extraction(raw: Any, ctx: JSON) -> JSON:
 
     if not r["note"] or not trim(r["note"]):
         issue("note", "missing")
-    if r["amount"] is None:
-        issue("amount", "missing")
-    elif not safe_integer(r["amount"], 1) or r["amount"] > MAX_EXPENSE_AMOUNT:
-        issue("amount", "invalid")
+    if amount_basis_resolved:
+        if r["amount"] is None:
+            issue("amount", "missing")
+        elif not safe_integer(r["amount"], 1) or r["amount"] > MAX_EXPENSE_AMOUNT:
+            issue("amount", "invalid")
     if r["currency"] not in (None, "TWD"):
         issue("currency", "unsupported")
     if r["unsupportedReason"] not in (None, "unequal_split", "custom_split"):
@@ -145,14 +169,25 @@ def normalize_extraction(raw: Any, ctx: JSON) -> JSON:
     split_context: JSON | None = None
     if scope == "personal":
         if payer and payer["email"] != ctx["currentUserEmail"]:
-            issue("payerId", "unsupported")
+            if r.get("sharedIntentConfirmed") == "personal":
+                issue("intent", "unsupported")
+            else:
+                issue("sharedIntent", "unconfirmed")
         if r["hasSharedIntent"] or r["splitMemberIds"] is not None:
             issue("splitMemberIds", "unsupported")
         shares[ctx["currentUserEmail"]] = r["amount"] if r["amount"] is not None else 0
     else:
         ids = r["splitMemberIds"]
         if not ids or len(ids) < 2:
-            issue("splitMemberIds", "ambiguous_member")
+            if (
+                not ids
+                and payer
+                and payer["email"] != ctx["currentUserEmail"]
+                and r.get("sharedIntentConfirmed") not in ("together", "more")
+            ):
+                issue("sharedIntent", "unconfirmed")
+            else:
+                issue("splitMemberIds", "ambiguous_member")
         elif len(set(ids)) != len(ids):
             issue("splitMemberIds", "invalid")
         else:
@@ -193,6 +228,8 @@ def normalize_extraction(raw: Any, ctx: JSON) -> JSON:
         else:
             assert custom is not None
             shares = custom
+    if not amount_basis_resolved:
+        issue("amountBasis", "unconfirmed")
     category = r["categoryId"]
     if not ctx["categories"]:
         issue("categoryId", "configuration")

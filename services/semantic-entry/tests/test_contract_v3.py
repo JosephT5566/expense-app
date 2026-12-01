@@ -10,6 +10,7 @@ from conftest import REQUEST, REQUEST_ID, ROW
 from semantic_entry.contracts import (
     DRAFT_CODES,
     DRAFT_FIELDS,
+    issues_v3,
     load_json_v3,
     parse_draft_v3,
     parse_request,
@@ -457,6 +458,17 @@ def vectors():
         question="金額？",
         issues=[{"field": "amount", "code": "missing"}],
     )
+    for field in ("sharedIntent", "amountBasis"):
+        for status in ("needs_input", "rejected"):
+            for code in ("unconfirmed", "invented"):
+                body = {
+                    "status": status,
+                    "requestId": REQUEST_ID,
+                    "issues": [{"field": field, "code": code}],
+                }
+                if status == "needs_input":
+                    body["question"] = "請確認"
+                add(f"{status}-{field}-{code}", "response", body, code == "invented")
     option_needs = {
         **needs,
         "questionId": REQUEST_ID,
@@ -765,3 +777,13 @@ def test_conversation_timestamp_preserved_but_excluded_from_hash(body):
         parsed = parse_request_v3({**body, "conversationStartedAt": timestamp})
         assert parsed["conversationStartedAt"] == timestamp
         assert input_hash_v4(parsed, images) == input_hash_v4(body, images)
+
+
+@pytest.mark.parametrize("field", ["sharedIntent", "amountBasis"])
+def test_unconfirmed_issue_code(field):
+    issues = [{"field": field, "code": "unconfirmed"}]
+    assert issues_v3(issues) == issues
+    assert issues_v3(issues, False) == issues
+    for extended in (False, True):
+        with pytest.raises(ValueError, match="Invalid issue"):
+            issues_v3([{"field": field, "code": "invented"}], extended)
