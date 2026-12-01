@@ -10,6 +10,7 @@ from langsmith import tracing_context
 
 from .clarification import apply_answers, clarification_result, historical_confirmed
 from .contracts import JSON, parse_request
+from .enrich import enrich_extraction
 from .errors import SemanticError, error_details, log_failure
 from .history_tool import HistoryTool, references_history
 from .images import ImageStore
@@ -361,6 +362,9 @@ async def invoke(
         raw, trusted, custom = apply_answers(
             raw, request, state["context"], historical=historical
         )
+        raw = enrich_extraction(
+            raw, request["text"], state["context"], request.get("history")
+        )
         validation: JSON = (
             normalize_extraction(raw, state["context"])
             if trusted
@@ -369,6 +373,8 @@ async def invoke(
                 "issues": [{"field": "history", "code": "invalid"}],
             }
         )
+        if isinstance(validation, dict):
+            validation["extraction"] = raw
         if using_history and trusted:
             for issue in validation.get("issues", []):
                 if issue["field"] == "shares" and issue["code"] == "invalid":

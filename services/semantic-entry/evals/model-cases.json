@@ -407,12 +407,21 @@
 			]
 		},
 		"expected": {
-			"status": "rejected",
-			"issues": [
-				{
-					"field": "date",
-					"code": "invalid"
-				}
+			"status": "valid",
+			"fields": {
+				"amount": 100,
+				"currency": "TWD",
+				"scope": "personal",
+				"category_id": "00000001-1111-4111-8111-111111111111",
+				"payer_email": "a@example.test",
+				"shares_json": {
+					"a@example.test": 100
+				},
+				"ts": "2026-10-14T16:00:00.000Z",
+				"is_settled": true
+			},
+			"noteContains": [
+				"午餐"
 			]
 		}
 	},

@@ -1002,8 +1002,8 @@
 			"status": "rejected",
 			"issues": [
 				{
-					"field": "payerId",
-					"code": "unsupported"
+					"field": "sharedIntent",
+					"code": "unconfirmed"
 				}
 			]
 		}
