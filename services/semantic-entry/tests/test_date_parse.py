@@ -85,3 +85,22 @@ def test_uncertain_withdrawal_that_mentions_yesterday_still_needs_clarification(
     parsed = parse_expense_date("撤回昨天，日期不確定", "2026-03-01")
     assert parsed["status"] == "needs_clarification"
     assert parsed["value"] is None
+
+
+def test_uncertain_withdrawal_month_day_needs_clarification():
+    parsed = parse_expense_date("撤回11/24，日期不確定", "2026-11-26")
+    assert parsed["status"] == "needs_clarification"
+    assert parsed["value"] is None
+
+
+def test_withdrawn_date_allows_concrete_replacement():
+    for text in (
+        "撤回11/24，日期不確定，改成11/25",
+        "撤回11/24改成11/25，日期不確定",
+        "撤回11/24，日期不確定，2026-11-25",
+    ):
+        assert parse_expense_date(text, "2026-11-26") == {
+            "status": "resolved",
+            "kind": "absolute",
+            "value": "2026-11-25",
+        }

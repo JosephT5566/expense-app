@@ -10,7 +10,7 @@ from conftest import CONTEXT, RAW, REQUEST, REQUEST_ID, ROW
 from fakes_images import FakeImageStore
 from test_contract_v3 import JSON_INVALID, export_v3
 
-from semantic_entry.contracts import parse_request
+from semantic_entry.contracts import parse_request, parse_response_v3
 from semantic_entry.errors import SemanticError
 from semantic_entry.graph import Dependencies, input_hash
 from semantic_entry.images import issue_read_urls, parse_upload_request
@@ -142,6 +142,16 @@ async def main():
         Mock(return_value=adapter), extract, stream_entry=stream_extract
     )
     responses = []
+    for field in ("sharedIntent", "amountBasis"):
+        for status in ("needs_input", "rejected"):
+            body = {
+                "status": status,
+                "requestId": REQUEST_ID,
+                "issues": [{"field": field, "code": "unconfirmed"}],
+            }
+            if status == "needs_input":
+                body["question"] = "請確認"
+            responses.append({"kind": "response", "body": parse_response_v3(body)})
     streams = []
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=create_app(deps)), base_url="http://localhost"

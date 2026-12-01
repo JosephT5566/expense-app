@@ -60,16 +60,18 @@ async def run(deps, adapter, raw, text, context, history=None, reference=None):
 def test_explicit_personal_does_not_match_unit_price():
     assert is_explicit_personal("乙付我的個人午餐851") is True
     assert is_explicit_personal("一個人2480，派大付錢") is False
+    assert is_explicit_personal("兩個人都有參加，一個人2480") is False
     assert is_explicit_personal("只有我一個人2480") is True
 
 
-def test_schema_amount_basis_computes_total():
+@pytest.mark.parametrize("unit,count", [(2480, 2), (2480.0, 2.0)])
+def test_schema_amount_basis_computes_total(unit, count):
     raw = {
         **RAW,
         "amount": 2480,
         "amountBasis": "per_person",
-        "unitAmount": 2480,
-        "participantCount": 2,
+        "unitAmount": unit,
+        "participantCount": count,
         "scope": "household",
         "hasSharedIntent": True,
         "splitMemberIds": ["a", "b"],
@@ -410,3 +412,91 @@ def test_approved_copy_template():
     )
     assert basis["question"].startswith("2480 元是每人還是總額？")
     assert [o["label"] for o in basis["options"]] == ["每人 2480 元", "總額 2480 元"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "patch,text",
+    [
+        (
+            {
+                "amount": 6000000000,
+                "unitAmount": 6000000000,
+                "participantCount": 2,
+                "scope": "household",
+                "hasSharedIntent": True,
+                "splitMemberIds": ["a", "b"],
+                "payerId": "b",
+            },
+            "每人6000000000，乙付錢",
+        ),
+        ({"amount": 2480, "unitAmount": 2480}, "一張2480"),
+        ({"amount": 2480, "unitAmount": 2.5, "participantCount": 2}, "票價不確定"),
+        ({"amount": None, "unitAmount": None, "participantCount": 2}, "票價不確定"),
+        ({"amount": 2480, "unitAmount": 2480, "amountBasis": None}, "票價2480"),
+    ],
+)
+async def test_unresolved_unit_total_asks_amount_basis_without_write(
+    setup, patch, text
+):
+    deps, adapter = setup
+    raw = {**RAW, "amountBasis": "per_person", **patch}
+    enriched = enrich_extraction(raw, text, CONTEXT)
+    assert enriched["amount"] is None
+    validation = normalize_extraction(enriched, CONTEXT)
+    assert validation["status"] == "rejected"
+    assert {"field": "amountBasis", "code": "unconfirmed"} in validation["issues"]
+    result, adapter = await run(deps, adapter, raw, text, CONTEXT)
+    assert result["status"] == "needs_input"
+    assert result["issues"][0] == {"field": "amountBasis", "code": "unconfirmed"}
+    assert [o["id"] for o in result["options"]] == [
+        "amount-basis:per_person",
+        "amount-basis:total",
+    ]
+    adapter.persist_expense.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_model_household_members_do_not_override_explicit_personal(setup):
+    deps, adapter = setup
+    raw = {
+        **RAW,
+        "scope": "household",
+        "hasSharedIntent": True,
+        "splitMemberIds": ["a", "b"],
+        "payerId": "b",
+    }
+    first, adapter = await run(deps, adapter, raw, "乙付我的個人午餐851", CONTEXT)
+    assert first["status"] == "needs_input"
+    assert first["issues"][0] == {"field": "sharedIntent", "code": "unconfirmed"}
+    adapter.persist_expense.assert_not_awaited()
+    option = next(o for o in first["options"] if o["id"] == "shared:personal")
+    history = [
+        {
+            "question": first["question"],
+            "answer": option["label"],
+            "questionId": first["questionId"],
+            "optionId": option["id"],
+        }
+    ]
+    second, adapter = await run(
+        deps, adapter, raw, "乙付我的個人午餐851", CONTEXT, history=history
+    )
+    assert second["status"] == "rejected"
+    adapter.persist_expense.assert_not_awaited()
+
+
+def test_confirmed_shared_intent_can_override_personal_text():
+    raw = {
+        **RAW,
+        "scope": "household",
+        "hasSharedIntent": True,
+        "splitMemberIds": ["a", "b"],
+        "payerId": "b",
+        "sharedIntentConfirmed": "together",
+    }
+    result = normalize_extraction(
+        enrich_extraction(raw, "乙付我的個人午餐851", CONTEXT), CONTEXT
+    )
+    assert result["status"] == "valid"
+    assert result["expense"]["scope"] == "household"

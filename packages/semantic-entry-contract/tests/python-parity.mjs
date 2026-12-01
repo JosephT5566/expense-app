@@ -37,6 +37,17 @@ for (const item of cases.requests) {
 	}
 }
 for (const item of cases.responses) {
+	if (item.body.issues?.some((issue) => issue.code === 'unconfirmed')) {
+		assert.deepEqual(parseResponseV3(item.body), item.body);
+		for (const parse of [parseResponse, parseResponseV3]) {
+			assert.throws(() =>
+				parse({
+					...item.body,
+					issues: item.body.issues.map((issue) => ({ ...issue, code: 'invented' }))
+				})
+			);
+		}
+	}
 	const parsed =
 		item.kind === 'response' ? parseResponse(item.body) : parseStatusResponse(item.body);
 	assert.deepEqual(parsed, item.body);

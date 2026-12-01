@@ -83,8 +83,8 @@ def parse_expense_date(
     if not text or not text.strip():
         return {"status": "absent", "kind": None, "value": None}
     if DATE_UNCERTAIN.search(text):
-        # A withdrawal that still mentions 昨天/前天 is not itself a new date.
-        # Only a concrete replacement (full or month-day) should be parsed.
+        # Remove withdrawn date clauses before looking for a replacement.
+        text = re.sub(r"撤回[^，,。；;\n]*?(?=改成|改為|[，,。；;\n]|$)", "", text)
         if (
             not FULL_DATE.search(text)
             and not MONTH_DAY_CN.search(text)

@@ -12,7 +12,9 @@ from .normalize import MAX_EXPENSE_AMOUNT, resolve_member, safe_integer
 JSON = dict[str, Any]
 
 # 「一個人2480」contains the substring 個人; do not treat that as personal scope.
-EXPLICIT_PERSONAL = re.compile(r"我的個人|個人支出|只有我一個人|(?<!一)個人(?!\s*\d)")
+EXPLICIT_PERSONAL = re.compile(
+    r"我的個人|個人支出|只有我一個人|(?<![一二兩三四五六七八九十0-9])個人(?!\s*\d)"
+)
 UNIT_PRICE = re.compile(r"(?:一個人|每人|一位|一張)\s*([0-9]{1,10})")
 
 
@@ -45,14 +47,15 @@ def _resolved_payer(raw: JSON, context: JSON) -> JSON | None:
     return member
 
 
-def apply_amount_basis(raw: JSON) -> None:
+def apply_amount_basis(raw: JSON) -> bool:
+    """Return whether the amount can be treated as a total."""
     basis = raw.get("amountBasis")
     unit = raw.get("unitAmount")
     if basis == "per_person":
-        if not safe_integer(unit, 1):
+        if unit is None:
             unit = raw.get("amount") if safe_integer(raw.get("amount"), 1) else None
-            if isinstance(unit, int) and safe_integer(unit, 1):
-                raw["unitAmount"] = unit
+        if unit is not None and safe_integer(unit, 1):
+            raw["unitAmount"] = int(unit)
         count = raw.get("participantCount")
         if not safe_integer(count, 1):
             ids = raw.get("splitMemberIds")
@@ -60,16 +63,23 @@ def apply_amount_basis(raw: JSON) -> None:
                 count = len(ids)
                 raw["participantCount"] = count
         if (
-            isinstance(unit, int)
-            and isinstance(count, int)
+            unit is not None
+            and count is not None
             and safe_integer(unit, 1)
             and safe_integer(count, 1)
         ):
-            total = unit * count
+            total = int(unit) * int(count)
             if total <= MAX_EXPENSE_AMOUNT:
                 raw["amount"] = total
-    elif basis == "total" and safe_integer(raw.get("amount"), 1):
+                return True
+        raw["amount"] = None
+        return False
+    if basis != "total" and unit is not None:
+        raw["amount"] = None
+        return False
+    if basis == "total" and safe_integer(raw.get("amount"), 1):
         raw["amount"] = int(raw["amount"])
+    return True
 
 
 def apply_two_person_default(raw: JSON, text: str, context: JSON) -> None:
@@ -102,14 +112,23 @@ def apply_two_person_default(raw: JSON, text: str, context: JSON) -> None:
 
 def apply_unconfirmed_shared_intent(raw: JSON, text: str, context: JSON) -> None:
     """When a non-self payer is named but participants cannot be defaulted."""
+    payer = _resolved_payer(raw, context)
+    if payer is None or payer.get("email") == context.get("currentUserEmail"):
+        return
+    if is_explicit_personal(text) and raw.get("sharedIntentConfirmed") not in (
+        "together",
+        "more",
+    ):
+        raw["payerId"] = payer["id"]
+        raw["scope"] = "personal"
+        raw["hasSharedIntent"] = False
+        raw["splitMemberIds"] = None
+        return
     if (
         raw.get("scope") == "household"
         and isinstance(raw.get("splitMemberIds"), list)
         and len(raw["splitMemberIds"]) >= 2
     ):
-        return
-    payer = _resolved_payer(raw, context)
-    if payer is None or payer.get("email") == context.get("currentUserEmail"):
         return
     raw["payerId"] = payer["id"]
     if is_explicit_personal(text) or (raw.get("sharedIntentConfirmed") == "personal"):
