@@ -140,9 +140,18 @@ SSE 每 frame 使用 `event` 與 JSON `data`：
 
 - `analysis_delta`：`{requestId,seq,text}`，seq 從 0 連續遞增，累積最多 200 Unicode code points；
   僅為使用者摘要，不是 provider thought 或寫入判準。目前圖片／草稿 graph 不產生這類片段，純文字可產生。
+- `analysis_correction`：`{requestId,text}`，完整更正文本，1–200 Unicode code points，
+  有獨立預算，不計入 `analysis_delta` 的累積上限。同一請求最多一次，必須在 `persisting` / `result` 前。
+  只有純文字驗證重試執行後，新的 analysis 非空且與已串流的原文不同時才送出。
+  保留原「Gemini 分析」，下方追加「更正」區塊。非串流 JSON 不新增欄位。
 - `persisting`：`{status:"persisting",requestId}`，在 RPC 前送出。
 - `result`：完整 v3 回應；草稿、補問、拒絕、回放可直接終結而沒有 persisting。
 - `error`：`{error:{code,uncertain}}`；串流接受後的錯誤仍為 HTTP 200，接受前使用 HTTP JSON 錯誤。
+
+前端以可選 `analysisCorrection` 儲存更正，與原 `analysis` 分開；進行中與歷史對話重載時保留兩段。
+此顯示欄位不進入請求 history 或 fingerprint；沒有此欄位的舊記錄仍有效。
+
+**部署要求：舊前端無法解析 `analysis_correction`，前後端必須一起部署。**
 
 開始 RPC 後斷線不取消已接受的 in-process task，但仍受 deadline 與程序生命週期限制；
 這不是 durable background execution。逾時可能回 `persist_uncertain`，需查詢／同 payload 重試。

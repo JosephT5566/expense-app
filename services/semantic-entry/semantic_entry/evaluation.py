@@ -16,6 +16,7 @@ from typing import Any
 
 from .contracts import JSON, parse_request
 from .drafts import expense_from_draft, normalize_draft, parse_raw_extraction
+from .enrich import enrich_extraction
 from .graph import conversation_payload
 from .normalize import normalize_extraction
 from .prompt import PROMPT_VERSION, RECEIPT_PROMPT_VERSION
@@ -228,7 +229,14 @@ async def run_evaluation(
                     paid_calls += 1
                     extracted = await provider(payload, case["context"])
                     raw = extracted["raw"]
-                result = normalize_extraction(raw, case["context"])
+                enriched = (
+                    enrich_extraction(
+                        raw, case["text"], case["context"], case.get("history")
+                    )
+                    if isinstance(raw, dict)
+                    else raw
+                )
+                result = normalize_extraction(enriched, case["context"])
             except Exception:
                 error = "provider_error"
                 raw = None

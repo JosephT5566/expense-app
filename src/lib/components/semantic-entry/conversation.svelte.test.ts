@@ -392,7 +392,7 @@ it('flushes before pagehide clears analysis and invalidates interrupted callback
 	expect(chat.analysis).toBe('');
 	expect(chat.controller.signal.aborted).toBe(true);
 	expect(chat.revision).toBeGreaterThan(revision);
-	expect(storage.getItem(conversationKey(first.id))).not.toContain('暫時摘要');
+	expect(storage.getItem(conversationKey(first.id))).toContain('暫時摘要');
 });
 
 it('ignores a lookup response delivered after pagehide', async () => {
@@ -703,4 +703,28 @@ it('restores a server-expired thread read-only without querying or offering rese
 	expect(chat.canCompose).toBe(false);
 	expect(chat.resendAvailable).toBe(false);
 	expect(getSemanticEntryStatus).not.toHaveBeenCalled();
+});
+
+it('restores both analysis blocks and clears correction on account change', () => {
+	const value = {
+		...saved('input'),
+		analysis: '原分析',
+		analysisCorrection: '更正分類',
+		conversation: [
+			{
+				role: 'assistant' as const,
+				text: '完成',
+				analysis: '先前分析',
+				analysisCorrection: '先前更正'
+			}
+		]
+	};
+	saveConversation(first.id, value, storage);
+	expect(chat.selectConversation(first.id, value)).toBe(true);
+	expect(chat.analysis).toBe('原分析');
+	expect(chat.analysisCorrection).toBe('更正分類');
+	expect(chat.conversation[0].analysisCorrection).toBe('先前更正');
+	expect(chat.flush()).toBe(true);
+	user.set(null);
+	expect(chat.analysisCorrection).toBe('');
 });

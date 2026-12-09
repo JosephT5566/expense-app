@@ -162,6 +162,7 @@
 			});
 		}
 		chat.analysis = '';
+		chat.analysisCorrection = '';
 		chat.text = '';
 		chat.attempt = null;
 		chat.phase = 'drafts';
@@ -200,6 +201,7 @@
 		const content = [
 			chat.conversation.length,
 			chat.analysis,
+			chat.analysisCorrection,
 			chat.phase,
 			chat.question,
 			chat.message,
@@ -550,6 +552,7 @@
 			chat.reply = '';
 			chat.message = '';
 			chat.analysis = '';
+			chat.analysisCorrection = '';
 			chat.phase = 'input';
 		}
 		if (owner === chat.accountId && !chat.pendingItems.length) {
@@ -574,6 +577,7 @@
 		chat.lookupErrors.delete(id);
 		if (chat.phase === 'uncertain' && chat.focusedId === id) {
 			chat.analysis = '';
+			chat.analysisCorrection = '';
 		}
 		try {
 			const completed = await getSemanticEntryStatus(id, lookupController.signal);
@@ -763,6 +767,7 @@
 		const failedOption = failedReply ? chat.selectedOption : '';
 		chat.focusedId = null;
 		chat.analysis = '';
+		chat.analysisCorrection = '';
 		if (failedReply) {
 			chat.conversation = chat.conversation.slice(0, -2);
 		} else {
@@ -833,6 +838,7 @@
 				role: 'assistant',
 				text: chat.message,
 				analysis: chat.analysis,
+				...(chat.analysisCorrection ? { analysisCorrection: chat.analysisCorrection } : {}),
 				requestId: chat.lastRequestId ?? undefined,
 				expenses: result.expenses
 			});
@@ -845,6 +851,7 @@
 			chat.reply = '';
 			chat.text = '';
 			chat.analysis = '';
+			chat.analysisCorrection = '';
 			chat.message = '';
 			chat.phase = 'input';
 		} else {
@@ -1010,6 +1017,7 @@
 		chat.seenPersisting = false;
 		chat.recovering = retry;
 		chat.analysis = '';
+		chat.analysisCorrection = '';
 		chat.message = '';
 		followLatest = true;
 		try {
@@ -1025,6 +1033,11 @@
 				(delta) => {
 					if (stillCurrent(version, owner)) {
 						chat.analysis += delta.text;
+					}
+				},
+				(correction) => {
+					if (stillCurrent(version, owner)) {
+						chat.analysisCorrection = correction.text;
 					}
 				}
 			);
@@ -1047,6 +1060,7 @@
 					chat.focusedId = null;
 					chat.attempt = null;
 					chat.analysis = '';
+					chat.analysisCorrection = '';
 					chat.phase = 'input';
 					chat.conversation.push({
 						role: 'assistant',
@@ -1093,12 +1107,17 @@
 						...(result.status === 'needs_input' ? [result.question] : []),
 						...result.issues.map(generalIssueText)
 					].join('、'),
-					analysis: chat.analysis
+					analysis: chat.analysis,
+					...(chat.analysisCorrection
+						? { analysisCorrection: chat.analysisCorrection }
+						: {})
 				});
 				chat.analysis = '';
+				chat.analysisCorrection = '';
 				chat.phase = 'drafts';
 			}
 			chat.analysis = '';
+			chat.analysisCorrection = '';
 			clearPending(owner);
 			chat.focusedId = null;
 			chat.attempt = null;
@@ -1125,6 +1144,7 @@
 					chat.message = '結果待確認，請查詢結果或重試同一請求。';
 					editingDrafts = false;
 					chat.analysis = '';
+					chat.analysisCorrection = '';
 					return;
 				}
 				// Q8: drop the drafts block so the same batch cannot be resent under a new id;
@@ -1145,6 +1165,7 @@
 				chat.draftRejected = false;
 				chat.retainedCommit = null;
 				chat.analysis = '';
+				chat.analysisCorrection = '';
 				openTray(request.requestId);
 			} else {
 				chat.conversation.push({
@@ -1161,6 +1182,7 @@
 				}
 				chat.phase = 'drafts';
 				chat.analysis = '';
+				chat.analysisCorrection = '';
 			}
 		}
 	}
@@ -1333,7 +1355,8 @@
 							optionId: chat.selectedOption
 						}
 					: {}),
-				analysis: chat.phase === 'needs_input' ? chat.analysis : ''
+				analysis: chat.phase === 'needs_input' ? chat.analysis : '',
+				...(chat.analysisCorrection ? { analysisCorrection: chat.analysisCorrection } : {})
 			});
 		}
 		chat.conversation.push({
@@ -1359,6 +1382,7 @@
 		chat.seenPersisting = false;
 		chat.recovering = !!retryId;
 		chat.analysis = '';
+		chat.analysisCorrection = '';
 		chat.message = '';
 		chat.issues = [];
 		try {
@@ -1425,6 +1449,11 @@
 					(delta) => {
 						if (stillCurrent(version, owner)) {
 							chat.analysis += delta.text;
+						}
+					},
+					(correction) => {
+						if (stillCurrent(version, owner)) {
+							chat.analysisCorrection = correction.text;
 						}
 					}
 				);
@@ -1661,6 +1690,12 @@
 								{entry.analysis}
 							</p>
 						{/if}
+						{#if entry.analysisCorrection}
+							<p class="text-muted-foreground text-xs">更正</p>
+							<p class="whitespace-pre-wrap break-words">
+								{entry.analysisCorrection}
+							</p>
+						{/if}
 						{#if (entry.imagePaths || entry.imageCount) && !entry.imageIds}<div
 								class="mb-2 flex gap-2"
 							>
@@ -1726,6 +1761,12 @@
 							<p aria-label="Gemini 分析摘要" class="whitespace-pre-wrap break-words">
 								{chat.analysis}
 							</p>
+						</div>
+					{/if}
+					{#if chat.analysisCorrection}
+						<div class="space-y-1">
+							<p class="text-muted-foreground text-xs">更正</p>
+							<p class="whitespace-pre-wrap break-words">{chat.analysisCorrection}</p>
 						</div>
 					{/if}
 					{#if chat.phase === 'needs_input'}

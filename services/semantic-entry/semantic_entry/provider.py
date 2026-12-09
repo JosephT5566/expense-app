@@ -123,6 +123,7 @@ class Provider:
         thoughts = usage.get("thoughtsTokenCount", 0)
         return {
             "raw": envelope["extraction"],
+            "analysis": envelope["analysis"],
             "model": self.model,
             "inputTokens": usage.get("promptTokenCount")
             if safe_integer(usage.get("promptTokenCount"))
