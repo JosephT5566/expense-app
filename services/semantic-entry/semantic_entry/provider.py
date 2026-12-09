@@ -13,6 +13,7 @@ from .contracts import (
     safe_integer,
 )
 from .errors import SemanticError
+from .gateway import resolve_gateway
 from .history_tool import TOOL_SCHEMA, HistoryTool, bounded_tool_loop
 from .prompt import PROVIDER_SCHEMA, system_prompt
 from .provider_stream import AnalysisCallback, AnalysisDecoder, iter_sse_data
@@ -38,11 +39,16 @@ class Provider:
         api_key: str,
         model: str = DEFAULT_MODEL,
         deadline: float = 15,
+        *,
+        gateway_url: str = "",
+        gateway_token: str = "",
     ):
         self.client = client
         self.api_key = api_key
         self.model = model
         self.deadline = deadline
+        self.gateway_url = gateway_url
+        self.gateway_token = gateway_token
 
     def request_body(self, text: str, context: JSON) -> JSON:
         if not self.api_key or not MODEL.fullmatch(self.model):
@@ -180,13 +186,17 @@ class Provider:
         return "".join(texts)
 
     async def __call__(self, text: str, context: JSON) -> JSON:
+        base, headers = resolve_gateway(
+            self.gateway_url, self.gateway_token, self.api_key, "text"
+        )
+        via = "ai_gateway" if self.gateway_url else "direct"
         body = self.request_body(text, context)
         stage = "response"
         try:
             async with asyncio.timeout(self.deadline):
                 response = await self.client.post(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent",
-                    headers={"x-goog-api-key": self.api_key},
+                    f"{base}/v1beta/models/{self.model}:generateContent",
+                    headers=headers,
                     json=body,
                 )
                 if not response.is_success:
@@ -204,23 +214,35 @@ class Provider:
                 envelope = parse_provider_envelope(raw)
                 stage = "usage"
                 return self.result(envelope, data.get("usageMetadata") or {})
+        except SemanticError as error:
+            error.diagnostics["upstreamVia"] = via
+            raise
         except (TimeoutError, httpx.TimeoutException):
-            raise SemanticError(504, "provider_timeout") from None
+            raise SemanticError(
+                504, "provider_timeout", diagnostics={"upstreamVia": via}
+            ) from None
         except httpx.HTTPError as e:
             raise SemanticError(
-                502, "provider_error", diagnostics={"exceptionType": type(e).__name__}
+                502,
+                "provider_error",
+                diagnostics={"exceptionType": type(e).__name__, "upstreamVia": via},
             ) from None
         except (ValueError, TypeError, AttributeError, KeyError, UnicodeError) as error:
             raise SemanticError(
                 502,
                 "provider_invalid",
                 diagnostics={
+                    "upstreamVia": via,
                     "validationStage": stage,
                     "exceptionType": type(error).__name__,
                 },
             ) from None
 
     async def with_tool(self, text: str, context: JSON, tool: HistoryTool) -> JSON:
+        base, headers = resolve_gateway(
+            self.gateway_url, self.gateway_token, self.api_key, "text-tool"
+        )
+        via = "ai_gateway" if self.gateway_url else "direct"
         usage: JSON = {}
 
         async def call(final: bool, exchange: list[JSON]) -> JSON:
@@ -230,8 +252,8 @@ class Provider:
                 body["tools"] = [{"functionDeclarations": [TOOL_SCHEMA]}]
             body["contents"].extend(exchange)
             response = await self.client.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent",
-                headers={"x-goog-api-key": self.api_key},
+                f"{base}/v1beta/models/{self.model}:generateContent",
+                headers=headers,
                 json=body,
             )
             if not response.is_success:
@@ -264,16 +286,29 @@ class Provider:
                 if envelope is None:
                     return {"raw": {}, "model": self.model, "historyBlocked": True}
                 return self.result(envelope, usage)
+        except SemanticError as error:
+            error.diagnostics["upstreamVia"] = via
+            raise
         except (TimeoutError, httpx.TimeoutException):
-            raise SemanticError(504, "provider_timeout") from None
+            raise SemanticError(
+                504, "provider_timeout", diagnostics={"upstreamVia": via}
+            ) from None
         except httpx.HTTPError:
-            raise SemanticError(502, "provider_error") from None
+            raise SemanticError(
+                502, "provider_error", diagnostics={"upstreamVia": via}
+            ) from None
         except (ValueError, TypeError, AttributeError, KeyError, UnicodeError):
-            raise SemanticError(502, "provider_invalid") from None
+            raise SemanticError(
+                502, "provider_invalid", diagnostics={"upstreamVia": via}
+            ) from None
 
     async def stream(
         self, text: str, context: JSON, on_analysis: AnalysisCallback
     ) -> JSON:
+        base, headers = resolve_gateway(
+            self.gateway_url, self.gateway_token, self.api_key, "text-stream"
+        )
+        via = "ai_gateway" if self.gateway_url else "direct"
         body = self.request_body(text, context)
         decoder = AnalysisDecoder()
         usage: JSON = {}
@@ -283,9 +318,9 @@ class Provider:
             async with asyncio.timeout(self.deadline):
                 async with self.client.stream(
                     "POST",
-                    f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:streamGenerateContent",
+                    f"{base}/v1beta/models/{self.model}:streamGenerateContent",
                     params={"alt": "sse"},
-                    headers={"x-goog-api-key": self.api_key},
+                    headers=headers,
                     json=body,
                 ) as response:
                     if not response.is_success:
@@ -321,17 +356,25 @@ class Provider:
                 decoder.finish(envelope["analysis"])
                 stage = "usage"
                 return self.result(envelope, usage)
+        except SemanticError as error:
+            error.diagnostics["upstreamVia"] = via
+            raise
         except (TimeoutError, httpx.TimeoutException):
-            raise SemanticError(504, "provider_timeout") from None
+            raise SemanticError(
+                504, "provider_timeout", diagnostics={"upstreamVia": via}
+            ) from None
         except httpx.HTTPError as e:
             raise SemanticError(
-                502, "provider_error", diagnostics={"exceptionType": type(e).__name__}
+                502,
+                "provider_error",
+                diagnostics={"exceptionType": type(e).__name__, "upstreamVia": via},
             ) from None
         except (ValueError, TypeError, AttributeError, KeyError, UnicodeError) as error:
             raise SemanticError(
                 502,
                 "provider_invalid",
                 diagnostics={
+                    "upstreamVia": via,
                     "validationStage": stage,
                     "exceptionType": type(error).__name__,
                 },

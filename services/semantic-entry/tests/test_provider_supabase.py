@@ -482,6 +482,7 @@ async def test_provider_error_retains_safe_upstream_diagnostics(streaming):
             else:
                 await provider("private-user-input", CONTEXT)
     assert exc.value.diagnostics == {
+        "upstreamVia": "direct",
         "upstreamHttpStatus": 400,
         "upstreamCode": "INVALID_ARGUMENT",
         "upstreamField": "generation_config.response_format.text.mime_type",
@@ -499,7 +500,7 @@ async def test_provider_error_with_unusable_body_preserves_http_status(payload):
     ) as client:
         with pytest.raises(SemanticError) as exc:
             await Provider(client, "synthetic")("test", CONTEXT)
-    assert exc.value.diagnostics == {"upstreamHttpStatus": 503}
+    assert exc.value.diagnostics == {"upstreamVia": "direct", "upstreamHttpStatus": 503}
 
 
 async def test_transport_error_keeps_only_exception_type():
@@ -509,7 +510,10 @@ async def test_transport_error_keeps_only_exception_type():
     async with httpx.AsyncClient(transport=httpx.MockTransport(mock)) as client:
         with pytest.raises(SemanticError) as exc:
             await Provider(client, "private-key")("private-user-input", CONTEXT)
-    assert exc.value.diagnostics == {"exceptionType": "ConnectError"}
+    assert exc.value.diagnostics == {
+        "upstreamVia": "direct",
+        "exceptionType": "ConnectError",
+    }
 
 
 @pytest.mark.parametrize(
@@ -526,7 +530,7 @@ async def test_provider_does_not_log_unrecognized_upstream_message(message):
     ) as client:
         with pytest.raises(SemanticError) as exc:
             await Provider(client, "private-key")("test", CONTEXT)
-    assert exc.value.diagnostics == {"upstreamHttpStatus": 403}
+    assert exc.value.diagnostics == {"upstreamVia": "direct", "upstreamHttpStatus": 403}
 
 
 async def test_error_body_read_failure_preserves_known_http_status():
@@ -546,6 +550,7 @@ async def test_error_body_read_failure_preserves_known_http_status():
             )
     assert exc.value.code == "provider_error"
     assert exc.value.diagnostics == {
+        "upstreamVia": "direct",
         "upstreamHttpStatus": 403,
         "exceptionType": "ReadError",
     }
@@ -584,6 +589,7 @@ async def test_invalid_output_identifies_safe_validation_stage(
                 await provider("private-input", CONTEXT)
     assert exc.value.code == "provider_invalid"
     assert exc.value.diagnostics == {
+        "upstreamVia": "direct",
         "validationStage": "analysis" if streaming and stage == "json" else stage,
         "exceptionType": "JSONDecodeError"
         if not streaming and stage == "json"
@@ -609,6 +615,7 @@ async def test_token_limit_is_diagnosed_without_partial_extraction(streaming):
                 await provider("test", CONTEXT)
     assert exc.value.code == "provider_invalid"
     assert exc.value.diagnostics == {
+        "upstreamVia": "direct",
         "validationStage": "candidate",
         "finishReason": "MAX_TOKENS",
     }

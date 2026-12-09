@@ -456,6 +456,8 @@ async def main() -> None:
                 client,
                 os.environ["GEMINI_API_KEY"],
                 os.environ.get("SEMANTIC_MODEL", DEFAULT_MODEL),
+                gateway_url=os.environ.get("SEMANTIC_AI_GATEWAY_URL", ""),
+                gateway_token=os.environ.get("CF_AIG_TOKEN", ""),
             )
             result = await run_evaluation(
                 args.mode, args.runs, args.max_calls, cases, provider
