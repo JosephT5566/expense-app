@@ -58,7 +58,7 @@ Implementation and fresh check results take precedence over stale documentation.
 - For every code or configuration change, assess whether documented behavior, structure, data contracts, setup, or validation commands changed. If so, read that skill and update the affected Markdown files in the same task before reporting completion.
 - Changes that do not affect documentation, such as a style adjustment or an internal refactor preserving documented responsibilities and behavior, do not require a documentation edit.
 - Keep project facts in [README.md](README.md), [Architecture](docs/architecture.md), and [Database and service contracts](docs/database.md). Keep the skill focused on how to consult and maintain them.
-- Verify descriptions against source code. Production expense schema/policies and the receipt-analysis backend are external; draft semantic migrations and synthetic fixtures are checked in; distinguish unverified external details from confirmed implementation.
+- Verify descriptions against source code. Production expense schema/policies are external; receipt-analysis code lives in `services/semantic-entry` (see `docs/architecture.md` and `docs/database.md`), while its hosted/deployed behavior remains external and unverified; draft semantic migrations and synthetic fixtures are checked in; distinguish unverified external details from confirmed implementation.
 
 ## Validation
 

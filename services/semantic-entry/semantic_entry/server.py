@@ -44,6 +44,8 @@ def environment_dependencies(client: httpx.AsyncClient) -> Dependencies:
         client,
         os.environ.get("GEMINI_API_KEY", ""),
         os.environ.get("SEMANTIC_MODEL", DEFAULT_MODEL),
+        gateway_url=os.environ.get("SEMANTIC_AI_GATEWAY_URL", ""),
+        gateway_token=os.environ.get("CF_AIG_TOKEN", ""),
     )
     return Dependencies(
         adapter,
