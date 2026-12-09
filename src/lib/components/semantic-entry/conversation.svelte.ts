@@ -687,6 +687,8 @@ function snapshotConversation(): PersistedConversation | null {
 						{
 							role: 'assistant' as const,
 							text: message,
+							analysis,
+							...(analysisCorrection ? { analysisCorrection } : {}),
 							requestId: lastRequestId ?? undefined,
 							expenses: [savedExpense]
 						}

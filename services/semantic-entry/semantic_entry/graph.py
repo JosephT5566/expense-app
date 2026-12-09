@@ -465,15 +465,23 @@ async def invoke(
         text = (
             conversation_payload(request) if request.get("history") else request["text"]
         )
-        feedback = json.dumps(
-            {"issues": [{"field": i["field"], "code": i["code"]} for i in issues]},
+        payload = json.dumps(
+            {
+                "input": text,
+                "validation_feedback": {
+                    "issues": [{"field": i["field"], "code": i["code"]} for i in issues]
+                },
+            },
             ensure_ascii=False,
             separators=(",", ":"),
         )
-        extracted = await deps.extract_entry(
-            text + "\n<validation_feedback>\n" + feedback + "\n</validation_feedback>",
-            context,
-        )
+        try:
+            extracted = await deps.extract_entry(payload, context)
+        except SemanticError as error:
+            if not error.code.startswith("provider_"):
+                raise
+            log("retry", "error", {"retried": True, "errorCode": error.code})
+            return {}
         for key in ("inputTokens", "outputTokens"):
             first, second = state["extraction"].get(key), extracted.get(key)
             extracted[key] = (

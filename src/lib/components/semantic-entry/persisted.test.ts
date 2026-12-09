@@ -403,7 +403,7 @@ it('round trips original and correction in current state and finished turns, exc
 	expect(loaded.payload).toEqual(record().payload);
 	expect(loaded.history).toEqual([]);
 });
-it.each(['🍜'.repeat(201), '\uD800', 42])(
+it.each(['', '🍜'.repeat(201), '\uD800', 42])(
 	'rejects invalid stored correction %s',
 	(analysisCorrection) => {
 		expect(parseConversation({ ...record(), analysisCorrection }, now)).toBeNull();

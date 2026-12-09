@@ -575,10 +575,6 @@
 		chat.lookupControllers.push(lookupController);
 		chat.lookingUp.set(id, source);
 		chat.lookupErrors.delete(id);
-		if (chat.phase === 'uncertain' && chat.focusedId === id) {
-			chat.analysis = '';
-			chat.analysisCorrection = '';
-		}
 		try {
 			const completed = await getSemanticEntryStatus(id, lookupController.signal);
 			if (!current()) {
@@ -589,15 +585,25 @@
 				if (note === null) {
 					return null;
 				}
-				clearPending(owner, id);
-				forgetPending(owner, id);
+				const summaries =
+					chat.phase === 'uncertain' && chat.focusedId === id
+						? {
+								analysis: chat.analysis,
+								...(chat.analysisCorrection
+									? { analysisCorrection: chat.analysisCorrection }
+									: {})
+							}
+						: {};
 				followLatest = true;
 				chat.conversation.push({
 					role: 'assistant',
 					text: note,
 					requestId: id,
-					expenses: completed.expenses
+					expenses: completed.expenses,
+					...summaries
 				});
+				clearPending(owner, id);
+				forgetPending(owner, id);
 				return 'completed';
 			}
 			const item = chat.pendingItems.find((value) => value.requestId === id);

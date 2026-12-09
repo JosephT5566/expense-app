@@ -70,9 +70,10 @@ function str(value: unknown): string {
 	}
 	return value;
 }
-function analysisText(value: unknown): string {
+function analysisText(value: unknown, minimum = 0): string {
 	const text = str(value);
 	if (
+		[...text].length < minimum ||
 		[...text].length > 200 ||
 		/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(text)
 	) {
@@ -356,7 +357,7 @@ export function parseConversation(raw: unknown, now: number): PersistedConversat
 					text: str(t.text),
 					...('analysis' in t ? { analysis: analysisText(t.analysis) } : {}),
 					...('analysisCorrection' in t
-						? { analysisCorrection: analysisText(t.analysisCorrection) }
+						? { analysisCorrection: analysisText(t.analysisCorrection, 1) }
 						: {}),
 					...('imageCount' in t ? { imageCount: count(t.imageCount) } : {}),
 					...('imagePaths' in t ? { imagePaths: list(t.imagePaths, path) } : {}),
@@ -404,7 +405,7 @@ export function parseConversation(raw: unknown, now: number): PersistedConversat
 			message: str(r.message),
 			analysis: analysisText(r.analysis),
 			...('analysisCorrection' in r
-				? { analysisCorrection: analysisText(r.analysisCorrection) }
+				? { analysisCorrection: analysisText(r.analysisCorrection, 1) }
 				: {}),
 			draftHeading: str(r.draftHeading),
 			draftAnalysis: phase === 'drafts' ? str(r.draftAnalysis) : '',

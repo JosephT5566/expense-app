@@ -634,6 +634,8 @@ it('persists a live single-text result for completed history selection', () => {
 	chat.attempt = { ...saved().payload!, accountId: first.id };
 	chat.conversation = saved().conversation;
 	chat.savedExpense = expense;
+	chat.analysis = '原分析';
+	chat.analysisCorrection = '更正分類';
 	chat.phase = 'created';
 	expect(chat.flush()).toBe(true);
 	expect(chat.flush()).toBe(true);
@@ -642,6 +644,8 @@ it('persists a live single-text result for completed history selection', () => {
 	expect(chat.selectConversation(first.id, record)).toBe(true);
 	expect(chat.completed).toBe(true);
 	expect(chat.conversation.at(-1)?.expenses).toEqual([expense]);
+	expect(chat.conversation.at(-1)?.analysis).toBe('原分析');
+	expect(chat.conversation.at(-1)?.analysisCorrection).toBe('更正分類');
 	expect(getSemanticEntryStatus).not.toHaveBeenCalled();
 });
 
