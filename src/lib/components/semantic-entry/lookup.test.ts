@@ -10,7 +10,7 @@ const functions = source.slice(
 );
 
 it.each(['completed', 'failed', 'not_found', 'unrelated'])(
-	'manual status lookup preserves matching summaries: %s',
+	'manual status lookup clears focused uncertain summaries at start: %s',
 	async (outcome) => {
 		const chat = {
 			accountId: 'owner',
@@ -26,8 +26,8 @@ it.each(['completed', 'failed', 'not_found', 'unrelated'])(
 			conversation: []
 		};
 		const getSemanticEntryStatus = vi.fn(async () => {
-			expect(chat.analysis).toBe('原分析');
-			expect(chat.analysisCorrection).toBe('更正分類');
+			expect(chat.analysis).toBe(outcome === 'unrelated' ? '原分析' : '');
+			expect(chat.analysisCorrection).toBe(outcome === 'unrelated' ? '更正分類' : '');
 			if (outcome === 'failed') {
 				throw new Error('offline');
 			}
@@ -61,20 +61,14 @@ it.each(['completed', 'failed', 'not_found', 'unrelated'])(
 		);
 		const result = await lookup(outcome === 'unrelated' ? 'other' : 'request', 'query');
 		expect(result).toBe(outcome === 'unrelated' ? 'completed' : outcome);
-		if (outcome === 'completed') {
-			expect(chat.conversation).toEqual([
-				expect.objectContaining({ analysis: '原分析', analysisCorrection: '更正分類' })
-			]);
-			expect(chat.analysis).toBe('');
-			expect(chat.analysisCorrection).toBe('');
-		} else {
-			expect(chat.analysis).toBe('原分析');
-			expect(chat.analysisCorrection).toBe('更正分類');
-			if (outcome === 'unrelated') {
-				expect(chat.conversation).toEqual([
-					expect.not.objectContaining({ analysis: '原分析' })
-				]);
-			}
+		expect(chat.analysis).toBe(outcome === 'unrelated' ? '原分析' : '');
+		expect(chat.analysisCorrection).toBe(outcome === 'unrelated' ? '更正分類' : '');
+		expect(chat.conversation).toHaveLength(
+			outcome === 'completed' || outcome === 'unrelated' ? 1 : 0
+		);
+		for (const turn of chat.conversation) {
+			expect(turn).not.toHaveProperty('analysis');
+			expect(turn).not.toHaveProperty('analysisCorrection');
 		}
 	}
 );

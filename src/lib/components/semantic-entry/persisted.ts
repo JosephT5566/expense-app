@@ -57,7 +57,6 @@ export type PersistedConversation = {
 	question: string;
 	message: string;
 	analysis: string;
-	analysisCorrection?: string;
 	draftHeading: string;
 	draftAnalysis: string;
 	draftRejected: boolean;
@@ -403,10 +402,7 @@ export function parseConversation(raw: unknown, now: number): PersistedConversat
 			text: str(r.text),
 			question: str(r.question),
 			message: str(r.message),
-			analysis: analysisText(r.analysis),
-			...('analysisCorrection' in r
-				? { analysisCorrection: analysisText(r.analysisCorrection, 1) }
-				: {}),
+			analysis: '',
 			draftHeading: str(r.draftHeading),
 			draftAnalysis: phase === 'drafts' ? str(r.draftAnalysis) : '',
 			draftRejected: bool(r.draftRejected),

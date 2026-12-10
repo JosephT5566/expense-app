@@ -153,7 +153,7 @@ it('round trips editable drafts, merged groups, and recognized/null/missing dist
 });
 
 it.each(['processing', 'persisting', 'uncertain', 'error'] as const)(
-	'saves text analysis but discards unvalidated draft analysis in %s',
+	'never saves transient analysis in %s',
 	(phase) => {
 		vi.useFakeTimers().setSystemTime(now);
 		const s = storage();
@@ -162,8 +162,7 @@ it.each(['processing', 'persisting', 'uncertain', 'error'] as const)(
 			{ ...record(), phase, analysis: '辨識中', draftAnalysis: '未驗證' },
 			s
 		);
-		expect(loadConversation(id, now, s)?.analysis).toBe('辨識中');
-		expect(s.getItem(conversationKey(id))).not.toContain('未驗證');
+		expect(s.getItem(conversationKey(id))).not.toMatch(/辨識中|未驗證/);
 		expect(loadConversation(id, now, s)).not.toBeNull();
 	}
 );
@@ -379,7 +378,7 @@ it('leaves an intervening list update intact instead of writing a stale snapshot
 	expect(s.getItem(conversationKey(id))).toBe(newer);
 });
 
-it('round trips original and correction in current state and finished turns, excluding request history', () => {
+it('round trips rendered turn summaries and drops transient summaries, excluding request history', () => {
 	vi.useFakeTimers().setSystemTime(now);
 	const s = storage();
 	const value = {
@@ -397,16 +396,16 @@ it('round trips original and correction in current state and finished turns, exc
 	};
 	saveConversation(id, value, s);
 	const loaded = loadConversation(id, now, s)!;
-	expect(loaded.analysis).toBe('原分析');
-	expect(loaded.analysisCorrection).toBe('更正分類');
+	expect(loaded.analysis).toBe('');
+	expect(loaded).not.toHaveProperty('analysisCorrection');
 	expect(loaded.conversation).toEqual(value.conversation);
 	expect(loaded.payload).toEqual(record().payload);
 	expect(loaded.history).toEqual([]);
 });
 it.each(['', '🍜'.repeat(201), '\uD800', 42])(
-	'rejects invalid stored correction %s',
+	'rejects invalid turn correction but drops top-level correction %s',
 	(analysisCorrection) => {
-		expect(parseConversation({ ...record(), analysisCorrection }, now)).toBeNull();
+		expect(parseConversation({ ...record(), analysisCorrection }, now)).toEqual(record());
 		expect(
 			parseConversation(
 				{
@@ -420,8 +419,15 @@ it.each(['', '🍜'.repeat(201), '\uD800', 42])(
 );
 it('accepts 200 Unicode correction code points and legacy records without correction', () => {
 	expect(
-		parseConversation({ ...record(), analysisCorrection: '🍜'.repeat(200) }, now)
-			?.analysisCorrection
+		parseConversation(
+			{
+				...record(),
+				conversation: [
+					{ role: 'assistant', text: '', analysisCorrection: '🍜'.repeat(200) }
+				]
+			},
+			now
+		)?.conversation[0].analysisCorrection
 	).toBe('🍜'.repeat(200));
 	expect(parseConversation(record(), now)).toEqual(record());
 });

@@ -148,7 +148,7 @@ SSE 每 frame 使用 `event` 與 JSON `data`：
 - `result`：完整 v3 回應；草稿、補問、拒絕、回放可直接終結而沒有 persisting。
 - `error`：`{error:{code,uncertain}}`；串流接受後的錯誤仍為 HTTP 200，接受前使用 HTTP JSON 錯誤。
 
-前端以可選 `analysisCorrection` 儲存更正，與原 `analysis` 分開；進行中與歷史對話重載時保留兩段。`analysisCorrection` 若存在須為 1–200 個 Unicode code point，原 `analysis` 仍允許空字串。手動查詢完成時先將兩段複製到相符的完成紀錄，再清空進行中狀態；查詢失敗或查無結果時保留兩段。
+前端在已呈現的對話回合以可選 `analysisCorrection` 儲存更正，與原 `analysis` 分開，重載時還原兩段。`analysisCorrection` 若存在須為 1–200 個 Unicode code point，原 `analysis` 仍允許空字串。進行中的分析與更正為暫態，不在 pagehide 時儲存；手動查詢相符的 uncertain 請求時，在查詢開始即清空兩段。
 此顯示欄位不進入請求 history 或 fingerprint；沒有此欄位的舊記錄仍有效。
 
 **部署要求：舊前端無法解析 `analysis_correction`，前後端必須一起部署。**

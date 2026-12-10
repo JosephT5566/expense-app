@@ -717,8 +717,7 @@ function snapshotConversation(): PersistedConversation | null {
 		text: processing ? '' : text,
 		question,
 		message,
-		analysis,
-		...(analysisCorrection ? { analysisCorrection } : {}),
+		analysis: '',
 		draftHeading,
 		draftAnalysis,
 		draftRejected,
@@ -786,7 +785,7 @@ function restoreConversation(owner: string, id?: string | PersistedConversation)
 	question = saved.question;
 	message = saved.message;
 	analysis = saved.analysis;
-	analysisCorrection = saved.analysisCorrection ?? '';
+	analysisCorrection = '';
 	draftHeading = saved.draftHeading;
 	draftAnalysis = saved.draftAnalysis;
 	draftRejected = saved.draftRejected;
