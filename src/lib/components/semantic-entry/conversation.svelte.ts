@@ -92,6 +92,7 @@ const processing = $derived(phase === 'processing' || phase === 'persisting');
 let issues = $state<IssueV3[]>([]);
 let message = $state('');
 let analysis = $state('');
+let analysisCorrection = $state('');
 let conversation = $state<(ConversationTurn & { imageIds?: string[] })[]>([]);
 let conversationId = $state<string | null>(null);
 let persistedBase: PersistedConversation | null = null;
@@ -210,6 +211,7 @@ export const chat = {
 		completed = true;
 		phase = 'error';
 		analysis = '';
+		analysisCorrection = '';
 		message = '';
 		resendAvailable = false;
 		attempt = null;
@@ -438,6 +440,12 @@ export const chat = {
 	set analysis(value: typeof analysis) {
 		analysis = value;
 	},
+	get analysisCorrection() {
+		return analysisCorrection;
+	},
+	set analysisCorrection(value: typeof analysisCorrection) {
+		analysisCorrection = value;
+	},
 	get conversation() {
 		return conversation;
 	},
@@ -576,6 +584,7 @@ function resetAccount(
 	issues = [];
 	message = '';
 	analysis = '';
+	analysisCorrection = '';
 	conversation = [];
 	selectedImages = [];
 	imageError = '';
@@ -621,6 +630,7 @@ if (browser) {
 			controller?.abort();
 			lookupControllers.forEach((controller) => controller.abort());
 			analysis = '';
+			analysisCorrection = '';
 		});
 		window.addEventListener('storage', (event) => {
 			if (!accountId || (event.key !== conversationKey(accountId) && event.key !== null)) {
@@ -677,6 +687,8 @@ function snapshotConversation(): PersistedConversation | null {
 						{
 							role: 'assistant' as const,
 							text: message,
+							analysis,
+							...(analysisCorrection ? { analysisCorrection } : {}),
 							requestId: lastRequestId ?? undefined,
 							expenses: [savedExpense]
 						}
@@ -773,6 +785,7 @@ function restoreConversation(owner: string, id?: string | PersistedConversation)
 	question = saved.question;
 	message = saved.message;
 	analysis = saved.analysis;
+	analysisCorrection = '';
 	draftHeading = saved.draftHeading;
 	draftAnalysis = saved.draftAnalysis;
 	draftRejected = saved.draftRejected;
@@ -836,13 +849,14 @@ async function lookupRestored() {
 			phase = 'created';
 			session = null;
 			clarification = null;
-			analysis = '';
 			conversation = conversation.filter(
 				(turn) => !turn.drafts && !(turn.expenses && turn.requestId === id)
 			);
 			conversation.push({
 				role: 'assistant',
 				text: '已完成，請開新對話',
+				analysis,
+				...(analysisCorrection ? { analysisCorrection } : {}),
 				requestId: id,
 				expenses: result.expenses
 			});

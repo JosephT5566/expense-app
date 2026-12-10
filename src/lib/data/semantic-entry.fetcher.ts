@@ -40,7 +40,8 @@ async function call(
 	body?: SemanticRequestV3 | UploadRequest | { paths: string[] },
 	signal?: AbortSignal,
 	onPersisting?: () => void,
-	onAnalysis?: (delta: SemanticAnalysisDelta) => void
+	onAnalysis?: (delta: SemanticAnalysisDelta) => void,
+	onCorrection?: (correction: { requestId: string; text: string }) => void
 ): Promise<unknown> {
 	const base = env.PUBLIC_SEMANTIC_ENTRY_URL;
 	if (!base) {
@@ -114,6 +115,7 @@ async function call(
 			let size = 0;
 			let nextSeq = 0;
 			let analysisCodePoints = 0;
+			let corrected = false;
 			let terminalResult: SemanticResponseV3 | undefined;
 			try {
 				for (;;) {
@@ -173,6 +175,14 @@ async function call(
 							onAnalysis?.(event);
 							continue;
 						}
+						if (event.type === 'analysis_correction') {
+							if (writing || corrected) {
+								throw new SemanticEntryError('invalid_response', writing, writing);
+							}
+							corrected = true;
+							onCorrection?.({ requestId: event.requestId, text: event.text });
+							continue;
+						}
 						if (event.type === 'persisting') {
 							if (writing) {
 								throw new SemanticEntryError('invalid_response', writing, writing);
@@ -228,7 +238,8 @@ export async function submitSemanticEntry(
 	request: SemanticRequestV3,
 	signal?: AbortSignal,
 	onPersisting?: () => void,
-	onAnalysis?: (delta: SemanticAnalysisDelta) => void
+	onAnalysis?: (delta: SemanticAnalysisDelta) => void,
+	onCorrection?: (correction: { requestId: string; text: string }) => void
 ): Promise<SemanticResponseV3> {
 	let parsed: SemanticRequestV3;
 	try {
@@ -246,7 +257,8 @@ export async function submitSemanticEntry(
 			persisting = true;
 			onPersisting?.();
 		},
-		onAnalysis
+		onAnalysis,
+		onCorrection
 	);
 	try {
 		const response = parseResponseV3(result);

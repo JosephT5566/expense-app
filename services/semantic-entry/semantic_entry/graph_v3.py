@@ -87,6 +87,7 @@ async def invoke_v3(
     deps: Dependencies,
     on_persisting: Callable[[JSON], Awaitable[None]] | None = None,
     on_analysis: AnalysisCallback | None = None,
+    on_correction: AnalysisCallback | None = None,
 ) -> JSON:
     request = parse_request_v3(request)
     if request["action"] == "analyze" and "images" not in request:
@@ -100,6 +101,7 @@ async def invoke_v3(
             deps,
             on_persisting,
             on_analysis,
+            on_correction,
         )
         if result["status"] == "created":
             result = {k: v for k, v in result.items() if k != "expense"} | {

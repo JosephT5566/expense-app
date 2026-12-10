@@ -30,6 +30,7 @@ export type ConversationTurn = {
 	requestId?: string;
 	text: string;
 	analysis?: string;
+	analysisCorrection?: string;
 	imageCount?: number;
 	imagePaths?: string[];
 	expenses?: ExpenseRow[];
@@ -67,6 +68,17 @@ function str(value: unknown): string {
 		throw new Error('Invalid string');
 	}
 	return value;
+}
+function analysisText(value: unknown, minimum = 0): string {
+	const text = str(value);
+	if (
+		[...text].length < minimum ||
+		[...text].length > 200 ||
+		/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(text)
+	) {
+		throw new Error('Invalid analysis');
+	}
+	return text;
 }
 function bool(value: unknown): boolean {
 	if (typeof value !== 'boolean') {
@@ -342,7 +354,10 @@ export function parseConversation(raw: unknown, now: number): PersistedConversat
 					...('requestId' in t ? { requestId: str(t.requestId) } : {}),
 					role: t.role,
 					text: str(t.text),
-					...('analysis' in t ? { analysis: str(t.analysis) } : {}),
+					...('analysis' in t ? { analysis: analysisText(t.analysis) } : {}),
+					...('analysisCorrection' in t
+						? { analysisCorrection: analysisText(t.analysisCorrection, 1) }
+						: {}),
 					...('imageCount' in t ? { imageCount: count(t.imageCount) } : {}),
 					...('imagePaths' in t ? { imagePaths: list(t.imagePaths, path) } : {}),
 					...('expenses' in t

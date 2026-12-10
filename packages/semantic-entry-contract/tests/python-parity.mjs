@@ -105,6 +105,50 @@ for (const body of [
 	assert.throws(() => parseStreamEvent('analysis_delta', body));
 }
 
+const correctionVectors = [
+	{ requestId: id, text: '更正分類' },
+	{ requestId: id, text: '🍜'.repeat(200) },
+	{ requestId: id, text: '' },
+	{ requestId: id, text: '🍜'.repeat(201) },
+	{ requestId: id, text: '\uD800' },
+	{ requestId: id, text: 42 },
+	{ requestId: id, text: null },
+	{ requestId: id },
+	{ requestId: 'bad', text: '更正' },
+	{ requestId: id, text: '更正', seq: 0 }
+];
+const correctionCases = JSON.parse(
+	execFileSync(
+		python,
+		[
+			'-c',
+			`
+import json, sys
+from semantic_entry.contracts import parse_stream_event_v3
+results = []
+for raw in json.load(sys.stdin):
+    try:
+        results.append({"parsed": parse_stream_event_v3("analysis_correction", raw)})
+    except (ValueError, TypeError):
+        results.append({"invalid": True})
+print(json.dumps(results))
+`
+		],
+		{ cwd: service, input: JSON.stringify(correctionVectors), encoding: 'utf8' }
+	)
+);
+for (const [index, body] of correctionVectors.entries()) {
+	for (const parse of [parseStreamEvent, parseStreamEventV3]) {
+		if (index < 2) {
+			assert.deepEqual(parse('analysis_correction', body), correctionCases[index].parsed);
+		} else {
+			assert.equal(correctionCases[index].invalid, true);
+			assert.throws(() => parse('analysis_correction', body));
+		}
+	}
+}
+console.log(`Python/browser analysis_correction parity: ${correctionCases.length} vectors passed`);
+
 const clientDraftHashes = new Map();
 
 // Includes conversationStartedAt offset/calendar acceptance and rejection on all V3 actions.

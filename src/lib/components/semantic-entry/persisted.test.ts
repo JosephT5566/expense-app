@@ -377,3 +377,57 @@ it('leaves an intervening list update intact instead of writing a stale snapshot
 	expect(saveConversation(id, { ...base, text: 'stale tab' }, racing, base)).toBeNull();
 	expect(s.getItem(conversationKey(id))).toBe(newer);
 });
+
+it('round trips rendered turn summaries and drops transient summaries, excluding request history', () => {
+	vi.useFakeTimers().setSystemTime(now);
+	const s = storage();
+	const value = {
+		...record(),
+		analysis: '原分析',
+		analysisCorrection: '更正分類',
+		conversation: [
+			{
+				role: 'assistant' as const,
+				text: '問題',
+				analysis: '原分析',
+				analysisCorrection: '更正分類'
+			}
+		]
+	};
+	saveConversation(id, value, s);
+	const loaded = loadConversation(id, now, s)!;
+	expect(loaded.analysis).toBe('');
+	expect(loaded).not.toHaveProperty('analysisCorrection');
+	expect(loaded.conversation).toEqual(value.conversation);
+	expect(loaded.payload).toEqual(record().payload);
+	expect(loaded.history).toEqual([]);
+});
+it.each(['', '🍜'.repeat(201), '\uD800', 42])(
+	'rejects invalid turn correction but drops top-level correction %s',
+	(analysisCorrection) => {
+		expect(parseConversation({ ...record(), analysisCorrection }, now)).toEqual(record());
+		expect(
+			parseConversation(
+				{
+					...record(),
+					conversation: [{ role: 'assistant', text: '', analysisCorrection }]
+				},
+				now
+			)
+		).toBeNull();
+	}
+);
+it('accepts 200 Unicode correction code points and legacy records without correction', () => {
+	expect(
+		parseConversation(
+			{
+				...record(),
+				conversation: [
+					{ role: 'assistant', text: '', analysisCorrection: '🍜'.repeat(200) }
+				]
+			},
+			now
+		)?.conversation[0].analysisCorrection
+	).toBe('🍜'.repeat(200));
+	expect(parseConversation(record(), now)).toEqual(record());
+});

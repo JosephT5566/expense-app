@@ -3,6 +3,7 @@ import json
 import re
 from collections.abc import AsyncIterator
 from contextlib import suppress
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from email.message import Message
 
@@ -16,6 +17,7 @@ from .contracts import (
     load_json_v3,
     parse_request,
     parse_request_v3,
+    parse_stream_event_v3,
     request_id,
 )
 from .errors import SemanticError, log_failure
@@ -53,6 +55,7 @@ async def stream_operation(
     connected = True
     seq = 0
     analysis_size = 0
+    corrected = False
 
     async def analysis(text: str) -> None:
         nonlocal seq, analysis_size
@@ -66,6 +69,15 @@ async def stream_operation(
             )
         )
         seq += 1
+
+    async def correction(text: str) -> None:
+        nonlocal corrected
+        payload = {"requestId": parsed["requestId"], "text": text}
+        parse_stream_event_v3("analysis_correction", payload)
+        if corrected or writing:
+            raise SemanticError(502, "provider_invalid")
+        await events.put(("analysis_correction", payload))
+        corrected = True
 
     async def persisting(payload: JSON) -> None:
         nonlocal writing
@@ -94,9 +106,10 @@ async def stream_operation(
                 result = await (invoke_v3 if version3 else invoke)(
                     parsed,
                     token,
-                    deps,
+                    replace(deps, http_deadline=deadline),
                     on_persisting=persisting,
                     on_analysis=analysis if include_analysis else None,
+                    on_correction=correction if include_analysis else None,
                 )
                 await events.put(("result", result))
         except TimeoutError:
@@ -342,7 +355,16 @@ async def handle(request: Request, deps: Dependencies) -> Response:
                 )
             identifier = parsed["requestId"]
             graph_started = True
-            result = await (invoke_v3 if version3 else invoke)(parsed, bearer[1], deps)
+            result = await (invoke_v3 if version3 else invoke)(
+                parsed,
+                bearer[1],
+                replace(
+                    deps,
+                    http_deadline=max(
+                        0, deadline - (asyncio.get_running_loop().time() - started)
+                    ),
+                ),
+            )
             return JSONResponse(
                 result, 422 if result["status"] == "rejected" else 200, headers=cors
             )

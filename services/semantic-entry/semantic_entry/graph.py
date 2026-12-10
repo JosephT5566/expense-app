@@ -10,6 +10,7 @@ from langsmith import tracing_context
 
 from .clarification import apply_answers, clarification_result, historical_confirmed
 from .contracts import JSON, parse_request
+from .date_parse import conversation_date_text, parse_expense_date
 from .enrich import enrich_extraction
 from .errors import SemanticError, error_details, log_failure
 from .history_tool import HistoryTool, references_history
@@ -18,6 +19,16 @@ from .normalize import normalize_extraction, parse_extraction
 from .prompt import PROMPT_VERSION
 from .provider_stream import AnalysisCallback
 from .same_split import history_applies, prepare_history
+
+# Unknown or mixed issue sets fail closed; date/invalid additionally needs parser absence.
+RETRYABLE_ISSUES = {
+    ("extraction", "invalid"),
+    ("categoryId", "invalid"),
+    ("payerId", "unknown_member"),
+    ("splitMemberIds", "unknown_member"),
+    ("amount", "invalid"),
+    ("amountBasis", "unconfirmed"),
+}
 
 
 class Adapter(Protocol):
@@ -50,6 +61,7 @@ class Dependencies:
     image_store: ImageStore | None = None
     image_deadline: float = 85
     extract_drafts: Callable[[JSON, JSON], Awaitable[JSON]] | None = None
+    clock: Callable[[], float] = time.monotonic
 
 
 class State(TypedDict, total=False):
@@ -210,9 +222,12 @@ async def invoke(
     deps: Dependencies,
     on_persisting: Callable[[JSON], Awaitable[None]] | None = None,
     on_analysis: AnalysisCallback | None = None,
+    on_correction: AnalysisCallback | None = None,
 ) -> JSON:
     request = parse_request(request)
-    start = time.monotonic()
+    start = deps.clock()
+    retried = False
+    streamed_analysis = ""
     try:
         adapter = deps.create_adapter(token)
     except Exception as error:
@@ -221,7 +236,7 @@ async def invoke(
             "initialize",
             error,
             request["requestId"],
-            int((time.monotonic() - start) * 1000),
+            int((deps.clock() - start) * 1000),
         )
         raise
     history_tool = (
@@ -233,7 +248,7 @@ async def invoke(
     active_node = "authenticate"
 
     def elapsed() -> int:
-        return int((time.monotonic() - start) * 1000)
+        return int((deps.clock() - start) * 1000)
 
     def log(node: str, status: str, details: JSON | None = None) -> None:
         try:
@@ -304,6 +319,12 @@ async def invoke(
             raise SemanticError(429, "quota_exceeded")
         return {}
 
+    async def analysis(text: str) -> None:
+        nonlocal streamed_analysis
+        streamed_analysis += text
+        assert on_analysis is not None
+        await on_analysis(text)
+
     async def extract(state: State) -> JSON:
         nonlocal active_node
         active_node = "extract"
@@ -322,9 +343,7 @@ async def invoke(
             and deps.stream_entry is not None
         ):
             return {
-                "extraction": await deps.stream_entry(
-                    text, state["context"], on_analysis
-                )
+                "extraction": await deps.stream_entry(text, state["context"], analysis)
             }
         return {
             "extraction": await deps.extract_entry(
@@ -340,7 +359,10 @@ async def invoke(
             raw = parse_extraction(state["extraction"]["raw"])
         except (ValueError, TypeError):
             return {
-                "validation": {"status": "rejected"},
+                "validation": {
+                    "status": "rejected",
+                    "issues": [{"field": "extraction", "code": "invalid"}],
+                },
                 "result": {
                     "status": "rejected",
                     "requestId": request["requestId"],
@@ -406,6 +428,77 @@ async def invoke(
             )
         return result
 
+    async def retry_validation(state: State) -> JSON:
+        nonlocal active_node, retried
+        issues = state["validation"].get("issues", [])
+        if (
+            state["validation"]["status"] != "rejected"
+            or not issues
+            or state["extraction"].get("historyBlocked")
+        ):
+            return {}
+        context = state["context"]
+        parsed_date = parse_expense_date(
+            conversation_date_text(request["text"], request.get("history")),
+            context["today"],
+            context.get("referenceDate"),
+        )
+        if parsed_date["status"] == "needs_clarification":
+            return {}
+        if not all(
+            (i["field"], i["code"]) in RETRYABLE_ISSUES
+            or (
+                i == {"field": "date", "code": "invalid"}
+                and parsed_date["status"] == "absent"
+            )
+            for i in issues
+        ):
+            return {}
+        provider_deadline = getattr(deps.extract_entry, "deadline", 15)
+        if type(provider_deadline) not in (int, float):
+            provider_deadline = 15
+        if deps.clock() - start + provider_deadline > deps.http_deadline:
+            return {}
+        active_node = "retry"
+        retried = True
+        log("retry", "started", {"retried": True})
+        text = (
+            conversation_payload(request) if request.get("history") else request["text"]
+        )
+        payload = json.dumps(
+            {
+                "input": text,
+                "validation_feedback": {
+                    "issues": [{"field": i["field"], "code": i["code"]} for i in issues]
+                },
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        try:
+            extracted = await deps.extract_entry(payload, context)
+        except SemanticError as error:
+            if not error.code.startswith("provider_"):
+                raise
+            log("retry", "error", {"retried": True, "errorCode": error.code})
+            return {}
+        for key in ("inputTokens", "outputTokens"):
+            first, second = state["extraction"].get(key), extracted.get(key)
+            extracted[key] = (
+                first + second if first is not None and second is not None else None
+            )
+        validated = validate({**state, "extraction": extracted})
+        correction = extracted.get("analysis")
+        if (
+            on_correction is not None
+            and streamed_analysis
+            and isinstance(correction, str)
+            and correction.strip()
+            and correction != streamed_analysis
+        ):
+            await on_correction(correction[:200])
+        return {"extraction": extracted, **validated}
+
     async def persist(state: State) -> JSON:
         nonlocal active_node
         active_node = "persist"
@@ -444,7 +537,11 @@ async def invoke(
     def emit(state: State) -> JSON:
         nonlocal active_node
         active_node = "emit"
-        log("emit_result", state["result"]["status"])
+        log(
+            "emit_result",
+            state["result"]["status"],
+            {"retried": True} if retried else None,
+        )
         return {}
 
     graph = StateGraph(State)
@@ -454,6 +551,7 @@ async def invoke(
     graph.add_node("quota", quota)
     graph.add_node("extract", extract)
     graph.add_node("validate", validate)
+    graph.add_node("retry_validation", retry_validation)
     graph.add_node("persist", persist)
     graph.add_node("emit_result", emit)
     for source, target in [
@@ -462,6 +560,7 @@ async def invoke(
         ("load_context", "lookup"),
         ("quota", "extract"),
         ("extract", "validate"),
+        ("validate", "retry_validation"),
         ("persist", "emit_result"),
         ("emit_result", END),
     ]:
@@ -470,7 +569,7 @@ async def invoke(
         "lookup", lambda state: "emit_result" if state.get("result") else "quota"
     )
     graph.add_conditional_edges(
-        "validate",
+        "retry_validation",
         lambda state: (
             "persist" if state["validation"]["status"] == "valid" else "emit_result"
         ),

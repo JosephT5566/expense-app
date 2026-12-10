@@ -628,6 +628,16 @@ def parse_stream_event_v3(event: str, raw: Any) -> JSON:
     r = object_(raw)
     if event == "result":
         return {"type": "result", "result": parse_response_v3(r)}
+    if event == "analysis_correction":
+        exact_keys(r, ["requestId", "text"])
+        text = r["text"]
+        if (
+            not isinstance(text, str)
+            or not 1 <= len(text) <= 200
+            or any(0xD800 <= ord(c) <= 0xDFFF for c in text)
+        ):
+            raise ValueError("Invalid analysis correction")
+        return {"type": event, "requestId": request_id(r["requestId"]), "text": text}
     if event == "analysis_delta":
         exact_keys(r, ["requestId", "seq", "text"])
         text = r["text"]
