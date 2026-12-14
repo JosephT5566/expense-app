@@ -36,7 +36,7 @@
 		pauseOnFocus = true,
 		/** 預設 children snippet：{#snippet children(pageItem, i)}...{/snippet} */
 		children = undefined as Snippet<[Item, number]> | undefined,
-		onChange = undefined as ((payload: { index: number }) => void) | undefined,
+		onChange = undefined as ((payload: { index: number }) => void) | undefined
 	} = $props();
 
 	// state（runes）

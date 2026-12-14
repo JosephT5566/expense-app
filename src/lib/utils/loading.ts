@@ -15,7 +15,7 @@ type useAsyncActionProps = {
 
 export function useAsyncAction<T>({
 	loadingMinMs = 2000,
-	doneMinMs = 800,
+	doneMinMs = 800
 }: useAsyncActionProps = {}) {
 	const isLoading = writable(false);
 	const isDone = writable(false);
@@ -36,7 +36,7 @@ export function useAsyncAction<T>({
 			await new Promise((res) =>
 				setTimeout(() => {
 					isDone.set(false);
-					res("action done");
+					res('action done');
 				}, doneMinMs)
 			);
 		}
@@ -45,6 +45,6 @@ export function useAsyncAction<T>({
 	return {
 		run,
 		isLoading,
-		isDone,
+		isDone
 	};
 }

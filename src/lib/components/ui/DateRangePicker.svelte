@@ -1,11 +1,16 @@
 <script lang="ts">
-	import { Calendar as CalendarIcon } from "lucide-svelte";
-	import { DateFormatter, getLocalTimeZone, today, type DateValue } from "@internationalized/date";
-	import { RangeCalendar } from "$lib/components/shadcn/range-calendar";
-	import * as Popover from "$lib/components/shadcn/popover";
-	import { Button } from "$lib/components/shadcn/button";
-	import { cn } from "$lib/utils";
-	import { Label } from "$lib/components/shadcn/label";
+	import { Calendar as CalendarIcon } from 'lucide-svelte';
+	import {
+		DateFormatter,
+		getLocalTimeZone,
+		today,
+		type DateValue
+	} from '@internationalized/date';
+	import { RangeCalendar } from '$lib/components/shadcn/range-calendar';
+	import * as Popover from '$lib/components/shadcn/popover';
+	import { Button } from '$lib/components/shadcn/button';
+	import { cn } from '$lib/utils';
+	import { Label } from '$lib/components/shadcn/label';
 
 	type Props = {
 		title?: string;
@@ -15,10 +20,10 @@
 
 	let open = $state(false);
 
-	const formatter = new DateFormatter("en-US", {
-		month: "short",
-		day: "numeric",
-		year: "numeric",
+	const formatter = new DateFormatter('en-US', {
+		month: 'short',
+		day: 'numeric',
+		year: 'numeric'
 	});
 
 	function getDisplayDate() {
@@ -30,7 +35,7 @@
 		if (value?.start) {
 			return formatter.format(value.start.toDate(getLocalTimeZone()));
 		}
-		return "Pick a date range";
+		return 'Pick a date range';
 	}
 </script>
 
@@ -42,8 +47,8 @@
 				id="date-range-picker"
 				variant="outline"
 				class={cn(
-					"w-full justify-start text-left font-normal",
-					!value?.start && "text-muted-foreground"
+					'w-full justify-start text-left font-normal',
+					!value?.start && 'text-muted-foreground'
 				)}
 			>
 				<CalendarIcon class="mr-2 h-4 w-4" />

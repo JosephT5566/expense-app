@@ -19,7 +19,7 @@
 		selectedIds = [],
 		displayShare = false,
 		onEdit = undefined as ((expense: ExpenseRow) => void) | undefined,
-		onToggle = undefined as ((args: { id: string; checked: boolean }) => void) | undefined,
+		onToggle = undefined as ((args: { id: string; checked: boolean }) => void) | undefined
 	}: {
 		items: ExpenseRow[];
 		categoryIconMap: Record<string, string>;

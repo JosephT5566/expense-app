@@ -11,13 +11,13 @@ export const mockdata: ExpenseRow[] = [
 		note: 'test1011',
 		shares_json: {
 			'zxp930110gg@gmail.com': 10,
-			'lionheart0721@gmail.com': 20,
+			'lionheart0721@gmail.com': 20
 		},
 		meta: '',
 		created_at: '2025-10-10T18:07:46.644419+00:00',
 		updated_at: '2025-10-10T18:07:46.644419+00:00',
 		scope: 'household',
-		is_settled: false,
+		is_settled: false
 	},
 	{
 		id: 'e4ff948d-c003-41c4-8e8d-d1d4eab73b54',
@@ -28,13 +28,13 @@ export const mockdata: ExpenseRow[] = [
 		category_id: 'b32edcd1-2670-46e6-b6ca-d41d0e5537d4',
 		note: 'test',
 		shares_json: {
-			'zxp930110gg@gmail.com': 100,
+			'zxp930110gg@gmail.com': 100
 		},
 		meta: '',
 		created_at: '2025-10-10T18:05:52.071184+00:00',
 		updated_at: '2025-10-10T18:05:52.071184+00:00',
 		scope: 'personal',
-		is_settled: true,
+		is_settled: true
 	},
 	{
 		id: '12af8f11-5edd-46e8-8eac-ffa891e42c0a',
@@ -45,13 +45,13 @@ export const mockdata: ExpenseRow[] = [
 		category_id: 'b32edcd1-2670-46e6-b6ca-d41d0e5537d4',
 		note: '個人日用品-刮鬍刀',
 		shares_json: {
-			'zxp930110gg@gmail.com': 150,
+			'zxp930110gg@gmail.com': 150
 		},
 		meta: '',
 		created_at: '2025-10-07T08:54:46.055433+00:00',
 		updated_at: '2025-10-12T04:06:18.874595+00:00',
 		scope: 'personal',
-		is_settled: true,
+		is_settled: true
 	},
 	{
 		id: '8d261802-91f6-443c-abc8-55945cab3c7d',
@@ -62,13 +62,13 @@ export const mockdata: ExpenseRow[] = [
 		category_id: 'd7af609c-cebf-4083-b0ba-ca021e9b6814',
 		note: '個人飲料-紅茶',
 		shares_json: {
-			'lionheart0721@gmail.com': 65,
+			'lionheart0721@gmail.com': 65
 		},
 		meta: '',
 		created_at: '2025-10-07T08:54:46.055433+00:00',
 		updated_at: '2025-10-07T08:58:41.728007+00:00',
 		scope: 'personal',
-		is_settled: false,
+		is_settled: false
 	},
 	{
 		id: '2fdbb094-2036-4ab9-a819-f6807ab7bc05',
@@ -80,13 +80,13 @@ export const mockdata: ExpenseRow[] = [
 		note: '台中一日遊',
 		shares_json: {
 			'zxp930110gg@gmail.com': 2300,
-			'lionheart0721@gmail.com': 2100,
+			'lionheart0721@gmail.com': 2100
 		},
 		meta: '',
 		created_at: '2025-10-07T07:36:04.005269+00:00',
 		updated_at: '2025-10-12T04:07:12.622718+00:00',
 		scope: 'household',
-		is_settled: false,
+		is_settled: false
 	},
 	{
 		id: '0e108d26-543a-428c-9d84-7a0c898eb689',
@@ -97,13 +97,13 @@ export const mockdata: ExpenseRow[] = [
 		category_id: 'b32edcd1-2670-46e6-b6ca-d41d0e5537d4',
 		note: '個人早餐-蛋餅',
 		shares_json: {
-			'zxp930110gg@gmail.com': 75,
+			'zxp930110gg@gmail.com': 75
 		},
 		meta: '',
 		created_at: '2025-10-07T08:54:46.055433+00:00',
 		updated_at: '2025-10-07T08:57:55.546024+00:00',
 		scope: 'personal',
-		is_settled: false,
+		is_settled: false
 	},
 	{
 		id: '13825997-7d12-4c86-b5c0-60440b986557',
@@ -115,13 +115,13 @@ export const mockdata: ExpenseRow[] = [
 		note: '家樂福衛生紙、洗衣精',
 		shares_json: {
 			'zxp930110gg@gmail.com': 170,
-			'lionheart0721@gmail.com': 170,
+			'lionheart0721@gmail.com': 170
 		},
 		meta: '',
 		created_at: '2025-10-07T07:36:04.005269+00:00',
 		updated_at: '2025-10-07T08:54:46.055433+00:00',
 		scope: 'household',
-		is_settled: false,
+		is_settled: false
 	},
 	{
 		id: 'e8d92c98-0515-4dbe-aefa-79025ba04c8b',
@@ -133,13 +133,13 @@ export const mockdata: ExpenseRow[] = [
 		note: '珍煮丹奶茶',
 		shares_json: {
 			'zxp930110gg@gmail.com': 70,
-			'lionheart0721@gmail.com': 70,
+			'lionheart0721@gmail.com': 70
 		},
 		meta: '',
 		created_at: '2025-10-07T07:36:04.005269+00:00',
 		updated_at: '2025-10-07T08:54:46.055433+00:00',
 		scope: 'household',
-		is_settled: false,
+		is_settled: false
 	},
 	{
 		id: 'e43758e8-13ec-4d6d-b9a7-cc22dc6665e8',
@@ -151,13 +151,13 @@ export const mockdata: ExpenseRow[] = [
 		note: '火鍋',
 		shares_json: {
 			'zxp930110gg@gmail.com': 400,
-			'lionheart0721@gmail.com': 400,
+			'lionheart0721@gmail.com': 400
 		},
 		meta: '',
 		created_at: '2025-10-07T07:36:04.005269+00:00',
 		updated_at: '2025-10-07T08:54:46.055433+00:00',
 		scope: 'household',
-		is_settled: false,
+		is_settled: false
 	},
 	{
 		id: 'ec38f332-629f-4f1c-a89a-4f99d6261255',
@@ -169,12 +169,12 @@ export const mockdata: ExpenseRow[] = [
 		note: '朋友生日禮物',
 		shares_json: {
 			'zxp930110gg@gmail.com': 250,
-			'lionheart0721@gmail.com': 250,
+			'lionheart0721@gmail.com': 250
 		},
 		meta: '',
 		created_at: '2025-10-07T07:36:04.005269+00:00',
 		updated_at: '2025-10-07T08:54:46.055433+00:00',
 		scope: 'household',
-		is_settled: false,
-	},
+		is_settled: false
+	}
 ];

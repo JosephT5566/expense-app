@@ -36,7 +36,7 @@ export const allowedUserInfo = derived([allowedUsers, user], ([allowed, me]) => 
 		}
 		info[email] = {
 			name: userName,
-			color: emailNameMapping?.[email]?.color || null,
+			color: emailNameMapping?.[email]?.color || null
 		};
 	}
 	return info;
@@ -55,6 +55,6 @@ export const getUserInfo = (email: string): { name: string; color: string } => {
 
 	return {
 		name,
-		color: '',
+		color: ''
 	};
 };
