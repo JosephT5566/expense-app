@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import time
@@ -18,6 +19,7 @@ from .images import ImageStore
 from .normalize import normalize_extraction, parse_extraction
 from .prompt import PROMPT_VERSION
 from .provider_stream import AnalysisCallback
+from .router import ROUTER_MODEL, ROUTER_PROMPT_VERSION, Mode, RouteResult
 from .same_split import history_applies, prepare_history
 
 # Unknown or mixed issue sets fail closed; date/invalid additionally needs parser absence.
@@ -62,6 +64,8 @@ class Dependencies:
     image_deadline: float = 85
     extract_drafts: Callable[[JSON, JSON], Awaitable[JSON]] | None = None
     clock: Callable[[], float] = time.monotonic
+    router_mode: Mode = "off"
+    route_expense: Callable[[JSON, JSON, bool], Awaitable[RouteResult]] | None = None
 
 
 class State(TypedDict, total=False):
@@ -246,6 +250,8 @@ async def invoke(
     )
     digest = input_hash(request)
     active_node = "authenticate"
+    shadow: asyncio.Task[tuple[JSON, JSON]] | None = None
+    route_started = 0.0
 
     def elapsed() -> int:
         return int((deps.clock() - start) * 1000)
@@ -269,7 +275,11 @@ async def invoke(
         e = extraction or {}
         return {
             "model": e.get("model", "replay"),
-            "promptVersion": PROMPT_VERSION,
+            "promptVersion": (
+                ROUTER_PROMPT_VERSION
+                if e.get("model") == ROUTER_MODEL
+                else PROMPT_VERSION
+            ),
             "inputTokens": e.get("inputTokens"),
             "outputTokens": e.get("outputTokens"),
             "elapsedMs": elapsed(),
@@ -352,9 +362,7 @@ async def invoke(
             )
         }
 
-    def validate(state: State) -> JSON:
-        nonlocal active_node
-        active_node = "validate"
+    def validate_extraction(state: State) -> JSON:
         try:
             raw = parse_extraction(state["extraction"]["raw"])
         except (ValueError, TypeError):
@@ -427,6 +435,93 @@ async def invoke(
                 validation, request, state["context"]
             )
         return result
+
+    def validate(state: State) -> JSON:
+        nonlocal active_node
+        active_node = "validate"
+        return validate_extraction(state)
+
+    async def trial_route(state: State) -> tuple[JSON, JSON]:
+        reason = "configuration"
+        extraction = None
+        diagnostics: JSON = {}
+        candidate: JSON = {}
+        try:
+            if deps.route_expense is not None:
+                reason, extraction, diagnostics = await deps.route_expense(
+                    request, state["context"], history_tool is not None
+                )
+            if extraction is not None:
+                validated = validate_extraction({**state, "extraction": extraction})
+                if validated["validation"]["status"] == "valid":
+                    candidate = {"extraction": extraction, **validated}
+                else:
+                    reason = "validation_failed"
+        except Exception as error:
+            reason = "validation_failed" if extraction is not None else "router_error"
+            diagnostics = {"exceptionType": type(error).__name__}
+        return candidate, {
+            "mode": deps.router_mode,
+            "reason": reason,
+            "routerMs": int((deps.clock() - route_started) * 1000),
+            **diagnostics,
+        }
+
+    async def route(state: State) -> JSON:
+        nonlocal active_node, shadow, route_started
+        active_node = "route"
+        route_started = deps.clock()
+        if deps.router_mode == "shadow":
+            shadow = asyncio.create_task(trial_route(state))
+            return {}
+        candidate, details = await trial_route(state)
+        log("route", "system_one" if candidate else "llm", details)
+        return candidate
+
+    def finish_shadow(validation: JSON | None = None) -> None:
+        nonlocal shadow
+        task, shadow = shadow, None
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+            log(
+                "route",
+                "llm",
+                {
+                    "mode": "shadow",
+                    "reason": "shadow_timeout",
+                    "routerMs": int((deps.clock() - route_started) * 1000),
+                },
+            )
+            return
+        if task.cancelled():
+            return
+        try:
+            candidate, details = task.result()
+            if candidate:
+                fast = candidate["validation"]["expense"]
+                llm = (validation or {}).get("expense", {})
+                details["matches"] = {
+                    key: key in llm and fast[key] == llm[key]
+                    for key in (
+                        "note",
+                        "amount",
+                        "currency",
+                        "ts",
+                        "payer_email",
+                        "scope",
+                        "shares_json",
+                        "category_id",
+                    )
+                }
+            log("route", "llm", details)
+        except Exception as error:
+            log(
+                "route",
+                "llm",
+                {"reason": "router_error", "exceptionType": type(error).__name__},
+            )
 
     async def retry_validation(state: State) -> JSON:
         nonlocal active_node, retried
@@ -502,6 +597,7 @@ async def invoke(
     async def persist(state: State) -> JSON:
         nonlocal active_node
         active_node = "persist"
+        finish_shadow(state.get("validation"))
         if state["validation"]["status"] != "valid":
             raise SemanticError(502, "invalid_graph_state")
         if on_persisting:
@@ -558,13 +654,20 @@ async def invoke(
         (START, "authenticate"),
         ("authenticate", "load_context"),
         ("load_context", "lookup"),
-        ("quota", "extract"),
         ("extract", "validate"),
         ("validate", "retry_validation"),
         ("persist", "emit_result"),
         ("emit_result", END),
     ]:
         graph.add_edge(source, target)
+    if deps.router_mode == "off":
+        graph.add_edge("quota", "extract")
+    else:
+        graph.add_node("route", route)
+        graph.add_edge("quota", "route")
+        graph.add_conditional_edges(
+            "route", lambda state: "persist" if state.get("validation") else "extract"
+        )
     graph.add_conditional_edges(
         "lookup", lambda state: "emit_result" if state.get("result") else "quota"
     )
@@ -578,7 +681,10 @@ async def invoke(
     try:
         with tracing_context(enabled=False):
             final = await graph.compile().ainvoke({}, config={"callbacks": []})
+        finish_shadow(final.get("validation"))
         return final["result"]
     except Exception as error:
         log(active_node, "error", error_details(error))
         raise
+    finally:
+        finish_shadow()

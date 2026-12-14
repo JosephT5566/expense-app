@@ -31,8 +31,10 @@ uv run --directory services/semantic-entry --locked python -m semantic_entry.ser
 | `SUPABASE_URL`              | Existing Supabase project HTTPS origin                                                                                                                              |
 | `SUPABASE_PUBLISHABLE_KEY`  | Publishable key; never a service-role key                                                                                                                           |
 | `GEMINI_API_KEY`            | Secret Manager secret exposed only to the backend                                                                                                                   |
-| `SEMANTIC_AI_GATEWAY_URL`   | Optional text-only gateway base URL; set together with `CF_AIG_TOKEN`                                                                                               |
+| `SEMANTIC_AI_GATEWAY_URL`   | Optional gateway base URL for Gemini text and System One. Set with `CF_AIG_TOKEN`.                                                                                  |
 | `CF_AIG_TOKEN`              | Optional backend secret, bound from `SEMANTIC_AIG_TOKEN_SECRET`                                                                                                     |
+| `SEMANTIC_SYSTEM_ONE_MODE`  | Optional text routing mode. Defaults to `off`.                                                                                                                      |
+| `CF_WORKERS_AI_TOKEN`       | Optional backend secret, bound from `SEMANTIC_WORKERS_AI_TOKEN_SECRET`                                                                                              |
 | `SEMANTIC_MODEL`            | `gemini-3.5-flash-lite` by default                                                                                                                                  |
 | `SEMANTIC_MEMBER_NAMES`     | Runtime JSON email-to-name map, e.g. `{"a@example.test":"甲"}`; deployment derives it from GitHub `vars.PUBLIC_EMAIL_NAME_MAPPING`; local tests may set it directly |
 | `SEMANTIC_UPLOAD_BUCKET`    | Existing private GCS bucket for caller-owned receipt uploads                                                                                                        |
@@ -145,30 +147,32 @@ The release target is the existing **Cloud Run container service**, rather than 
 Configure GCP in the console after code review:
 
 1. Select project/region and enable Cloud Run, Artifact Registry, Secret Manager, IAM, IAM Credentials, and Security Token Service APIs. Create a Docker Artifact Registry repository in the chosen region; set a budget/alerts.
-2. Create separate deployer and runtime service accounts. Give the deployer Artifact Registry Writer on that repository, Cloud Run Developer for the intended service (project scope is needed for initial creation), and Service Account User only on the runtime account. The deployer does not need to read the model secret or administer the database. Give the runtime Secret Manager Secret Accessor only on the model-key secret. Member display names are ordinary runtime configuration derived from GitHub `vars.PUBLIC_EMAIL_NAME_MAPPING`, the same source used by the frontend.
+2. Create separate deployer and runtime service accounts. Give the deployer Artifact Registry Writer on that repository, Cloud Run Developer for the intended service (project scope is needed for initial creation), and Service Account User only on the runtime account. The deployer does not need to read the model secret or administer the database. Grant the runtime Secret Manager Secret Accessor on the Gemini key and any optional Cloudflare secrets it uses. Member display names are ordinary runtime configuration derived from GitHub `vars.PUBLIC_EMAIL_NAME_MAPPING`, the same source used by the frontend.
 3. Create a GitHub OIDC Workload Identity pool/provider. Restrict its attribute condition to your repository/owner IDs and `refs/heads/master`; grant the matching principal Workload Identity User only on the deployer account. Do not upload a service-account JSON key to GitHub. Follow [Google's authentication action setup](https://github.com/google-github-actions/auth#setting-up-workload-identity-federation).
 4. Create a Secret Manager version for the Gemini API key. Record numeric versions, not `latest`. Verify the actual expense schema/RLS, install only the reviewed production-compatible migration, and confirm the caller can read existing expense categories before releasing. This workflow never applies SQL.
 5. Configure public browser access for the Cloud Run service in the console. Supabase bearer JWT authentication remains enforced inside the application. The deployer does not change IAM/public invocation policy. If the first deployment creates a private service, its unauthenticated health check fails after deployment; configure public invocation and rerun. The failed health step does not roll back the deployed revision. See [public access configuration](https://docs.cloud.google.com/run/docs/authenticating/public) and [required deployment roles](https://docs.cloud.google.com/run/docs/deploying).
 
 Create the GitHub environment `semantic-entry-production`, restrict it to `master`, and configure required reviewers if desired. Add these environment variables:
 
-| Name                             | Value                                                                                              |
-| -------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `GCP_PROJECT_ID`                 | Selected project ID                                                                                |
-| `GCP_REGION`                     | Selected region, e.g. `asia-east1`                                                                 |
-| `GCP_ARTIFACT_REPOSITORY`        | Docker repository name                                                                             |
-| `GCP_CLOUD_RUN_SERVICE`          | Dedicated service name, e.g. `jopie-semantic-entry`                                                |
-| `GCP_DEPLOY_SERVICE_ACCOUNT`     | Deployer service account email                                                                     |
-| `GCP_RUNTIME_SERVICE_ACCOUNT`    | Separate runtime service account email                                                             |
-| `GCP_WORKLOAD_IDENTITY_PROVIDER` | Full `projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>` name   |
-| `SEMANTIC_UPLOAD_BUCKET`         | Existing private receipt upload bucket; forwarded to runtime                                       |
-| `SEMANTIC_GEMINI_SECRET`         | Secret name plus numeric version, e.g. `semantic-gemini-key:1`                                     |
-| `SEMANTIC_AI_GATEWAY_URL`        | Optional full Google AI Studio gateway base URL; paired with `SEMANTIC_AIG_TOKEN_SECRET`           |
-| `SEMANTIC_AIG_TOKEN_SECRET`      | Optional Secret Manager `name:version`, numeric version, bound to backend `CF_AIG_TOKEN`           |
-| `SEMANTIC_MODEL`                 | Optional; defaults to `gemini-3.5-flash-lite`                                                      |
-| `PUBLIC_EMAIL_NAME_MAPPING`      | Single source: JSON email-to-object map, e.g. `{"a@example.test":{"name":"甲","color":"#808080"}}` |
-| `SEMANTIC_ALLOWED_ORIGINS`       | Exact HTTPS frontend origins, comma-separated without whitespace, path, or trailing slash          |
-| `PUBLIC_SUPABASE_URL`            | Existing Supabase project HTTPS origin                                                             |
+| Name                               | Value                                                                                              |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `GCP_PROJECT_ID`                   | Selected project ID                                                                                |
+| `GCP_REGION`                       | Selected region, e.g. `asia-east1`                                                                 |
+| `GCP_ARTIFACT_REPOSITORY`          | Docker repository name                                                                             |
+| `GCP_CLOUD_RUN_SERVICE`            | Dedicated service name, e.g. `jopie-semantic-entry`                                                |
+| `GCP_DEPLOY_SERVICE_ACCOUNT`       | Deployer service account email                                                                     |
+| `GCP_RUNTIME_SERVICE_ACCOUNT`      | Separate runtime service account email                                                             |
+| `GCP_WORKLOAD_IDENTITY_PROVIDER`   | Full `projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>` name   |
+| `SEMANTIC_UPLOAD_BUCKET`           | Existing private receipt upload bucket; forwarded to runtime                                       |
+| `SEMANTIC_GEMINI_SECRET`           | Secret name plus numeric version, e.g. `semantic-gemini-key:1`                                     |
+| `SEMANTIC_AI_GATEWAY_URL`          | Optional full Google AI Studio gateway base URL; paired with `SEMANTIC_AIG_TOKEN_SECRET`           |
+| `SEMANTIC_AIG_TOKEN_SECRET`        | Optional Secret Manager `name:version`, numeric version, bound to backend `CF_AIG_TOKEN`           |
+| `SEMANTIC_SYSTEM_ONE_MODE`         | Empty or `off` by default. `shadow` and `on` are forwarded to runtime.                             |
+| `SEMANTIC_WORKERS_AI_TOKEN_SECRET` | Secret Manager `name:version`, bound to `CF_WORKERS_AI_TOKEN` only in `shadow` and `on`.           |
+| `SEMANTIC_MODEL`                   | Optional; defaults to `gemini-3.5-flash-lite`                                                      |
+| `PUBLIC_EMAIL_NAME_MAPPING`        | Single source: JSON email-to-object map, e.g. `{"a@example.test":{"name":"甲","color":"#808080"}}` |
+| `SEMANTIC_ALLOWED_ORIGINS`         | Exact HTTPS frontend origins, comma-separated without whitespace, path, or trailing slash          |
+| `PUBLIC_SUPABASE_URL`              | Existing Supabase project HTTPS origin                                                             |
 
 The existing Python release-validation step calls [`derive_member_names.py`](../services/semantic-entry/scripts/derive_member_names.py) with `vars.PUBLIC_EMAIL_NAME_MAPPING`. It requires a JSON object with email keys and object values containing non-empty string `name`; arrays, malformed JSON, missing names and invalid shapes fail deployment without echoing values. An empty object is valid. The helper discards frontend-only `color`, producing the existing `{email: name}` runtime `SEMANTIC_MEMBER_NAMES`, injected through `--env-vars-file`. The service parser is unchanged and never reads `PUBLIC_*` directly. No `vars.SEMANTIC_MEMBER_NAMES` fallback is used, and the map is not baked into the image or stored in Secret Manager. Fixture tests run with backend pytest in `semantic-entry-check.yml`.
 
@@ -209,3 +213,24 @@ Enable the gateway through these operator actions, which this PR does not perfor
 To return to direct text requests, clear both repository variables and redeploy. The workflow retains `secrets_update_strategy: overwrite`, so this removes the `CF_AIG_TOKEN` secret binding and omits the gateway URL from runtime JSON. With both variables empty, the generated runtime JSON and secret bindings are identical to the previous direct configuration. Alternatively, use Cloud Run revision traffic controls to restore a previously verified direct revision.
 
 Hosted gateway behavior is **UNVERIFIED**. Operator smoke tests must check `v1beta` acceptance, incremental SSE forwarding within the deadline, function calling with thought signatures, structured output, and 401/429/5xx body formats. Also verify whether the gateway automatically retries and whether `cf-aig-collect-log-payload: false` suppresses payloads with the configured Legacy Logs or Workers Logs backend while retaining usage/cost metadata. Offline mocks prove request construction and error handling only.
+
+### System One text routing
+
+Issue #103 reuses the #104 gateway settings. The service derives the account and gateway IDs from `SEMANTIC_AI_GATEWAY_URL`. Deployment requires that URL and both secret references, `SEMANTIC_AIG_TOKEN_SECRET` and `SEMANTIC_WORKERS_AI_TOKEN_SECRET`, for `shadow` and `on`. Incomplete router settings at runtime fall through to the existing Gemini path, where a one-sided Gemini Gateway configuration still raises the existing #104 configuration error.
+
+1. Enable the authenticated AI Gateway as described above. Raise its rate limit to account for Gemini text and up to two Workers AI calls per eligible request sharing the same gateway.
+2. Select Cloudflare Standard billing. Create a dedicated Workers AI token with only the permission needed to run inference on the account. Store it in an enabled numeric GCP Secret Manager version and grant the Cloud Run runtime service account Secret Accessor on that secret.
+3. Set both #104 gateway variables and set `SEMANTIC_WORKERS_AI_TOKEN_SECRET` to the Workers AI secret's `name:version`. Set `SEMANTIC_SYSTEM_ONE_MODE=shadow` and deploy. Shadow runs the trial alongside Gemini and uses Gemini for responses and writes. It cancels unfinished trials when the graph finishes.
+4. Review authorized hosted smoke and shadow results before setting `SEMANTIC_SYSTEM_ONE_MODE=on` and redeploying. In `on`, candidates that pass the existing validator can write directly. Ineligible requests and failed trials go through Gemini. A failed trial can take up to three seconds and leaves less time for the #102 one-time correction retry. A slow first Gemini call may leave too little time to retry.
+
+To roll back routing, set `SEMANTIC_SYSTEM_ONE_MODE=off` and redeploy. Gemini retains the #104 gateway settings. The deployment ignores `SEMANTIC_WORKERS_AI_TOKEN_SECRET` in `off` or empty mode and omits its Cloud Run binding.
+
+Cloudflare bills Workers AI usage under Standard billing. Google/GCP continues to bill Gemini usage with the existing Gemini key. Workers AI receives the user's input text, which may contain names the user typed. Clef also receives category names and IDs when it needs to choose a category. The member roster and its emails stay local. Cloudflare describes the models as zero data retention. Hosted retention and the effect of the gateway's payload logging opt-out are unverified.
+
+The `route` log uses status `system_one` or `llm` and records `mode`, `reason`, and `routerMs`. When available it adds `upstreamHttpStatus` or `exceptionType`. A completed shadow candidate can add `matches` with per-field booleans. The reason enum is `ineligible`, `configuration`, `router_timeout`, `router_error`, `low_confidence`, `mismatch`, `validation_failed`, `success`, and `shadow_timeout`.
+
+**UNVERIFIED** items require authorized hosted evidence.
+
+- Gateway acceptance of Workers AI `/ai/run` with `cf-aig-gateway-id`, whether it requires `cf-aig-authorization`, and whether dashboard metrics capture both models.
+- The Workers AI response wrapper and Clef field names.
+- Traditional Chinese accuracy, especially for payer and participant extraction, plus actual cost and latency.

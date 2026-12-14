@@ -1,0 +1,17 @@
+[
+  {"id": "personal", "text": "中午買當勞200", "note": "當勞", "amount": 200, "reason": "success"},
+  {"id": "missing-amount", "text": "昨天晚上居酒屋兩人平分", "note": "居酒屋", "amount": null, "reason": "ineligible"},
+  {"id": "guessed-amount", "text": "昨天晚上居酒屋兩人平分", "note": "居酒屋", "amount": null, "guess": 2000, "reason": "ineligible"},
+  {"id": "equal-split", "text": "昨天晚上居酒屋2000我付錢兩人平分", "note": "居酒屋", "amount": 2000, "shared": true, "reason": "success"},
+  {"id": "omitted-name", "text": "晚餐200與小明平分", "note": "晚餐", "amount": 200, "sharing": "equal_split", "reason": "mismatch"},
+  {"id": "three-members", "text": "昨天晚上居酒屋2000我付錢兩人平分", "note": "居酒屋", "amount": 2000, "shared": true, "thirdMember": true, "reason": "mismatch"},
+  {"id": "unknown-payer", "text": "昨天晚上居酒屋2000我付錢兩人平分", "note": "居酒屋", "amount": 2000, "shared": true, "payer": "丁", "reason": "mismatch"},
+  {"id": "invented-roster-payer", "text": "昨天晚上居酒屋2000我付錢兩人平分", "note": "居酒屋", "amount": 2000, "shared": true, "payer": "乙", "reason": "mismatch"},
+  {"id": "low-confidence", "text": "昨天晚上居酒屋2000我付錢兩人平分", "note": "居酒屋", "amount": 2000, "shared": true, "confidence": 0.94, "reason": "low_confidence"},
+  {"id": "other-sharing", "text": "昨天晚上居酒屋2000我付錢兩人平分", "note": "居酒屋", "amount": 2000, "sharing": "other", "reason": "mismatch"},
+  {"id": "timeout", "text": "中午買當勞200", "note": "當勞", "amount": 200, "failure": "timeout", "reason": "router_timeout"},
+  {"id": "http-500", "text": "中午買當勞200", "note": "當勞", "amount": 200, "failure": "http", "reason": "router_error"},
+  {"id": "malformed", "text": "中午買當勞200", "note": "當勞", "amount": 200, "failure": "malformed", "reason": "router_error"},
+  {"id": "missing-gateway", "text": "中午買當勞200", "note": "當勞", "amount": 200, "failure": "configuration", "reason": "configuration"},
+  {"id": "validation-rejected", "text": "中午買當勞200", "note": "當勞", "amount": 200, "duplicateCaller": true, "reason": "validation_failed"}
+]

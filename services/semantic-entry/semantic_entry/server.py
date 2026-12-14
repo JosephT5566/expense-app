@@ -1,7 +1,9 @@
 import json
+import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from functools import partial
 
 import httpx
 import uvicorn
@@ -14,11 +16,25 @@ from .graph import Dependencies
 from .handler import handle
 from .images import GcsImageStore
 from .provider import DEFAULT_MODEL, Provider
+from .router import parse_mode, route_expense
 from .supabase import SupabaseAdapter
 
 # Force external payload tracing off, including environment-enabled tracing.
 os.environ["LANGCHAIN_TRACING_V2"] = "false"
 os.environ["LANGSMITH_TRACING"] = "false"
+
+
+def allow_httpx_log(record: logging.LogRecord) -> bool:
+    # HTTPX's INFO request log includes the Workers AI account ID in the URL.
+    return not (
+        isinstance(record.args, tuple)
+        and any(
+            isinstance(arg, httpx.URL)
+            and arg.host == "api.cloudflare.com"
+            and arg.path.startswith("/client/v4/accounts/")
+            for arg in record.args
+        )
+    )
 
 
 def environment_dependencies(client: httpx.AsyncClient) -> Dependencies:
@@ -47,6 +63,9 @@ def environment_dependencies(client: httpx.AsyncClient) -> Dependencies:
         gateway_url=os.environ.get("SEMANTIC_AI_GATEWAY_URL", ""),
         gateway_token=os.environ.get("CF_AIG_TOKEN", ""),
     )
+    router_mode = parse_mode(os.environ.get("SEMANTIC_SYSTEM_ONE_MODE"))
+    if router_mode != "off":
+        logging.getLogger("httpx").addFilter(allow_httpx_log)
     return Dependencies(
         adapter,
         provider,
@@ -57,6 +76,18 @@ def environment_dependencies(client: httpx.AsyncClient) -> Dependencies:
             if o.strip()
         ),
         stream_entry=provider.stream,
+        router_mode=router_mode,
+        route_expense=(
+            partial(
+                route_expense,
+                client=client,
+                gateway_url=provider.gateway_url,
+                gateway_token=provider.gateway_token,
+                workers_token=os.environ.get("CF_WORKERS_AI_TOKEN", ""),
+            )
+            if router_mode != "off"
+            else None
+        ),
         extract_drafts=DraftProvider(
             api_key=os.environ.get("GEMINI_API_KEY", ""),
             model=os.environ.get("SEMANTIC_MODEL", DEFAULT_MODEL),
