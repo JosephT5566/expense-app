@@ -168,7 +168,7 @@ Create the GitHub environment `semantic-entry-production`, restrict it to `maste
 | `SEMANTIC_AI_GATEWAY_URL`          | Optional full Google AI Studio gateway base URL; paired with `SEMANTIC_AIG_TOKEN_SECRET`           |
 | `SEMANTIC_AIG_TOKEN_SECRET`        | Optional Secret Manager `name:version`, numeric version, bound to backend `CF_AIG_TOKEN`           |
 | `SEMANTIC_SYSTEM_ONE_MODE`         | Empty or `off` by default. `shadow` and `on` are forwarded to runtime.                             |
-| `SEMANTIC_WORKERS_AI_TOKEN_SECRET` | Optional Secret Manager `name:version`, bound to backend `CF_WORKERS_AI_TOKEN` when set            |
+| `SEMANTIC_WORKERS_AI_TOKEN_SECRET` | Secret Manager `name:version`, bound to `CF_WORKERS_AI_TOKEN` only in `shadow` and `on`.           |
 | `SEMANTIC_MODEL`                   | Optional; defaults to `gemini-3.5-flash-lite`                                                      |
 | `PUBLIC_EMAIL_NAME_MAPPING`        | Single source: JSON email-to-object map, e.g. `{"a@example.test":{"name":"甲","color":"#808080"}}` |
 | `SEMANTIC_ALLOWED_ORIGINS`         | Exact HTTPS frontend origins, comma-separated without whitespace, path, or trailing slash          |
@@ -216,16 +216,16 @@ Hosted gateway behavior is **UNVERIFIED**. Operator smoke tests must check `v1be
 
 ### System One text routing
 
-Issue #103 reuses the #104 gateway settings. The service derives the account and gateway IDs from `SEMANTIC_AI_GATEWAY_URL`. Deployment requires that URL and both secret references, `SEMANTIC_AIG_TOKEN_SECRET` and `SEMANTIC_WORKERS_AI_TOKEN_SECRET`, for `shadow` and `on`. Incomplete router settings at runtime fall through to the existing Gemini path, which applies its own gateway validation.
+Issue #103 reuses the #104 gateway settings. The service derives the account and gateway IDs from `SEMANTIC_AI_GATEWAY_URL`. Deployment requires that URL and both secret references, `SEMANTIC_AIG_TOKEN_SECRET` and `SEMANTIC_WORKERS_AI_TOKEN_SECRET`, for `shadow` and `on`. Incomplete router settings at runtime fall through to the existing Gemini path, where a one-sided Gemini Gateway configuration still raises the existing #104 configuration error.
 
 1. Enable the authenticated AI Gateway as described above. Raise its rate limit to account for Gemini text and up to two Workers AI calls per eligible request sharing the same gateway.
 2. Select Cloudflare Standard billing. Create a dedicated Workers AI token with only the permission needed to run inference on the account. Store it in an enabled numeric GCP Secret Manager version and grant the Cloud Run runtime service account Secret Accessor on that secret.
 3. Set both #104 gateway variables and set `SEMANTIC_WORKERS_AI_TOKEN_SECRET` to the Workers AI secret's `name:version`. Set `SEMANTIC_SYSTEM_ONE_MODE=shadow` and deploy. Shadow runs the trial alongside Gemini and uses Gemini for responses and writes. It cancels unfinished trials when the graph finishes.
-4. Review authorized hosted smoke and shadow results before setting `SEMANTIC_SYSTEM_ONE_MODE=on` and redeploying. In `on`, candidates that pass the existing validator can write directly. Ineligible requests and failed trials go through Gemini.
+4. Review authorized hosted smoke and shadow results before setting `SEMANTIC_SYSTEM_ONE_MODE=on` and redeploying. In `on`, candidates that pass the existing validator can write directly. Ineligible requests and failed trials go through Gemini. A failed trial can take up to three seconds and leaves less time for the #102 one-time correction retry. A slow first Gemini call may leave too little time to retry.
 
-To roll back routing, set `SEMANTIC_SYSTEM_ONE_MODE=off` and redeploy. Gemini retains the #104 gateway settings. Clear `SEMANTIC_WORKERS_AI_TOKEN_SECRET` as well to remove its Cloud Run binding.
+To roll back routing, set `SEMANTIC_SYSTEM_ONE_MODE=off` and redeploy. Gemini retains the #104 gateway settings. The deployment ignores `SEMANTIC_WORKERS_AI_TOKEN_SECRET` in `off` or empty mode and omits its Cloud Run binding.
 
-Cloudflare bills Workers AI usage under Standard billing. Google/GCP continues to bill Gemini usage with the existing Gemini key. Workers AI receives the user's input text and, when Clef needs to choose a category, the category names and IDs. The service keeps its member roster, names, and emails local to the router. Any names typed by the user are part of the submitted text. Cloudflare describes the models as zero data retention. Hosted retention and the effect of the gateway's payload logging opt-out are unverified.
+Cloudflare bills Workers AI usage under Standard billing. Google/GCP continues to bill Gemini usage with the existing Gemini key. Workers AI receives the user's input text, which may contain names the user typed. Clef also receives category names and IDs when it needs to choose a category. The member roster and its emails stay local. Cloudflare describes the models as zero data retention. Hosted retention and the effect of the gateway's payload logging opt-out are unverified.
 
 The `route` log uses status `system_one` or `llm` and records `mode`, `reason`, and `routerMs`. When available it adds `upstreamHttpStatus` or `exceptionType`. A completed shadow candidate can add `matches` with per-field booleans. The reason enum is `ineligible`, `configuration`, `router_timeout`, `router_error`, `low_confidence`, `mismatch`, `validation_failed`, `success`, and `shadow_timeout`.
 

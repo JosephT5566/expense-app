@@ -42,13 +42,14 @@ UNSUPPORTED = re.compile(
     r"退款|退費|退貨|撤回|取消|撤銷|刪除|更正|修正|改成|改為|改一下|"
     r"(?<![a-z])(?:USD|JPY|EUR|CNY|RMB|HKD|KRW|GBP|AUD|CAD|SGD|THB|refund|undo|correct)(?![a-z])|"
     r"外幣|美金|美元|日圓|日元|日幣|歐元|人民幣|港幣|韓元|英鎊|泰銖|澳幣|[$＄€¥￥£₩]|"
-    r"比較貴|比較多|比較少|多付|少付|多出|少出|比例|各付|各出|我出|他出|她出|"
-    r"差額|差價|百分之|單價|每位|每張|%|％",
+    r"貴|便宜|比較多|比較少|多付|少付|多出|少出|比例|各付|各出|我出|他出|她出|"
+    r"差|百分之|單價|每位|每張|每個人|每個|%|％",
     re.IGNORECASE | re.ASCII,
 )
 UNSUPPORTED_NUMBER = re.compile(
-    r"[０-９]|[零〇一二兩三四五六七八九十百千萬億]+\s*(?:元|塊|圓)|"
+    r"[０-９]|[零〇一二兩三四五六七八九十百千萬億]+\s*(?:元|塊|圓|百|千|萬)|"
     r"(?:[-−＋+]|負)\s*[0-9]|[.．][0-9]|[0-9][eE][+-]?[0-9]|"
+    r"第\s*[0-9]|[0-9]\s*[人位個份張次杯碗件天晚月日號點時分歲%]|"
     r"(?:每人|一個人|一位|一張)\s*[零〇一二兩三四五六七八九十百千萬億]"
 )
 
@@ -118,7 +119,7 @@ def resolve_workers_ai(
     )
 
 
-CLAIRIC_FIELDS = {
+CLAIRIC_FIELDS: dict[str, JSON] = {
     "note": {"type": "text", "description": "支出品項的原文片段，不含金額"},
     "amount": {"type": "number", "integer": True, "description": "台幣支出總金額"},
     "payer_name": {"type": "text", "description": "明示付款人的原文名稱，沒提到則空"},
@@ -146,34 +147,47 @@ def probability(value: object) -> float:
 
 
 def parse_workers_response(
-    payload: JSON, keys: dict[str, str], *, section: str
+    payload: JSON, definitions: dict[str, JSON], *, section: str
 ) -> tuple[JSON, int]:
     # UNVERIFIED: REST wrapping and Clef probability names are provisional.
     result = payload.get("result", payload)
-    answers = result.get(section, result.get("answers", result))
+    answers = result[section]
     tokens = result.get("usage", payload.get("usage", {})).get("input_tokens", 0)
     if type(tokens) is not int or tokens < 0 or payload.get("success") is False:
         raise ValueError("Invalid Workers AI result")
     parsed: JSON = {}
-    for key, kind in keys.items():
+    for key, definition in definitions.items():
         answer = answers[key]
-        if kind == "field":
+        if section == "fields":
+            value = answer["value"]
+            if (
+                key == "participant_names"
+                and value is not None
+                and not isinstance(value, list)
+            ):
+                raise ValueError("Invalid participant names")
             parsed[key] = (
-                answer["value"],
+                value,
                 probability(answer["confidence"]),
                 probability(answer["p_null"]),
             )
-        elif kind == "choice":
+        elif definition["type"] == "choice":
             options = answer.get(
                 "probabilities", answer.get("probs", answer.get("choices", answer))
             )
-            scores = {option: probability(score) for option, score in options.items()}
+            scores = {
+                option: probability(options[option])
+                for option in definition["criteria"]
+            }
+            if scores.keys() != options.keys():
+                raise ValueError("Unexpected choice options")
             parsed[key] = max(scores.items(), key=lambda item: item[1])
         else:
-            yes = answer.get(
-                "p_yes", answer.get("yes_probability", answer.get("probability"))
-            )
-            if yes is None:
+            for name in ("p_yes", "yes_probability", "probability"):
+                if name in answer:
+                    yes = answer[name]
+                    break
+            else:
                 yes = answer.get("probabilities", answer)["yes"]
             parsed[key] = probability(yes)
     return parsed, tokens
@@ -191,10 +205,12 @@ def clairic_values(
         (amount is not None and type(amount) not in (int, float))
         or (note is not None and not isinstance(note, str))
         or (payer is not None and not isinstance(payer, str))
-        or (participants is not None and not isinstance(participants, list))
         or (count is not None and type(count) not in (int, float))
     ):
         raise ValueError("Invalid Clairic value")
+    source = text.casefold()
+    if payer is not None and (not payer or payer.casefold() not in source):
+        return "mismatch", None
     if (
         confidence < AMOUNT_CONFIDENCE
         or p_null > AMOUNT_NULL_LIMIT
@@ -207,6 +223,10 @@ def clairic_values(
         not safe_integer(amount, 1)
         or amount != expected_amount
         or amount > MAX_EXPENSE_AMOUNT
+        or not any(
+            int(digits.replace(",", "").replace("，", "")) == expected_amount
+            for digits in AMOUNT.findall(text)
+        )
         or not note
         or not 1 <= len(note.strip()) <= 40
         or note.strip() not in text
@@ -226,6 +246,8 @@ def clairic_values(
         name = item["value"]
         if not isinstance(name, str):
             raise ValueError("Invalid participant name")
+        if not name or name.casefold() not in source:
+            return "mismatch", None
         if probability(item["confidence"]) < FIELD_CONFIDENCE:
             return "low_confidence", None
         member, error = resolve_member(name, context)
@@ -237,6 +259,7 @@ def clairic_values(
         "amount": int(amount),
         "note": note.strip(),
         "payer": payer_member,
+        "payer_name": payer,
         "names": names,
         "ids": ids,
         "count": count,
@@ -290,6 +313,18 @@ def map_extraction(
                 return "mismatch", None
             ids = [caller["id"], *ids]
         elif not ids:
+            text = request["text"].casefold()
+            payer_name = (fields["payer_name"] or "").casefold()
+            if re.search(r"[與跟和幫替]\s*[^\W我]", text) or any(
+                identifier in text and identifier not in {"", "我", payer_name}
+                for member in context["members"]
+                if member["email"].casefold() != context["currentUserEmail"].casefold()
+                for identifier in (
+                    member["name"].casefold(),
+                    member["email"].casefold(),
+                )
+            ):
+                return "mismatch", None
             ids = [member["id"] for member in context["members"]]
         if (
             len(set(ids)) < 2
@@ -354,7 +389,7 @@ async def route_expense(
         async with asyncio.timeout(ROUTER_TIMEOUT):
             payload = await call("clairic", fields=CLAIRIC_FIELDS)
             answers, clairic_tokens = parse_workers_response(
-                payload, dict.fromkeys(CLAIRIC_FIELDS, "field"), section="fields"
+                payload, CLAIRIC_FIELDS, section="fields"
             )
             reason, fields = clairic_values(
                 answers, request["text"], expected_amount, context
@@ -381,7 +416,7 @@ async def route_expense(
             payload = await call("clef", questions=questions)
             decisions, clef_tokens = parse_workers_response(
                 payload,
-                {key: question["type"] for key, question in questions.items()},
+                questions,
                 section="questions",
             )
             reason, raw = map_extraction(

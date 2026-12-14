@@ -497,24 +497,31 @@ async def invoke(
             return
         if task.cancelled():
             return
-        candidate, details = task.result()
-        if candidate:
-            fast = candidate["validation"]["expense"]
-            llm = (validation or {}).get("expense", {})
-            details["matches"] = {
-                key: key in llm and fast[key] == llm[key]
-                for key in (
-                    "note",
-                    "amount",
-                    "currency",
-                    "ts",
-                    "payer_email",
-                    "scope",
-                    "shares_json",
-                    "category_id",
-                )
-            }
-        log("route", "llm", details)
+        try:
+            candidate, details = task.result()
+            if candidate:
+                fast = candidate["validation"]["expense"]
+                llm = (validation or {}).get("expense", {})
+                details["matches"] = {
+                    key: key in llm and fast[key] == llm[key]
+                    for key in (
+                        "note",
+                        "amount",
+                        "currency",
+                        "ts",
+                        "payer_email",
+                        "scope",
+                        "shares_json",
+                        "category_id",
+                    )
+                }
+            log("route", "llm", details)
+        except Exception as error:
+            log(
+                "route",
+                "llm",
+                {"reason": "router_error", "exceptionType": type(error).__name__},
+            )
 
     async def retry_validation(state: State) -> JSON:
         nonlocal active_node, retried

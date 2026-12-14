@@ -87,10 +87,11 @@ jobs:
                   workers_secret = os.environ.get('SEMANTIC_WORKERS_AI_TOKEN_SECRET', '')
                   if system_one_mode not in ('', 'off', 'shadow', 'on'):
                     raise SystemExit('Invalid configuration: SEMANTIC_SYSTEM_ONE_MODE')
-                  if workers_secret and not re.fullmatch(patterns['SEMANTIC_GEMINI_SECRET'], workers_secret):
-                    raise SystemExit('Invalid configuration: SEMANTIC_WORKERS_AI_TOKEN_SECRET')
-                  if system_one_mode in ('shadow', 'on') and not all((gateway_url, gateway_secret, workers_secret)):
-                    raise SystemExit('Set SEMANTIC_AI_GATEWAY_URL, SEMANTIC_AIG_TOKEN_SECRET and SEMANTIC_WORKERS_AI_TOKEN_SECRET for shadow or on')
+                  if system_one_mode in ('shadow', 'on'):
+                    if workers_secret and not re.fullmatch(patterns['SEMANTIC_GEMINI_SECRET'], workers_secret):
+                      raise SystemExit('Invalid configuration: SEMANTIC_WORKERS_AI_TOKEN_SECRET')
+                    if not all((gateway_url, gateway_secret, workers_secret)):
+                      raise SystemExit('Set SEMANTIC_AI_GATEWAY_URL, SEMANTIC_AIG_TOKEN_SECRET and SEMANTIC_WORKERS_AI_TOKEN_SECRET for shadow or on')
                   if bool(gateway_url) != bool(gateway_secret):
                     raise SystemExit('Set both SEMANTIC_AI_GATEWAY_URL and SEMANTIC_AIG_TOKEN_SECRET, or leave both empty')
                   if gateway_url:
@@ -128,7 +129,7 @@ jobs:
                   bindings = f"GEMINI_API_KEY={os.environ['SEMANTIC_GEMINI_SECRET']}\n"
                   if gateway_secret:
                     bindings += f"CF_AIG_TOKEN={gateway_secret}\n"
-                  if workers_secret:
+                  if system_one_mode in ('shadow', 'on'):
                     bindings += f"CF_WORKERS_AI_TOKEN={workers_secret}\n"
                   with open(os.environ['GITHUB_ENV'],'a') as output:
                     output.write(f'SEMANTIC_SECRET_BINDINGS<<SEMANTIC_SECRET_BINDINGS\n{bindings}\nSEMANTIC_SECRET_BINDINGS\n')

@@ -45,7 +45,12 @@ def clairic(note="午餐", amount=851):
 def clef(sharing="personal"):
     return {
         "category": {"probabilities": {CATEGORY: 0.85, OTHER_CATEGORY["id"]: 0.15}},
-        "sharing": {"probabilities": {sharing: 0.90}},
+        "sharing": {
+            "probabilities": {
+                option: 0.90 if option == sharing else 0.05
+                for option in ("personal", "equal_split", "other")
+            }
+        },
         "multiple": {"p_yes": 0.10},
         "instruction": {"p_yes": 0.10},
     }
@@ -158,10 +163,37 @@ def test_mode(mode, expected):
         "餐" * 80 + "1",
         "午餐負200",
         "午餐1,00",
+        "3人平分晚餐",
+        "晚餐300比較便宜",
+        "每個人300晚餐",
+        "午餐200加兩百晚餐",
+        "晚餐300 份",
+        "第 3 道晚餐",
+        "加油200多出",
+        "加油200少出",
+        "晚餐200差10塊",
     ],
 )
-def test_gate_ineligible_text(text):
-    assert router.gate({**REQUEST, "text": text}, CONTEXT, False) is None
+async def test_gate_ineligible_text(text):
+    mock = replies(clairic(), clef())
+    assert await run_router(mock, request={**REQUEST, "text": text}) == (
+        "ineligible",
+        None,
+        {},
+    )
+    mock.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "text,amount",
+    [
+        ("中午買當勞200", 200),
+        ("昨天晚上居酒屋2000我付錢兩人平分", 2000),
+        ("加油200", 200),
+    ],
+)
+def test_gate_accepts_supported_expenses(text, amount):
+    assert router.gate({**REQUEST, "text": text}, CONTEXT, False)[0] == amount
 
 
 @pytest.mark.parametrize(
@@ -220,8 +252,18 @@ async def test_thresholds_at_boundary_and_answer_aliases(wrapped):
         ("fields", "payer_name", field("我", 0.899), 1),
         ("fields", "participant_names", field([field("乙", 0.899)]), 1),
         ("fields", "participant_count", field(2, 0.899), 1),
-        ("questions", "category", {"probabilities": {CATEGORY: 0.849}}, 2),
-        ("questions", "sharing", {"probabilities": {"personal": 0.899}}, 2),
+        (
+            "questions",
+            "category",
+            {"probabilities": {CATEGORY: 0.849, OTHER_CATEGORY["id"]: 0.15}},
+            2,
+        ),
+        (
+            "questions",
+            "sharing",
+            {"probabilities": {"personal": 0.899, "equal_split": 0.05, "other": 0.05}},
+            2,
+        ),
         ("questions", "multiple", {"p_yes": 0.101}, 2),
         ("questions", "instruction", {"p_yes": 0.101}, 2),
     ],
@@ -231,7 +273,11 @@ async def test_below_threshold(section, key, value, calls):
     (fields if section == "fields" else questions)[key] = value
     mock = replies(fields, questions)
     context = {**CONTEXT, "categories": [*CONTEXT["categories"], OTHER_CATEGORY]}
-    assert (await run_router(mock, context=context))[0] == "low_confidence"
+    assert (
+        await run_router(
+            mock, context=context, request={**REQUEST, "text": "午餐851我跟乙平分"}
+        )
+    )[0] == "low_confidence"
     assert mock.await_count == calls
 
 
@@ -245,6 +291,8 @@ async def test_below_threshold(section, key, value, calls):
         ("note", field("餐" * 41)),
         ("note", field("晚餐")),
         ("payer_name", field("丁")),
+        ("payer_name", field("乙")),
+        ("participant_names", field([field("乙")])),
         ("payer_name", field("__ambiguous__")),
         ("participant_names", field([field("乙"), field("乙")])),
     ],
@@ -276,7 +324,7 @@ async def test_category_must_exist():
         clairic(), {**clef(), "category": {"probabilities": {"unknown": 0.99}}}
     )
     context = {**CONTEXT, "categories": [*CONTEXT["categories"], OTHER_CATEGORY]}
-    assert (await run_router(mock, context=context))[0] == "mismatch"
+    assert (await run_router(mock, context=context))[0] == "router_error"
 
 
 async def test_duplicate_member_name():
@@ -285,7 +333,11 @@ async def test_duplicate_member_name():
         "members": [*CONTEXT["members"], {**THIRD_MEMBER, "name": "乙"}],
     }
     mock = replies({**clairic(), "payer_name": field("乙")}, clef("equal_split"))
-    assert (await run_router(mock, context=context))[0] == "mismatch"
+    assert (
+        await run_router(
+            mock, context=context, request={**REQUEST, "text": "午餐851乙付錢"}
+        )
+    )[0] == "mismatch"
     mock.assert_awaited_once()
 
 
@@ -298,6 +350,10 @@ async def test_duplicate_member_name():
         (["我"], None, "午餐851跟我平分", None),
         ([], None, "午餐851大家平分", ["a", "b", "c"]),
         ([], 2, "午餐851兩人平分", None),
+        ([], None, "午餐851乙平分", None),
+        ([], None, "午餐851 C@EXAMPLE.TEST 平分", None),
+        ([], None, "午餐851幫小明平分", None),
+        ([], None, "午餐851跟我一起平分", ["a", "b", "c"]),
     ],
 )
 async def test_equal_split_mapping(names, count, text, expected):
@@ -359,6 +415,47 @@ async def test_missing_answer_is_router_error():
     )
 
 
+@pytest.mark.parametrize(
+    "section,key,value",
+    [
+        ("fields", "participant_names", None),
+        ("fields", "participant_names", field("乙")),
+        ("fields", "participant_names", {"confidence": 0.90, "p_null": 0.05}),
+        ("questions", "sharing", {"probabilities": {"equal_split": 0.99}}),
+        (
+            "questions",
+            "sharing",
+            {"probabilities": {"personal": 0.90, "equal_split": 0, "other": 1.01}},
+        ),
+        ("questions", "multiple", {"p_yes": None, "yes": 0}),
+        ("questions", "instruction", {"p_yes": -0.01}),
+    ],
+)
+async def test_malformed_answers(section, key, value):
+    fields, questions = clairic(), clef()
+    answers = fields if section == "fields" else questions
+    if value is None:
+        del answers[key]
+    else:
+        answers[key] = value
+    reason, candidate, _ = await run_router(replies(fields, questions))
+    assert (reason, candidate) == ("router_error", None)
+
+
+async def test_explicit_null_participants_are_empty():
+    fields = {**clairic(), "participant_names": field(None)}
+    assert (await run_router(replies(fields, clef())))[0] == "success"
+
+
+async def test_amount_guess_without_source_is_rejected(monkeypatch):
+    monkeypatch.setattr(router, "gate", lambda *_: (2000, {}))
+    mock = replies(clairic("居酒屋", 2000), clef("equal_split"))
+    assert await run_router(
+        mock, request={**REQUEST, "text": "昨天晚上居酒屋兩人平分"}
+    ) == ("mismatch", None, {})
+    mock.assert_awaited_once()
+
+
 def router_events(deps):
     return [
         call.args[0]
@@ -390,6 +487,16 @@ async def graph_run(deps, request, mock, *, mode="on", config=CONFIG, **callback
     ids=lambda case: case["id"],
 )
 async def test_router_fixture(setup, case, monkeypatch):
+    paid_calls = 0
+
+    async def reject_network(*_args, **_kwargs):
+        nonlocal paid_calls
+        paid_calls += 1
+        raise AssertionError("Expected a mocked HTTP transport")
+
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport, "handle_async_request", reject_network
+    )
     deps, adapter = graph_setup(setup)
     request = {**REQUEST, "text": case["text"], "referenceDate": "2026-02-28"}
     if case.get("duplicateCaller"):
@@ -437,6 +544,7 @@ async def test_router_fixture(setup, case, monkeypatch):
         on_correction=correction,
         on_persisting=persisting,
     )
+    assert paid_calls == 0
     (event,) = router_events(deps)
     assert event["reason"] == case["reason"]
     adapter.consume_quota.assert_awaited_once()
@@ -561,6 +669,33 @@ async def test_shadow_uses_llm_and_logs_only_matches(setup, slow_router):
             "a" * 32,
         )
     )
+
+
+async def test_shadow_task_error_preserves_response(setup):
+    deps, _ = graph_setup(setup)
+    expected = await invoke(REQUEST, "synthetic-auth", deps)
+    shadow_task = None
+
+    async def route(*_args):
+        nonlocal shadow_task
+        shadow_task = asyncio.current_task()
+        return "mismatch", None, {}
+
+    def clock():
+        if asyncio.current_task() is shadow_task:
+            raise RuntimeError("private exception message")
+        return 0
+
+    deps.clock = clock
+    deps.route_expense = route
+    deps.router_mode = "shadow"
+    assert await invoke(REQUEST, "synthetic-auth", deps) == expected
+    (event,) = router_events(deps)
+    assert {
+        key: value
+        for key, value in event.items()
+        if key not in {"requestId", "node", "elapsedMs"}
+    } == {"status": "llm", "reason": "router_error", "exceptionType": "RuntimeError"}
 
 
 async def test_fast_path_sse(setup):
