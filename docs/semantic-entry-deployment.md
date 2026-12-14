@@ -231,6 +231,8 @@ The `route` log uses status `system_one` or `llm` and records `mode`, `reason`, 
 
 Clairic requests use `fields` with typed specifications, `instructions`, and `items: "text"` for participant names. Clef requests use `questions` with `type`, `instructions`, and `criteria` for choices. Both models return `answers`. 請求/回應格式依 2026-12-14 的 Cloudflare 官方文件，尚未對線上驗證。
 
+The amount gate excludes standalone numeric dates from the amount scan and sends explicit date uncertainty to Gemini. A truncated Clairic result or a field marked invalid or incomplete triggers `router_error` before any Clef call. The parser accepts omitted `valid` and `complete` flags. A Clef choice triggers `router_error` if its probabilities sum outside 0.99–1.01 or its selected option fails to have the highest probability.
+
 **UNVERIFIED** items require authorized hosted evidence.
 
 - Gateway acceptance of Workers AI `/ai/run` with `cf-aig-gateway-id`, whether it requires `cf-aig-authorization`, and whether dashboard metrics capture both models.

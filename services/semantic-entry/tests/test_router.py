@@ -88,7 +88,7 @@ def clef(sharing="personal"):
     }
 
 
-def replies(fields, questions, *, failure=None, wrapped=False):
+def replies(fields, questions, *, failure=None, wrapped=False, truncated=False):
     async def respond(request):
         assert request.url.host == "api.cloudflare.com"
         model = request.url.path.rsplit("/", 1)[-1]
@@ -163,7 +163,7 @@ def replies(fields, questions, *, failure=None, wrapped=False):
             },
         }
         if model == "clairic":
-            payload["truncated"] = False
+            payload["truncated"] = truncated
         # UNVERIFIED: Tolerate the REST result/success wrapper.
         return httpx.Response(
             200, json={"result": payload, "success": True} if wrapped else payload
@@ -257,6 +257,8 @@ async def test_gate_ineligible_text(text):
         ("12月12日 買牛奶 167", 167),
         ("2026/12/12 午餐 120", 120),
         ("2026-12-12 午餐 120", 120),
+        ("買牛奶167 12/12", 167),
+        ("(12/12) 買牛奶 167", 167),
         ("12/12 兩人平分 200", 200),
     ],
 )
@@ -278,6 +280,12 @@ def test_gate_ignores_date_numbers(text, amount):
         "12/15 買牛奶 167",
         "12/12 午餐 120 晚餐 200",
         "１２/１２ 買牛奶 167",
+        "3/4 杯 120",
+        "12/12/120 牛奶",
+        "12/12167 買牛奶",
+        "牛奶 3.12/12 120",
+        "3-4 牛奶 120",
+        "日期不確定 12/12 買牛奶 167",
     ],
 )
 def test_gate_rejects_ambiguous_amounts_and_dates(text):
@@ -511,6 +519,36 @@ async def test_missing_answer_is_router_error():
 
 
 @pytest.mark.parametrize(
+    "key", ["payer_name", "participant_names", "participant_count"]
+)
+@pytest.mark.parametrize(
+    "flags",
+    [{"valid": False}, {"complete": False}, {"valid": False, "complete": False}],
+)
+async def test_invalid_or_incomplete_clairic_answer_skips_clef(key, flags):
+    fields = clairic()
+    fields[key].update(value=None, **flags)
+    mock = replies(fields, clef())
+    assert await run_router(mock) == (
+        "router_error",
+        None,
+        {"exceptionType": "ValueError"},
+    )
+    mock.assert_awaited_once()
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_truncated_clairic_response_skips_clef(wrapped):
+    mock = replies(clairic(), clef(), truncated=True, wrapped=wrapped)
+    assert await run_router(mock) == (
+        "router_error",
+        None,
+        {"exceptionType": "ValueError"},
+    )
+    mock.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
     "section,key,value",
     [
         ("fields", "participant_names", None),
@@ -530,6 +568,13 @@ async def test_missing_answer_is_router_error():
             "sharing",
             choice({"personal": 0.90, "equal_split": 0, "other": 1.01}),
         ),
+        (
+            "questions",
+            "sharing",
+            choice({"personal": 0.90, "equal_split": 0.10, "other": 0.10}),
+        ),
+        ("questions", "sharing", {**clef()["sharing"], "choice": "equal_split"}),
+        ("questions", "sharing", {**clef()["sharing"], "choice": "unknown"}),
         ("questions", "multiple", noul(None)),
         ("questions", "instruction", noul(-0.01)),
     ],

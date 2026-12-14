@@ -3,12 +3,13 @@
 import asyncio
 import re
 import unicodedata
+from math import fsum
 from typing import Literal
 
 import httpx
 
 from .contracts import JSON, safe_integer
-from .date_parse import parse_expense_date, strip_date_tokens
+from .date_parse import DATE_UNCERTAIN, parse_expense_date, strip_date_tokens
 from .enrich import UNIT_PRICE
 from .errors import SemanticError
 from .gateway import resolve_gateway
@@ -72,6 +73,7 @@ def gate(
         or request.get("images")
         or len(text) > 80
         or UNSUPPORTED.search(text)
+        or DATE_UNCERTAIN.search(text)
         or UNIT_PRICE.search(text)
     ):
         return None
@@ -157,6 +159,10 @@ def parse_workers_response(
 ) -> tuple[JSON, int]:
     # UNVERIFIED: Whether REST /ai/run wraps answers in a result object.
     result = payload.get("result", payload)
+    if section == "fields" and (
+        payload.get("truncated") is True or result.get("truncated") is True
+    ):
+        raise ValueError("Truncated Clairic result")
     answers = result["answers"]
     tokens = result.get("usage", payload.get("usage", {})).get("input_tokens", 0)
     if type(tokens) is not int or tokens < 0 or payload.get("success") is False:
@@ -165,6 +171,8 @@ def parse_workers_response(
     for key, definition in definitions.items():
         answer = answers[key]
         if section == "fields":
+            if answer.get("valid") is False or answer.get("complete") is False:
+                raise ValueError("Invalid or incomplete Clairic answer")
             value = answer["value"]
             if definition["type"] == "list":
                 if value is None:
@@ -199,7 +207,15 @@ def parse_workers_response(
                 option: probability(options[option])
                 for option in definition["criteria"]
             }
-            parsed[key] = max(scores.items(), key=lambda item: item[1])
+            choice = answer.get("choice")
+            if (
+                not 0.99 <= fsum(scores.values()) <= 1.01
+                or not isinstance(choice, str)
+                or choice not in scores
+                or scores[choice] != max(scores.values())
+            ):
+                raise ValueError("Invalid choice probabilities or selection")
+            parsed[key] = (choice, scores[choice])
         else:
             parsed[key] = probability(answer["noul"])
     return parsed, tokens

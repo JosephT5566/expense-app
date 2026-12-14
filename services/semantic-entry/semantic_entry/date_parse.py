@@ -69,13 +69,28 @@ def _add_span(spans: list[tuple[int, int]], start: int, end: int) -> None:
 
 
 def strip_date_tokens(text: str) -> str:
-    """Replace numeric date spans with spaces, using the parser's precedence."""
+    """Replace standalone numeric dates with spaces, using the parser's precedence."""
     spans: list[tuple[int, int]] = []
+    removable: list[tuple[int, int]] = []
     for pattern in (FULL_DATE, MONTH_DAY_CN, MONTH_DAY_NUM):
         for match in pattern.finditer(text):
-            if not _occupied(spans, match.start(), match.end()):
-                spans.append(match.span())
-    for start, end in sorted(spans, reverse=True):
+            start, end = match.span()
+            if _occupied(spans, start, end):
+                continue
+            spans.append((start, end))
+            token = match.group().rstrip()
+            end = start + len(token)
+            if (
+                (start > 0 and text[start - 1] in "0123456789./-−+")
+                or re.match(
+                    r"[0-9./-]|\s*(?:[人位個份張次杯碗件天晚時分歲%]|點(?!心))",
+                    text[end:],
+                )
+                or (pattern is MONTH_DAY_NUM and "/" not in token)
+            ):
+                continue
+            removable.append((start, end))
+    for start, end in sorted(removable, reverse=True):
         text = text[:start] + " " + text[end:]
     return text
 
