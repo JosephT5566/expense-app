@@ -28,35 +28,67 @@ THIRD_MEMBER = {"id": "c", "email": "c@example.test", "name": "丙"}
 EVALS = Path(__file__).resolve().parents[1] / "evals"
 
 
-def field(value, confidence=0.90, p_null=0.05):
-    return {"value": value, "confidence": confidence, "p_null": p_null}
+def field(value, confidence=0.90, p_null=0.05, *, kind=None):
+    return {
+        "type": kind or ("number" if isinstance(value, (int, float)) else "text"),
+        "value": value,
+        "confidence": confidence,
+        "p_null": p_null,
+        "span": None,
+    }
+
+
+def participants(names, confidences=None):
+    return {
+        "type": "list",
+        "value": names,
+        "confidence": 0.90,
+        "spans": [None for _ in names or []],
+        "confidences": [0.90 for _ in names or []]
+        if confidences is None
+        else confidences,
+    }
 
 
 def clairic(note="午餐", amount=851):
     return {
-        "note": field(note),
-        "amount": field(amount, 0.95),
+        "note": {**field(note), "span": [0, len(note)]},
+        "amount": field(amount, 0.95, kind="number"),
         "payer_name": field(None),
-        "participant_names": field([]),
-        "participant_count": field(None),
+        "participant_names": participants([]),
+        "participant_count": field(None, kind="number"),
     }
+
+
+def choice(probabilities):
+    selected = max(probabilities, key=probabilities.get)
+    return {
+        "type": "choice",
+        "choice": selected,
+        "confidence": probabilities[selected],
+        "probabilities": probabilities,
+    }
+
+
+def noul(yes):
+    return {"type": "noul", "noul": yes}
 
 
 def clef(sharing="personal"):
     return {
-        "category": {"probabilities": {CATEGORY: 0.85, OTHER_CATEGORY["id"]: 0.15}},
-        "sharing": {
-            "probabilities": {
+        "category": choice({CATEGORY: 0.85, OTHER_CATEGORY["id"]: 0.15}),
+        "sharing": choice(
+            {
                 option: 0.90 if option == sharing else 0.05
                 for option in ("personal", "equal_split", "other")
             }
-        },
-        "multiple": {"p_yes": 0.10},
-        "instruction": {"p_yes": 0.10},
+        ),
+        "multiple": noul(0.10),
+        "instruction": noul(0.10),
     }
 
 
-def replies(fields, questions, *, failure=None, wrapped=True):
+def replies(fields, questions, *, failure=None, wrapped=False):
     async def respond(request):
         assert request.url.host == "api.cloudflare.com"
         model = request.url.path.rsplit("/", 1)[-1]
@@ -68,6 +100,30 @@ def replies(fields, questions, *, failure=None, wrapped=True):
             "state",
             "fields" if model == "clairic" else "questions",
         }
+        if model == "clairic":
+            extra_keys = {"text": set(), "number": {"integer"}, "list": {"items"}}
+            for spec in body["fields"].values():
+                assert set(spec) <= {"type", "instructions"} | extra_keys[spec["type"]]
+                assert (
+                    isinstance(spec["instructions"], str)
+                    and spec["instructions"].strip()
+                )
+            assert body["fields"]["participant_names"]["items"] == "text"
+        else:
+            for question in body["questions"].values():
+                assert question["type"] in {"noul", "choice", "score"}
+                assert "description" not in question
+                assert (
+                    isinstance(question["instructions"], str)
+                    and question["instructions"].strip()
+                )
+                if question["type"] == "choice":
+                    criteria = question["criteria"]
+                    assert isinstance(criteria, dict) and 2 <= len(criteria) <= 255
+                    assert all(
+                        option and isinstance(label, str)
+                        for option, label in criteria.items()
+                    )
         assert not any(
             member[key]
             in json.dumps(
@@ -99,10 +155,19 @@ def replies(fields, questions, *, failure=None, wrapped=True):
         else:
             answers = fields if model == "clairic" else questions
         payload = {
-            "fields" if model == "clairic" else "questions": answers,
-            "usage": {"input_tokens": 11 if model == "clairic" else 17},
+            "model": model,
+            "answers": answers,
+            "usage": {
+                "input_tokens": 11 if model == "clairic" else 17,
+                "output_tokens": 2,
+            },
         }
-        return httpx.Response(200, json={"result": payload} if wrapped else payload)
+        if model == "clairic":
+            payload["truncated"] = False
+        # UNVERIFIED: Tolerate the REST result/success wrapper.
+        return httpx.Response(
+            200, json={"result": payload, "success": True} if wrapped else payload
+        )
 
     return AsyncMock(side_effect=respond)
 
@@ -187,6 +252,42 @@ async def test_gate_ineligible_text(text):
 @pytest.mark.parametrize(
     "text,amount",
     [
+        ("12/12 買牛奶 167", 167),
+        ("12/12 點心買了湯圓，花費 130", 130),
+        ("12月12日 買牛奶 167", 167),
+        ("2026/12/12 午餐 120", 120),
+        ("2026-12-12 午餐 120", 120),
+        ("12/12 兩人平分 200", 200),
+    ],
+)
+def test_gate_ignores_date_numbers(text, amount):
+    context = {**CONTEXT, "today": "2026-12-14"}
+    assert router.gate({**REQUEST, "text": text}, context, False) == (
+        amount,
+        {"kind": "absolute", "value": "2026-12-12"},
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "12/12 2人平分 200",
+        "12/12 兩人平分",
+        "100-50 午餐",
+        "2/30 買牛奶 167",
+        "12/15 買牛奶 167",
+        "12/12 午餐 120 晚餐 200",
+        "１２/１２ 買牛奶 167",
+    ],
+)
+def test_gate_rejects_ambiguous_amounts_and_dates(text):
+    context = {**CONTEXT, "today": "2026-12-14"}
+    assert router.gate({**REQUEST, "text": text}, context, False) is None
+
+
+@pytest.mark.parametrize(
+    "text,amount",
+    [
         ("中午買當勞200", 200),
         ("昨天晚上居酒屋2000我付錢兩人平分", 2000),
         ("加油200", 200),
@@ -216,19 +317,15 @@ def test_gate_accepts_length_and_thousands_boundaries():
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
-async def test_thresholds_at_boundary_and_answer_aliases(wrapped):
+async def test_thresholds_at_boundary(wrapped):
     context = {**CONTEXT, "categories": [*CONTEXT["categories"], OTHER_CATEGORY]}
     fields = clairic()
     fields.update(
         payer_name=field("我"),
-        participant_names=field([field("乙")]),
+        participant_names=participants(["乙"]),
         participant_count=field(2),
     )
     decisions = clef("equal_split")
-    decisions["category"] = {"probs": decisions["category"]["probabilities"]}
-    decisions["sharing"] = {"choices": decisions["sharing"]["probabilities"]}
-    decisions["multiple"] = {"probabilities": {"yes": 0.10}}
-    decisions["instruction"] = {"yes_probability": 0.10}
     mock = replies(fields, decisions, wrapped=wrapped)
     reason, extraction, diagnostics = await run_router(
         mock, request={**REQUEST, "text": "午餐851我跟乙平分"}, context=context
@@ -250,22 +347,22 @@ async def test_thresholds_at_boundary_and_answer_aliases(wrapped):
         ("fields", "amount", field(851, 0.95, 0.051), 1),
         ("fields", "note", field("午餐", 0.899), 1),
         ("fields", "payer_name", field("我", 0.899), 1),
-        ("fields", "participant_names", field([field("乙", 0.899)]), 1),
+        ("fields", "participant_names", participants(["乙"], [0.899]), 1),
         ("fields", "participant_count", field(2, 0.899), 1),
         (
             "questions",
             "category",
-            {"probabilities": {CATEGORY: 0.849, OTHER_CATEGORY["id"]: 0.15}},
+            choice({CATEGORY: 0.849, OTHER_CATEGORY["id"]: 0.151}),
             2,
         ),
         (
             "questions",
             "sharing",
-            {"probabilities": {"personal": 0.899, "equal_split": 0.05, "other": 0.05}},
+            choice({"personal": 0.899, "equal_split": 0.05, "other": 0.051}),
             2,
         ),
-        ("questions", "multiple", {"p_yes": 0.101}, 2),
-        ("questions", "instruction", {"p_yes": 0.101}, 2),
+        ("questions", "multiple", noul(0.101), 2),
+        ("questions", "instruction", noul(0.101), 2),
     ],
 )
 async def test_below_threshold(section, key, value, calls):
@@ -292,9 +389,9 @@ async def test_below_threshold(section, key, value, calls):
         ("note", field("晚餐")),
         ("payer_name", field("丁")),
         ("payer_name", field("乙")),
-        ("participant_names", field([field("乙")])),
+        ("participant_names", participants(["乙"])),
         ("payer_name", field("__ambiguous__")),
-        ("participant_names", field([field("乙"), field("乙")])),
+        ("participant_names", participants(["乙", "乙"])),
     ],
 )
 async def test_clairic_mismatch(key, value):
@@ -320,9 +417,7 @@ async def test_amount_bounds(amount, reason):
 
 
 async def test_category_must_exist():
-    mock = replies(
-        clairic(), {**clef(), "category": {"probabilities": {"unknown": 0.99}}}
-    )
+    mock = replies(clairic(), {**clef(), "category": choice({"unknown": 1.0})})
     context = {**CONTEXT, "categories": [*CONTEXT["categories"], OTHER_CATEGORY]}
     assert (await run_router(mock, context=context))[0] == "router_error"
 
@@ -359,8 +454,8 @@ async def test_duplicate_member_name():
 async def test_equal_split_mapping(names, count, text, expected):
     fields = {
         **clairic(),
-        "participant_names": field([field(n) for n in names]),
-        "participant_count": field(count),
+        "participant_names": participants(names),
+        "participant_count": field(count, kind="number"),
     }
     mock = replies(fields, clef("equal_split"))
     context = {**CONTEXT, "members": [*CONTEXT["members"], THIRD_MEMBER]}
@@ -419,16 +514,24 @@ async def test_missing_answer_is_router_error():
     "section,key,value",
     [
         ("fields", "participant_names", None),
-        ("fields", "participant_names", field("乙")),
+        ("fields", "participant_names", participants("乙")),
+        ("fields", "participant_names", participants([42])),
+        ("fields", "participant_names", participants(["乙"], [])),
+        ("fields", "participant_names", participants(["乙"], ["0.90"])),
         ("fields", "participant_names", {"confidence": 0.90, "p_null": 0.05}),
-        ("questions", "sharing", {"probabilities": {"equal_split": 0.99}}),
+        ("questions", "sharing", choice({"equal_split": 1.0})),
         (
             "questions",
             "sharing",
-            {"probabilities": {"personal": 0.90, "equal_split": 0, "other": 1.01}},
+            choice({"personal": 0.90, "equal_split": 0.05, "other": 0.05, "extra": 0}),
         ),
-        ("questions", "multiple", {"p_yes": None, "yes": 0}),
-        ("questions", "instruction", {"p_yes": -0.01}),
+        (
+            "questions",
+            "sharing",
+            choice({"personal": 0.90, "equal_split": 0, "other": 1.01}),
+        ),
+        ("questions", "multiple", noul(None)),
+        ("questions", "instruction", noul(-0.01)),
     ],
 )
 async def test_malformed_answers(section, key, value):
@@ -443,7 +546,7 @@ async def test_malformed_answers(section, key, value):
 
 
 async def test_explicit_null_participants_are_empty():
-    fields = {**clairic(), "participant_names": field(None)}
+    fields = {**clairic(), "participant_names": participants(None)}
     assert (await run_router(replies(fields, clef())))[0] == "success"
 
 
@@ -483,7 +586,17 @@ async def graph_run(deps, request, mock, *, mode="on", config=CONFIG, **callback
 
 @pytest.mark.parametrize(
     "case",
-    json.loads((EVALS / "router-cases.json").read_text()),
+    [
+        *json.loads((EVALS / "router-cases.json").read_text()),
+        {
+            "id": "explicit-date",
+            "text": "12/12 買牛奶 167",
+            "note": "牛奶",
+            "amount": 167,
+            "reason": "success",
+            "ts": "2026-12-11T16:00:00.000Z",
+        },
+    ],
     ids=lambda case: case["id"],
 )
 async def test_router_fixture(setup, case, monkeypatch):
@@ -499,6 +612,9 @@ async def test_router_fixture(setup, case, monkeypatch):
     )
     deps, adapter = graph_setup(setup)
     request = {**REQUEST, "text": case["text"], "referenceDate": "2026-02-28"}
+    if "ts" in case:
+        request["referenceDate"] = "2026-12-14"
+        adapter.load_context.return_value["today"] = "2026-12-14"
     if case.get("duplicateCaller"):
         adapter.load_context.return_value["members"].append(
             {**THIRD_MEMBER, "email": CONTEXT["currentUserEmail"]}
@@ -586,8 +702,8 @@ async def test_router_fixture(setup, case, monkeypatch):
         assert expense["ts"] == "2026-02-26T16:00:00.000Z"
     else:
         assert expense["scope"] == "personal"
-        assert expense["shares_json"] == {"a@example.test": 200}
-        assert expense["ts"] == "2026-02-27T16:00:00.000Z"
+        assert expense["shares_json"] == {"a@example.test": amount}
+        assert expense["ts"] == case.get("ts", "2026-02-27T16:00:00.000Z")
     deps.extract_entry.assert_not_awaited()
     adapter.persist_expense.assert_awaited_once()
     persisting.assert_awaited_once()
