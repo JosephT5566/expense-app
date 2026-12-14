@@ -58,5 +58,5 @@ function warn(...args: any[]) {
 export default {
 	log,
 	error,
-	warn,
+	warn
 };

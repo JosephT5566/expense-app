@@ -125,14 +125,14 @@ export async function cancelScheduledExpense(id: string): Promise<ScheduledExpen
 	const updatePayload =
 		scheduledExpense.kind === 'recurring'
 			? {
-				status: 'pending' satisfies ScheduledExpenseStatus,
-				scheduled_for: getNextScheduledOccurrence(scheduledExpense),
-				updated_at: new Date().toISOString()
-			}
+					status: 'pending' satisfies ScheduledExpenseStatus,
+					scheduled_for: getNextScheduledOccurrence(scheduledExpense),
+					updated_at: new Date().toISOString()
+				}
 			: {
-				status: 'cancelled' satisfies ScheduledExpenseStatus,
-				updated_at: new Date().toISOString()
-			};
+					status: 'cancelled' satisfies ScheduledExpenseStatus,
+					updated_at: new Date().toISOString()
+				};
 
 	const { data, error } = await supabase
 		.from(TABLE)

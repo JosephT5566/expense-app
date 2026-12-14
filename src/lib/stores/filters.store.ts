@@ -15,7 +15,7 @@ export const effectiveQuery = derived(
 			search: $search || undefined,
 			from: $range.from,
 			to: $range.to,
-			limit: 50,
+			limit: 50
 		};
 		return q;
 	}
