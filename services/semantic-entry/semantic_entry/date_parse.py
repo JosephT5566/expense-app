@@ -68,6 +68,33 @@ def _add_span(spans: list[tuple[int, int]], start: int, end: int) -> None:
     spans.append((start, end))
 
 
+def strip_date_tokens(text: str) -> str:
+    """Replace standalone numeric dates with spaces, using the parser's precedence."""
+    spans: list[tuple[int, int]] = []
+    removable: list[tuple[int, int]] = []
+    for pattern in (FULL_DATE, MONTH_DAY_CN, MONTH_DAY_NUM):
+        for match in pattern.finditer(text):
+            start, end = match.span()
+            if _occupied(spans, start, end):
+                continue
+            spans.append((start, end))
+            token = match.group().rstrip()
+            end = start + len(token)
+            if (
+                (start > 0 and text[start - 1] in "0123456789./-−+")
+                or re.match(
+                    r"[0-9./-]|\s*(?:[人位個份張次杯碗件天晚時分歲%]|點(?!心))",
+                    text[end:],
+                )
+                or (pattern is MONTH_DAY_NUM and "/" not in token)
+            ):
+                continue
+            removable.append((start, end))
+    for start, end in sorted(removable, reverse=True):
+        text = text[:start] + " " + text[end:]
+    return text
+
+
 def parse_expense_date(
     text: str, today: str, reference_date: str | None = None
 ) -> JSON:

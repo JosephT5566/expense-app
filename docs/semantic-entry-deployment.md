@@ -229,8 +229,13 @@ Cloudflare bills Workers AI usage under Standard billing. Google/GCP continues t
 
 The `route` log uses status `system_one` or `llm` and records `mode`, `reason`, and `routerMs`. When available it adds `upstreamHttpStatus` or `exceptionType`. A completed shadow candidate can add `matches` with per-field booleans. The reason enum is `ineligible`, `configuration`, `router_timeout`, `router_error`, `low_confidence`, `mismatch`, `validation_failed`, `success`, and `shadow_timeout`.
 
+Clairic requests use `fields` with typed specifications, `instructions`, and `items: "text"` for participant names. Clef requests use `questions` with `type`, `instructions`, and `criteria` for choices. Both models return `answers`. 請求/回應格式依 2026-12-14 的 Cloudflare 官方文件，尚未對線上驗證。
+
+The amount gate excludes standalone numeric dates from the amount scan and sends explicit date uncertainty to Gemini. A truncated Clairic result or a field marked invalid or incomplete triggers `router_error` before any Clef call. The parser accepts omitted `valid` and `complete` flags. A Clef choice triggers `router_error` if its probabilities sum outside 0.99–1.01 or its selected option fails to have the highest probability.
+
 **UNVERIFIED** items require authorized hosted evidence.
 
 - Gateway acceptance of Workers AI `/ai/run` with `cf-aig-gateway-id`, whether it requires `cf-aig-authorization`, and whether dashboard metrics capture both models.
-- The Workers AI response wrapper and Clef field names.
+- Whether the REST endpoint accepts both request bodies as documented and whether it wraps responses in `result` and `success`.
+- Clairic's Traditional Chinese spans, whether list responses consistently include per-item `confidences`, the effect of note instructions, and Clef's behavior with Traditional Chinese instructions.
 - Traditional Chinese accuracy, especially for payer and participant extraction, plus actual cost and latency.
