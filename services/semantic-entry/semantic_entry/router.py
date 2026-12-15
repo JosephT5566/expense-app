@@ -244,10 +244,24 @@ def clairic_values(
         or (count is not None and type(count) not in (int, float))
     ):
         raise ValueError("Invalid Clairic value")
+    failed: list[JSON] = []
+
+    def resolve(name: str, check: str) -> JSON | None:
+        try:
+            member, error = resolve_member(name, context)
+        except (KeyError, TypeError, AttributeError):
+            # After a rejection, unavailable context only skips this diagnostic.
+            if not failed:
+                raise
+            return None
+        if error or member is None:
+            failed.append({"check": check})
+            return None
+        return member
+
     source = text.casefold()
     if payer is not None and (not payer or payer.casefold() not in source):
-        return mismatch("payerNotInText")
-    failed = []
+        failed.append({"check": "payerNotInText"})
     if confidence < AMOUNT_CONFIDENCE:
         failed.append(scored("amount", confidence, AMOUNT_CONFIDENCE))
     if p_null > AMOUNT_NULL_LIMIT:
@@ -258,57 +272,51 @@ def clairic_values(
         failed.append(scored("payer", payer_confidence, FIELD_CONFIDENCE))
     if count is not None and count_confidence < FIELD_CONFIDENCE:
         failed.append(scored("participantCount", count_confidence, FIELD_CONFIDENCE))
-    if failed:
-        return "low_confidence", None, {"failedChecks": failed}
     # UNVERIFIED: Clairic spans on Traditional Chinese. Check source text directly.
-    errors = []
     if not safe_integer(amount, 1):
-        errors.append("amountInvalid")
+        failed.append({"check": "amountInvalid"})
     if amount != expected_amount:
-        errors.append("amountMismatch")
+        failed.append({"check": "amountMismatch"})
     if amount is not None and amount > MAX_EXPENSE_AMOUNT:
-        errors.append("amountTooLarge")
+        failed.append({"check": "amountTooLarge"})
     if not any(
         int(digits.replace(",", "").replace("，", "")) == expected_amount
         for digits in AMOUNT.findall(text)
     ):
-        errors.append("amountNotInText")
+        failed.append({"check": "amountNotInText"})
     stripped_note = note.strip() if note else ""
     if not note:
-        errors.append("noteMissing")
+        failed.append({"check": "noteMissing"})
     else:
         if not 1 <= len(stripped_note) <= 40:
-            errors.append("noteLength")
+            failed.append({"check": "noteLength"})
         if stripped_note not in text:
-            errors.append("noteNotInText")
+            failed.append({"check": "noteNotInText"})
         if any(unicodedata.category(char) in {"Cc", "Cf"} for char in note):
-            errors.append("noteControlCharacter")
+            failed.append({"check": "noteControlCharacter"})
         if AMOUNT.search(note):
-            errors.append("noteContainsAmount")
+            failed.append({"check": "noteContainsAmount"})
     if count is not None and not safe_integer(count, 1):
-        errors.append("participantCountInvalid")
-    if errors:
-        return mismatch(*errors)
-    payer_member = None
-    if payer is not None:
-        payer_member, error = resolve_member(payer, context)
-        if error:
-            return mismatch("payerUnresolved")
+        failed.append({"check": "participantCountInvalid"})
+    payer_member = resolve(payer, "payerUnresolved") if payer is not None else None
     names = []
     ids: list[str] = []
     for name, name_confidence in participants:
         if not name or name.casefold() not in source:
-            return mismatch("participantNotInText")
+            failed.append({"check": "participantNotInText"})
         if name_confidence < FIELD_CONFIDENCE:
             failed.append(scored("participant", name_confidence, FIELD_CONFIDENCE))
-            return "low_confidence", None, {"failedChecks": failed}
-        member, error = resolve_member(name, context)
-        if error or member is None:
-            return mismatch("participantUnresolved")
+        member = resolve(name, "participantUnresolved")
+        if member is None:
+            continue
         if member["id"] in ids:
-            return mismatch("duplicateParticipant")
+            failed.append({"check": "duplicateParticipant"})
+            continue
         names.append(name)
         ids.append(member["id"])
+    if failed:
+        reason: Reason = "low_confidence" if "score" in failed[0] else "mismatch"
+        return reason, None, {"failedChecks": failed}
     values = {
         "amount": int(amount),
         "note": stripped_note,

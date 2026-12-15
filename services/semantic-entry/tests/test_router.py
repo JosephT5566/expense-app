@@ -395,11 +395,15 @@ async def test_below_threshold(section, key, value, calls):
         ("note", field("午餐\x00"), ["noteNotInText", "noteControlCharacter"]),
         ("note", field("餐" * 41), ["noteLength", "noteNotInText"]),
         ("note", field("晚餐"), ["noteNotInText"]),
-        ("payer_name", field("丁"), ["payerNotInText"]),
+        ("payer_name", field("丁"), ["payerNotInText", "payerUnresolved"]),
         ("payer_name", field("乙"), ["payerNotInText"]),
         ("participant_names", participants(["乙"]), ["participantNotInText"]),
-        ("payer_name", field("__ambiguous__"), ["payerNotInText"]),
-        ("participant_names", participants(["乙", "乙"]), ["participantNotInText"]),
+        ("payer_name", field("__ambiguous__"), ["payerNotInText", "payerUnresolved"]),
+        (
+            "participant_names",
+            participants(["乙", "乙"]),
+            ["participantNotInText", "participantNotInText", "duplicateParticipant"],
+        ),
         ("note", field(None), ["noteMissing"]),
     ],
 )
@@ -916,6 +920,84 @@ async def test_no_categories():
         {"failedChecks": [{"check": "noCategories"}]},
     )
     mock.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "overrides,reason,checks",
+    [
+        (
+            {"participant_names": participants(["甲", "乙"], [0.5, 0.6])},
+            "low_confidence",
+            [
+                {"check": "participant", "score": 0.5, "threshold": 0.9},
+                {"check": "participant", "score": 0.6, "threshold": 0.9},
+            ],
+        ),
+        (
+            {
+                "note": field("午餐", 0.7),
+                "participant_names": participants(["乙"], [0.6]),
+            },
+            "low_confidence",
+            [
+                {"check": "note", "score": 0.7, "threshold": 0.9},
+                {"check": "participant", "score": 0.6, "threshold": 0.9},
+            ],
+        ),
+        (
+            {"payer_name": field("丙", 0.5), "amount": field(850, 0.95)},
+            "mismatch",
+            [
+                {"check": "payerNotInText"},
+                {"check": "payer", "score": 0.5, "threshold": 0.9},
+                {"check": "amountMismatch"},
+                {"check": "payerUnresolved"},
+            ],
+        ),
+        (
+            {"note": field(None, 0.7)},
+            "low_confidence",
+            [
+                {"check": "note", "score": 0.7, "threshold": 0.9},
+                {"check": "noteMissing"},
+            ],
+        ),
+    ],
+)
+async def test_clairic_collects_across_checks(overrides, reason, checks):
+    mock = replies({**clairic(), **overrides}, clef())
+    assert await run_router(mock, request={**REQUEST, "text": "甲乙午餐851"}) == (
+        reason,
+        None,
+        {"failedChecks": checks},
+    )
+    mock.assert_awaited_once()
+
+
+@pytest.mark.parametrize("confidence", [0.5, 0.9])
+async def test_clairic_missing_email_preserves_first_failure(confidence):
+    context = CONTEXT.copy()
+    del context["currentUserEmail"]
+    fields = clairic()
+    fields["participant_names"] = participants(["我", "乙"], [confidence, 0.6])
+    mock = replies(fields, clef())
+    result = await run_router(
+        mock, request={**REQUEST, "text": "我乙午餐851"}, context=context
+    )
+    if confidence == 0.9:
+        assert result == ("router_error", None, {"exceptionType": "KeyError"})
+    else:
+        assert result == (
+            "low_confidence",
+            None,
+            {
+                "failedChecks": [
+                    {"check": "participant", "score": score, "threshold": 0.9}
+                    for score in (0.5, 0.6)
+                ]
+            },
+        )
+    mock.assert_awaited_once()
 
 
 async def test_clairic_failed_checks_in_order():
