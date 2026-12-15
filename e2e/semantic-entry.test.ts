@@ -74,7 +74,8 @@ async function setup(
 	handler: (route: Route, body: SemanticRequestV3 | null) => Promise<void>,
 	initialRows: (typeof row)[] = [],
 	allowedEmails = [user.email, 'b@example.test'],
-	clock: 'fixed' | 'install' = 'fixed'
+	clock: 'fixed' | 'install' = 'fixed',
+	{ email = user.email, prefill = true } = {}
 ) {
 	await page.route('**/*', async (route) => {
 		const url = new URL(route.request().url());
@@ -97,7 +98,7 @@ async function setup(
 		expires_at: 4102444800,
 		expires_in: 3600,
 		token_type: 'bearer',
-		user
+		user: { ...user, email }
 	};
 	await page.addInitScript(
 		({ storageKey, session }) => localStorage.setItem(storageKey, JSON.stringify(session)),
@@ -109,7 +110,7 @@ async function setup(
 	await page.route(`${env.PUBLIC_SUPABASE_URL}/**`, async (route) => {
 		const path = new URL(route.request().url()).pathname;
 		if (path.endsWith('/auth/v1/user')) {
-			await route.fulfill({ json: user });
+			await route.fulfill({ json: session.user });
 		} else if (path.endsWith('/rest/v1/app_settings')) {
 			await route.fulfill({
 				json: [{ id: true, allowed_emails: allowedEmails }]
@@ -183,7 +184,9 @@ async function setup(
 		.getByRole('navigation', { name: '主要導覽' })
 		.getByRole('link', { name: 'AI 記帳', exact: true })
 		.click();
-	if (await page.getByLabel('記帳內容', { exact: true }).isEnabled()) {
+	if (!prefill) {
+		await expect(chatPage(page)).toBeVisible();
+	} else if (await page.getByLabel('記帳內容', { exact: true }).isEnabled()) {
 		await page.getByLabel('記帳內容', { exact: true }).fill('午餐100');
 	}
 	return {
@@ -4422,6 +4425,212 @@ for (const response of ['needs_input', 'drafts', 'rejected'] as const) {
 	});
 }
 
+const idleRecord = (minutes: number, fields: Partial<PersistedConversation> = {}) => {
+	const updatedAt = conversationRecord().updatedAt - minutes * 60_000;
+	return conversationRecord({
+		startedAt: updatedAt,
+		updatedAt,
+		phase: 'input',
+		text: '',
+		analysis: '',
+		...fields
+	});
+};
+
+async function openConversationHistory(page: Page) {
+	await page.getByRole('button', { name: '對話紀錄', exact: true }).click();
+	return page.getByRole('dialog', { name: '對話紀錄' });
+}
+
+test('idle conversation opens blank after ten minutes and remains selectable in history', async ({
+	page
+}) => {
+	await seedConversation(page, idleRecord(11));
+	await setup(page, async (route) => statusJson(route, 'not_found'), [], undefined, 'fixed', {
+		prefill: false
+	});
+	await page.reload();
+	await reopen(page);
+	const input = page.getByLabel('記帳內容', { exact: true });
+	await expect(input).toBeEditable();
+	await expect(input).toHaveValue('');
+	await expect(page.getByLabel('你的訊息')).toHaveCount(0);
+	const panel = await openConversationHistory(page);
+	await panel.getByRole('button', { name: /午餐100.*進行中/ }).click();
+	await expect(panel).toHaveCount(0);
+	await expect(page.getByLabel('你的訊息')).toHaveText('午餐100');
+});
+
+test('reload restores a conversation at exactly ten minutes idle', async ({ page }) => {
+	await seedConversation(page, idleRecord(10));
+	await setup(page, async (route) => statusJson(route, 'not_found'), [], undefined, 'fixed', {
+		prefill: false
+	});
+	await page.reload();
+	await reopen(page);
+	await expect(page.getByLabel('你的訊息')).toHaveText('午餐100');
+});
+
+test('idle processing conversation restores and queries its request without resending', async ({
+	page
+}) => {
+	const record = idleRecord(11, { phase: 'processing' });
+	await seedConversation(page, record);
+	const queries: string[] = [];
+	const s = await setup(
+		page,
+		async (route, body) => {
+			if (!body) {
+				queries.push(route.request().url().split('/').at(-1)!);
+			}
+			await statusJson(route, 'completed');
+		},
+		[row],
+		undefined,
+		'fixed',
+		{ prefill: false }
+	);
+	await expect(createdSummary(page)).toBeVisible();
+	await expect(page.getByLabel('你的訊息')).toHaveText('午餐100');
+	expect(queries).toEqual([record.requestId]);
+	expect(s.posts).toEqual([]);
+});
+
+test('navigation preserves recent chat and clears it after ten minutes away', async ({ page }) => {
+	await seedConversation(page, idleRecord(0));
+	await setup(page, async (route) => statusJson(route, 'not_found'), [], undefined, 'install', {
+		prefill: false
+	});
+	const input = page.getByLabel('記帳內容', { exact: true });
+	const messages = page.getByLabel('你的訊息');
+	await expect(messages).toHaveText('午餐100');
+	const returnAfter = async (minutes: number) => {
+		await page
+			.getByRole('navigation', { name: '主要導覽' })
+			.getByRole('link', { name: '新增', exact: true })
+			.click();
+		await expect(page).toHaveURL(`${basePath}/`);
+		await expect(chatPage(page)).toHaveCount(0);
+		await page.clock.fastForward(minutes * 60_000);
+		await reopen(page);
+	};
+	await returnAfter(9);
+	await expect(messages).toHaveText('午餐100');
+	await returnAfter(11);
+	await expect(messages).toHaveCount(0);
+	await expect(input).toBeEditable();
+	await expect(input).toHaveValue('');
+	// Unsent input in the fresh conversation follows the same rule.
+	await input.fill('還沒送出');
+	await returnAfter(9);
+	await expect(input).toHaveValue('還沒送出');
+	await returnAfter(11);
+	await expect(input).toBeEditable();
+	await expect(input).toHaveValue('');
+});
+
+async function copyHistoryJson(page: Page, panel: Locator) {
+	await panel.getByRole('button', { name: '複製對話 json' }).click();
+	await expect(panel).toBeVisible();
+	await expect(panel.getByRole('status')).toHaveText('已複製對話 json');
+	return page.evaluate(() => navigator.clipboard.readText());
+}
+
+test('conversation history copies anonymized completed JSON without switching chat', async ({
+	page,
+	context,
+	browserName
+}) => {
+	test.skip(browserName !== 'chromium', 'Clipboard permissions require Chromium');
+	await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+	const email = 'Synthetic@example.test';
+	const other = 'b@example.test';
+	const text = `午餐100 ${email} ${other}`;
+	await seedConversation(
+		page,
+		idleRecord(11, {
+			phase: 'created',
+			completed: true,
+			conversation: [{ role: 'user', text }],
+			payload: { action: 'analyze', requestId: pendingId(80), text }
+		})
+	);
+	await setup(
+		page,
+		async (route) => statusJson(route, 'not_found'),
+		[],
+		[email, other],
+		'fixed',
+		{ email, prefill: false }
+	);
+	const input = page.getByLabel('記帳內容', { exact: true });
+	await input.fill('目前的對話');
+	const panel = await openConversationHistory(page);
+	await expect(panel.getByRole('button', { name: /午餐100.*已完成/ })).toBeVisible();
+	const json = await copyHistoryJson(page, panel);
+	expect(JSON.parse(json)).toMatchObject({
+		completed: true,
+		status: '已完成',
+		conversation: [{ role: 'user', text: '午餐100 a@example.test member-a@example.test' }],
+		candidates: [
+			{
+				context: {
+					currentUserEmail: 'a@example.test',
+					members: [{ email: 'a@example.test' }, { email: 'member-a@example.test' }]
+				}
+			}
+		]
+	});
+	expect(json.toLowerCase()).not.toContain(email.toLowerCase());
+	expect(json).not.toContain(other);
+	await panel.getByRole('button', { name: '關閉', exact: true }).click();
+	await expect(input).toHaveValue('目前的對話');
+	await expect(page.getByLabel('你的訊息')).toHaveCount(0);
+});
+
+test('conversation history reports clipboard rejection inside the dialog', async ({ page }) => {
+	await seedConversation(page, idleRecord(11));
+	await setup(page, async (route) => statusJson(route, 'not_found'));
+	await page.evaluate(() => {
+		Object.defineProperty(navigator, 'clipboard', {
+			value: {
+				writeText: async () => {
+					throw new Error('denied');
+				}
+			}
+		});
+	});
+	const panel = await openConversationHistory(page);
+	await panel.getByRole('button', { name: '複製對話 json' }).click();
+	await expect(panel.getByRole('status')).toHaveText('error: denied');
+});
+
+test('conversation history copies receipt counts without stored image paths', async ({
+	page,
+	context,
+	browserName
+}) => {
+	test.skip(browserName !== 'chromium', 'Clipboard permissions require Chromium');
+	await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+	const payloadPath = `uploads/${user.id}/payload.png`;
+	await seedConversation(
+		page,
+		idleRecord(11, {
+			conversation: [{ role: 'user', text: '', imageCount: 1, imagePaths: [imagePath] }],
+			payload: { action: 'analyze', requestId: pendingId(80), images: [payloadPath] }
+		})
+	);
+	await setup(page, async (route) => statusJson(route, 'not_found'));
+	const panel = await openConversationHistory(page);
+	const json = await copyHistoryJson(page, panel);
+	const data = JSON.parse(json);
+	expect(data.conversation).toMatchObject([{ imageCount: 1 }]);
+	expect(data.conversation[0]).not.toHaveProperty('imagePaths');
+	expect(data.payload).not.toHaveProperty('images');
+	expect(json).not.toContain(imagePath);
+	expect(json).not.toContain(payloadPath);
+});
+
 test('conversation history has an empty state and stays on the chat route', async ({ page }) => {
 	await setup(page, async (route) => statusJson(route, 'not_found'));
 	await page.getByRole('button', { name: '對話紀錄', exact: true }).click();
@@ -4706,6 +4915,9 @@ test('conversation history fits a narrow screen and keeps all status icons offli
 			name: new RegExp(titles[index] + '.*' + status)
 		});
 		await expect(record.locator('svg[aria-hidden="true"]')).toBeVisible();
+		await expect(
+			record.locator('..').getByRole('button', { name: '複製對話 json' })
+		).toBeVisible();
 	}
 	const assertFits = async () => {
 		await expect
