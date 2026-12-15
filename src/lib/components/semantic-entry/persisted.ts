@@ -10,6 +10,7 @@ import {
 	type ExpenseRow
 } from '@jopie/semantic-entry-contract';
 import { toClientDraft, type DraftSession } from './drafts';
+export const FRESH_CONVERSATION_IDLE_MS = 600_000;
 export const CONVERSATION_TTL_MS = 86_400_000;
 export const MAX_CONVERSATIONS = 20;
 export const conversationKey = (owner: string) => `jopie:semantic-conversations:${owner}`;
