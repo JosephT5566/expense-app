@@ -387,24 +387,29 @@ async def test_below_threshold(section, key, value, calls):
 
 
 @pytest.mark.parametrize(
-    "key,value",
+    "key,value,checks",
     [
-        ("amount", field(850, 0.95)),
-        ("note", field(" ")),
-        ("note", field("午餐851")),
-        ("note", field("午餐\x00")),
-        ("note", field("餐" * 41)),
-        ("note", field("晚餐")),
-        ("payer_name", field("丁")),
-        ("payer_name", field("乙")),
-        ("participant_names", participants(["乙"])),
-        ("payer_name", field("__ambiguous__")),
-        ("participant_names", participants(["乙", "乙"])),
+        ("amount", field(850, 0.95), ["amountMismatch"]),
+        ("note", field(" "), ["noteLength"]),
+        ("note", field("午餐851"), ["noteContainsAmount"]),
+        ("note", field("午餐\x00"), ["noteNotInText", "noteControlCharacter"]),
+        ("note", field("餐" * 41), ["noteLength", "noteNotInText"]),
+        ("note", field("晚餐"), ["noteNotInText"]),
+        ("payer_name", field("丁"), ["payerNotInText"]),
+        ("payer_name", field("乙"), ["payerNotInText"]),
+        ("participant_names", participants(["乙"]), ["participantNotInText"]),
+        ("payer_name", field("__ambiguous__"), ["payerNotInText"]),
+        ("participant_names", participants(["乙", "乙"]), ["participantNotInText"]),
+        ("note", field(None), ["noteMissing"]),
     ],
 )
-async def test_clairic_mismatch(key, value):
+async def test_clairic_mismatch(key, value, checks):
     mock = replies({**clairic(), key: value}, clef())
-    assert await run_router(mock) == ("mismatch", None, {})
+    assert await run_router(mock) == (
+        "mismatch",
+        None,
+        {"failedChecks": [{"check": name} for name in checks]},
+    )
     mock.assert_awaited_once()
 
 
@@ -600,7 +605,7 @@ async def test_amount_guess_without_source_is_rejected(monkeypatch):
     mock = replies(clairic("居酒屋", 2000), clef("equal_split"))
     assert await run_router(
         mock, request={**REQUEST, "text": "昨天晚上居酒屋兩人平分"}
-    ) == ("mismatch", None, {})
+    ) == ("mismatch", None, {"failedChecks": [{"check": "amountNotInText"}]})
     mock.assert_awaited_once()
 
 
@@ -708,6 +713,9 @@ async def test_router_fixture(setup, case, monkeypatch):
     assert paid_calls == 0
     (event,) = router_events(deps)
     assert event["reason"] == case["reason"]
+    assert ("failedChecks" in event) == (
+        case["reason"] in {"low_confidence", "mismatch"}
+    )
     adapter.consume_quota.assert_awaited_once()
     if expected is not None:
         assert result == expected
@@ -898,3 +906,91 @@ async def test_server_env_wiring_redacts_httpx_account(monkeypatch, caplog):
         assert "a" * 32 not in caplog.text
     finally:
         logging.getLogger("httpx").removeFilter(allow_httpx_log)
+
+
+async def test_no_categories():
+    mock = replies(clairic(), clef())
+    assert await run_router(mock, context={**CONTEXT, "categories": []}) == (
+        "mismatch",
+        None,
+        {"failedChecks": [{"check": "noCategories"}]},
+    )
+    mock.assert_not_awaited()
+
+
+async def test_clairic_failed_checks_in_order():
+    fields = clairic()
+    fields.update(
+        amount=field(851, 0.94, 0.06),
+        note=field("午餐", 0.82),
+        payer_name=field("我", 0.8),
+        participant_count=field(2, 0.7),
+    )
+    mock = replies(fields, clef())
+    assert await run_router(mock, request={**REQUEST, "text": "我午餐851"}) == (
+        "low_confidence",
+        None,
+        {
+            "failedChecks": [
+                {"check": "amount", "score": 0.94, "threshold": 0.95},
+                {"check": "amountNull", "score": 0.06, "threshold": 0.05},
+                {"check": "note", "score": 0.82, "threshold": 0.9},
+                {"check": "payer", "score": 0.8, "threshold": 0.9},
+                {"check": "participantCount", "score": 0.7, "threshold": 0.9},
+            ]
+        },
+    )
+    mock.assert_awaited_once()
+
+
+@pytest.mark.parametrize("mode", ["on", "shadow"])
+@pytest.mark.parametrize("case", ["category", "note", "sharingOther", "multiple"])
+async def test_failed_checks_log(setup, mode, case):
+    deps, adapter = graph_setup(setup)
+    adapter.load_context.return_value["categories"].append(OTHER_CATEGORY)
+    fields, questions = clairic(), clef()
+    reason = "low_confidence"
+    if case == "note":
+        fields["note"] = field("午餐", 0.81234)
+        checks = [{"check": "note", "score": 0.81234, "threshold": 0.9}]
+    elif case == "sharingOther":
+        questions = clef("other")
+        reason = "mismatch"
+        checks = [{"check": "sharingOther"}]
+    else:
+        questions["category"] = choice({CATEGORY: 0.8, OTHER_CATEGORY["id"]: 0.2})
+        checks = [{"check": "category", "score": 0.8, "threshold": 0.85}]
+        if case == "multiple":
+            questions.update(
+                sharing=choice({"personal": 0.7, "equal_split": 0.2, "other": 0.1}),
+                multiple=noul(0.3),
+                instruction=noul(0.4),
+            )
+            checks.extend(
+                [
+                    {"check": "sharing", "score": 0.7, "threshold": 0.9},
+                    {"check": "multiple", "score": 0.3, "threshold": 0.1},
+                    {"check": "instruction", "score": 0.4, "threshold": 0.1},
+                ]
+            )
+    mock = replies(fields, questions)
+    expected = await graph_run(deps, REQUEST, mock, mode="off")
+    deps.extract_entry.reset_mock()
+    assert await graph_run(deps, REQUEST, mock, mode=mode) == expected
+    deps.extract_entry.assert_awaited_once()
+    assert mock.await_count == (1 if case == "note" else 2)
+    (event,) = router_events(deps)
+    assert event == {
+        "requestId": REQUEST["requestId"],
+        "node": "route",
+        "status": "llm",
+        "elapsedMs": 0,
+        "mode": mode,
+        "reason": reason,
+        "routerMs": 0,
+        "failedChecks": checks,
+    }
+    assert all(
+        secret not in str(event)
+        for secret in (REQUEST["text"], "午餐", "甲", "乙", "其他", "交通", CATEGORY)
+    )
