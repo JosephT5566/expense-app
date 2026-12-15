@@ -29,6 +29,9 @@
 	import type { SemanticResponseV3 } from '@jopie/semantic-entry-contract';
 	import type { ExpenseRow } from '$lib/types/expense';
 	import Send from 'lucide-svelte/icons/send';
+	import { buildConversationExport } from './export';
+	import { allowedUsers, allowedUserInfo } from '$lib/stores/appSetting.store';
+	import { expenseOptions } from '$lib/stores/categories.store';
 	import { user } from '$lib/stores/session.store';
 	import * as expensesStore from '$lib/stores/expenses.store';
 	import { forceRefetchMonthlyExpenses } from '$lib/data/expenses.fetcher';
@@ -103,6 +106,9 @@
 	});
 	$effect(() => {
 		if (!historyOpen) {
+			if (typeof toast === 'string') {
+				closeToast();
+			}
 			return;
 		}
 		const timer = setInterval(() => {
@@ -191,7 +197,7 @@
 
 	let confirmId = $state<string | null>(null);
 	let cancelButton = $state<HTMLButtonElement | null>(null);
-	let toast = $state(false);
+	let toast = $state<boolean | string>(false);
 	let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
 	let conversationElement = $state<HTMLDivElement>();
@@ -405,9 +411,37 @@
 		showToast();
 		return true;
 	}
-	function showToast() {
+	async function copyHistory(record: PersistedConversation) {
+		const owner = historyOwner;
+		try {
+			if (!navigator.clipboard?.writeText) {
+				throw new Error('Clipboard API unavailable');
+			}
+			if (!$user || $user.id !== owner) {
+				throw new Error('Account unavailable');
+			}
+			const data = buildConversationExport(record, {
+				currentUserEmail: $user.email,
+				members: $allowedUsers.map((email) => ({
+					email,
+					name: $allowedUserInfo[email].name
+				})),
+				categories: $expenseOptions.map(({ value, label }) => ({ id: value, name: label })),
+				now: Date.now()
+			});
+			await navigator.clipboard.writeText(JSON.stringify(data, null, 2));
+			if (historyOpen && owner === historyOwner) {
+				showToast('已複製對話 json');
+			}
+		} catch (error) {
+			if (historyOpen && owner === historyOwner) {
+				showToast('error: ' + (error instanceof Error ? error.message : String(error)));
+			}
+		}
+	}
+	function showToast(value: true | string = true) {
 		// One toast at a time: a repeated attempt restarts the timer instead of stacking.
-		toast = true;
+		toast = value;
 		clearTimeout(toastTimer);
 		toastTimer = setTimeout(() => (toast = false), 4000);
 	}
@@ -739,6 +773,7 @@
 	});
 	onMount(() => chat.enterPage());
 	onDestroy(() => {
+		historyOpen = false;
 		destroyed = true;
 		closeTray();
 		editingDrafts = false;
@@ -1592,34 +1627,54 @@
 		{#if chat.imageError}<p role="alert" class="px-4 pt-2 text-sm">{chat.imageError}</p>{/if}
 		<div class="min-h-0 flex-1 divide-y overflow-y-auto overscroll-contain px-4">
 			{#each historyRows as item (item.id)}
-				<button
-					type="button"
-					class="block min-h-11 w-full space-y-1 py-3 text-left hover:bg-muted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring disabled:opacity-50"
-					disabled={chat.switchingDisabled}
-					onclick={() => selectHistory(item.record)}
-				>
-					<span class="block font-medium [overflow-wrap:anywhere]">{item.summary}</span>
-					<span
-						class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs text-muted-foreground"
-						><time datetime={new Date(item.updatedAt).toISOString()}
-							>{historyTime.format(item.updatedAt)}</time
-						><span class="inline-flex items-center gap-1.5">
-							<Icon
-								icon={historyStatusIcons[item.status]}
-								width={16}
-								height={16}
-								aria-hidden="true"
-							/>
-							{item.status}
-						</span></span
+				<div class="grid grid-cols-1 grid-rows-[auto_auto_auto]">
+					<button
+						type="button"
+						class="col-start-1 row-span-3 row-start-1 grid min-h-11 w-full grid-rows-subgrid py-3 text-left hover:bg-muted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring disabled:opacity-50"
+						disabled={chat.switchingDisabled}
+						onclick={() => selectHistory(item.record)}
 					>
-					{#if item.status === '已過期'}<span class="block text-xs text-muted-foreground"
-							>對話已過期，可能無法續談，圖片可能已失效。僅供檢視。</span
-						>{/if}
-				</button>
+						<span class="block font-medium [overflow-wrap:anywhere]"
+							>{item.summary}</span
+						>
+						<span
+							class="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 pr-6 text-xs text-muted-foreground"
+							><time datetime={new Date(item.updatedAt).toISOString()}
+								>{historyTime.format(item.updatedAt)}</time
+							><span class="inline-flex items-center gap-1.5">
+								<Icon
+									icon={historyStatusIcons[item.status]}
+									width={16}
+									height={16}
+									aria-hidden="true"
+								/>
+								{item.status}
+							</span></span
+						>
+						{#if item.status === '已過期'}<span
+								class="mt-1 block text-xs text-muted-foreground"
+								>對話已過期，可能無法續談，圖片可能已失效。僅供檢視。</span
+							>{/if}
+					</button>
+					<button
+						type="button"
+						aria-label="複製對話 json"
+						class="relative col-start-1 row-start-2 mt-1 inline-flex size-4 items-center justify-center self-center justify-self-end text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+						onclick={() => copyHistory(item.record)}
+					>
+						<Icon icon="ph:copy-duotone" width={16} height={16} aria-hidden="true" />
+					</button>
+				</div>
 			{:else}
 				<p class="py-6 text-center text-muted-foreground">還沒有對話紀錄</p>
 			{/each}
+		</div>
+		<div role="status" aria-live="polite" class="shrink-0 px-4">
+			{#if typeof toast === 'string'}<p
+					class="rounded-[10px] bg-[#1f2937] px-3 py-2 text-sm text-white [overflow-wrap:anywhere]"
+				>
+					{toast}
+				</p>{/if}
 		</div>
 		<Dialog.Footer class="mx-0 mb-0 shrink-0 border-t p-4">
 			<Button
@@ -1971,7 +2026,7 @@
 		aria-live="polite"
 		class="pointer-events-none absolute inset-x-1 bottom-24 z-20 flex justify-center"
 	>
-		{#if toast}
+		{#if toast === true}
 			<div
 				class="pointer-events-auto flex w-full items-center gap-2 rounded-[10px] bg-[#1f2937] py-1 pr-1 pl-3 text-[12.5px] text-white shadow-[0_8px_24px_rgba(0,0,0,0.3)]"
 			>

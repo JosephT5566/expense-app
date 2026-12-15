@@ -20,6 +20,7 @@ export const usedIcons = [
 	'ph:check-circle-duotone',
 	'ph:clock-duotone',
 	'ph:cookie-duotone',
+	'ph:copy-duotone',
 	'ph:divide-duotone',
 	'ph:file-plus-duotone',
 	'ph:game-controller-duotone',
