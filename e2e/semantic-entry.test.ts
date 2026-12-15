@@ -4588,6 +4588,29 @@ test('conversation history copies anonymized completed JSON without switching ch
 	await expect(page.getByLabel('你的訊息')).toHaveCount(0);
 });
 
+test('unavailable clipboard reports an error in history without service requests', async ({
+	page
+}) => {
+	await seedConversation(page, idleRecord(11));
+	await page.addInitScript(() =>
+		Object.defineProperty(navigator, 'clipboard', { value: undefined })
+	);
+	let requests = 0;
+	page.on('request', (request) => {
+		if (
+			[endpoint, env.PUBLIC_SUPABASE_URL].some((url) => request.url().startsWith(url + '/'))
+		) {
+			requests++;
+		}
+	});
+	await setup(page, async (route) => statusJson(route, 'not_found'));
+	const panel = await openConversationHistory(page);
+	const before = requests;
+	await panel.getByRole('button', { name: '複製對話 json' }).click();
+	await expect(panel.getByRole('status')).toHaveText('error: Clipboard API unavailable');
+	expect(requests).toBe(before);
+});
+
 test('conversation history reports clipboard rejection inside the dialog', async ({ page }) => {
 	await seedConversation(page, idleRecord(11));
 	await setup(page, async (route) => statusJson(route, 'not_found'));

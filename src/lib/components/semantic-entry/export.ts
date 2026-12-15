@@ -36,18 +36,6 @@ function savedFields({
 	return { note, amount, currency, scope, category_id, payer_email, shares_json, ts, is_settled };
 }
 
-function expected(results: Record<string, unknown>[], edited: boolean) {
-	// Model cases describe one expense. Only assert fields shared by all visible results.
-	const fields = Object.fromEntries(
-		Object.entries(results[0]).filter(
-			([key, value]) =>
-				value != null &&
-				results.every((row) => JSON.stringify(row[key]) === JSON.stringify(value))
-		)
-	);
-	return { status: 'valid', fields, ...(edited ? { edited: true } : {}) };
-}
-
 function memberSuffix(index: number): string {
 	return (
 		(index >= 26 ? memberSuffix(Math.floor(index / 26) - 1) : '') +
@@ -77,14 +65,20 @@ export function buildConversationExport(record: PersistedConversation, input: Ex
 		revised
 	} = record;
 	const aliases = new Map<string, string>();
+	const emails = new Map<string, string>();
 	const names = new Map<string, string>();
 	let next = 0;
 	function member(email: string) {
-		let id = aliases.get(email);
+		const key = email.toLowerCase();
+		let id = aliases.get(key);
 		if (!id) {
-			id = email === input.currentUserEmail ? 'a' : 'member-' + memberSuffix(next++);
-			aliases.set(email, id);
+			id =
+				key === input.currentUserEmail.toLowerCase()
+					? 'a'
+					: 'member-' + memberSuffix(next++);
+			aliases.set(key, id);
 		}
+		emails.set(email, id + '@example.test');
 		return {
 			id,
 			email: id + '@example.test',
@@ -128,7 +122,7 @@ export function buildConversationExport(record: PersistedConversation, input: Ex
 	}
 	const replacements = new Map([
 		...names,
-		...Array.from(aliases, ([email, id]) => [email, id + '@example.test'] as const),
+		...emails,
 		...paths.map((path) => [path, '[image]'] as const)
 	]);
 	const pattern = new RegExp(
@@ -141,6 +135,10 @@ export function buildConversationExport(record: PersistedConversation, input: Ex
 	);
 	function clean(value: unknown, key = ''): unknown {
 		if (typeof value === 'string') {
+			const scrubbed = value.replace(
+				/uploads\/[^/\s]+\/[A-Za-z0-9][A-Za-z0-9._-]*/g,
+				'[image]'
+			);
 			if (
 				[
 					'text',
@@ -154,17 +152,16 @@ export function buildConversationExport(record: PersistedConversation, input: Ex
 					'label',
 					'note',
 					'notes',
-					'meta',
 					'purpose',
 					'name'
 				].includes(key)
 			) {
-				return value.replace(pattern, (match) => replacements.get(match) ?? match);
+				return scrubbed.replace(pattern, (match) => replacements.get(match) ?? match);
 			}
-			if (aliases.has(value)) {
+			if (aliases.has(value.toLowerCase())) {
 				return member(value).email;
 			}
-			return paths.reduce((s, path) => s.replaceAll(path, '[image]'), value);
+			return paths.reduce((s, path) => s.replaceAll(path, '[image]'), scrubbed);
 		}
 		if (Array.isArray(value)) {
 			return value.map((item) => clean(item, key));
@@ -226,37 +223,20 @@ export function buildConversationExport(record: PersistedConversation, input: Ex
 			options,
 			optionId,
 			drafts: hasDrafts,
-			expenses,
+			expenses: expenses?.map(savedFields),
 			imageCount: imageCount ?? imagePaths?.length
 		};
 	});
-	// A successful commit removes the draft marker. In that final batch only the
-	// original message and clarification answers were analyze requests.
-	let batchStart = conversation.length;
-	if (payload?.action === 'commit') {
-		batchStart = 0;
-		for (const [index, turn] of conversation.entries()) {
-			if (turn.expenses?.length && turn.requestId !== payload.requestId) {
-				batchStart = index + 1;
-			}
-		}
-	}
+	// Answers and revisions belong to the first input until a saved result ends it.
 	const analyze: number[] = [];
+	let awaitingInput = true;
 	for (const [index, turn] of conversation.entries()) {
-		if (turn.drafts) {
-			break;
+		if (turn.expenses?.length) {
+			awaitingInput = true;
+		} else if (awaitingInput && turn.role === 'user' && turn.text !== '重試同一請求') {
+			analyze.push(index);
+			awaitingInput = false;
 		}
-		if (turn.role !== 'user' || turn.text === '重試同一請求') {
-			continue;
-		}
-		if (
-			index >= batchStart &&
-			(analyze.at(-1) ?? -1) >= batchStart &&
-			conversation[index - 1]?.answer === undefined
-		) {
-			continue;
-		}
-		analyze.push(index);
 	}
 	const candidates = analyze.flatMap((index, i) => {
 		const turn = conversation[index];
@@ -265,17 +245,45 @@ export function buildConversationExport(record: PersistedConversation, input: Ex
 		}
 		const responses = conversation.slice(index + 1, analyze[i + 1]);
 		const useDrafts = i === analyze.length - 1 && session !== null;
-		const results = useDrafts
-			? drafts.map(draftFields)
-			: responses.flatMap((t) => t.expenses ?? []).map(savedFields);
-		const edited = !!useDrafts && !!session?.items.some((item) => item.edited && !item.hidden);
+		const saved = responses.flatMap((t) => t.expenses ?? []);
+		const [draft] = drafts;
+		let fields;
+		if (useDrafts) {
+			if (
+				drafts.length === 1 &&
+				draft.status === 'complete' &&
+				!draft.issues.length &&
+				[
+					draft.note,
+					draft.amount,
+					draft.currency,
+					draft.date,
+					draft.scope,
+					draft.categoryId,
+					draft.payerEmail
+				].every((field) => field.value != null)
+			) {
+				fields = draftFields(draft);
+			}
+		} else if (saved.length === 1) {
+			fields = saved[0];
+		}
+		const edited = useDrafts && session.items.some((item) => item.edited && !item.hidden);
 		return [
 			{
 				id: conversationId + '-' + (index + 1),
 				suite: 'model',
 				text: clean(turn.text, 'text'),
 				context,
-				...(results.length ? { expected: clean(expected(results, edited)) } : {})
+				...(fields
+					? {
+							expected: clean({
+								status: 'valid',
+								fields,
+								...(edited ? { edited: true } : {})
+							})
+						}
+					: {})
 			}
 		];
 	});

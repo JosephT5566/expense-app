@@ -189,7 +189,7 @@ it('links saved results to the corresponding analyze turn and strips clarificati
 		ts: 'date',
 		created_at: 'date',
 		updated_at: 'date',
-		meta: '',
+		meta: JSON.stringify({ model: 'private', route: 'hidden', confidence: 0.7 }),
 		is_settled: false
 	};
 	const out = buildConversationExport(
@@ -222,10 +222,10 @@ it('links saved results to the corresponding analyze turn and strips clarificati
 		{},
 		{ expenses: [{ payer_email: a, shares_json: { [b]: 90 } }] }
 	]);
-	expect(out.candidates).toHaveLength(2);
-	expect(out.candidates[0].expected).toBeUndefined();
-	expect(out.candidates[1]).toMatchObject({
-		text: b,
+	expect(JSON.stringify(out)).not.toMatch(/meta|"model":|route|confidence|private/);
+	expect(out.candidates).toHaveLength(1);
+	expect(out.candidates[0]).toMatchObject({
+		text: out.text,
 		expected: {
 			fields: { payer_email: a, shares_json: { [b]: 90 }, note: '成員A', amount: 90 }
 		}
@@ -265,13 +265,15 @@ it('removes receipt paths even in nested notes and answers, retaining only image
 	}
 });
 
-it('skips revision messages after a commit removed the draft marker', () => {
+it.each([false, true])('skips committed revisions with later analysis %s', (later) => {
 	const out = buildConversationExport(
 		{
 			...record,
 			session: null,
 			phase: 'created',
-			payload: { action: 'commit', requestId: 'last', drafts: [toClientDraft(draft)] },
+			payload: later
+				? { action: 'analyze', requestId: 'next', text: '晚餐' }
+				: { action: 'commit', requestId: 'last', drafts: [toClientDraft(draft)] },
 			conversation: [
 				{ role: 'user', text },
 				{ role: 'user', text: '改成90' },
@@ -295,12 +297,48 @@ it('skips revision messages after a commit removed the draft marker', () => {
 							is_settled: true
 						}
 					]
-				}
+				},
+				...(later ? [{ role: 'user' as const, text: '晚餐' }] : [])
 			]
 		},
 		input
 	);
 	expect(out.candidates).toMatchObject([
-		{ text: out.text, expected: { fields: { amount: 90 } } }
+		{ text: out.text, expected: { fields: { amount: 90 } } },
+		...(later ? [{ text: '晚餐' }] : [])
 	]);
+});
+
+it('scrubs unlisted upload paths in answers', () => {
+	const path = 'uploads/owner/07274198-9062-4814-8a6c-e1463645606c.webp';
+	const out = buildConversationExport(
+		{ ...record, history: [{ question: '圖？', answer: '看 ' + path }] },
+		input
+	);
+	expect(out.history).toEqual([{ question: '圖？', answer: '看 [image]' }]);
+});
+it('uses the same aliases for structured email variants', () => {
+	const mixed = {
+		...draft,
+		payerEmail: { ...field, value: other.toUpperCase() },
+		shares: { [me.toUpperCase()]: 90 }
+	};
+	const out = buildConversationExport(
+		{ ...record, session: { ...session, items: [{ ...session.items[0], draft: mixed }] } },
+		input
+	);
+	expect(out.candidates[0].expected).toMatchObject({
+		fields: { payer_email: b, shares_json: { [a]: 90 } }
+	});
+});
+it('omits expected for incomplete, missing-field and multiple drafts', () => {
+	const first = session.items[0];
+	for (const items of [
+		[{ ...session.items[1], hidden: false }],
+		[{ ...first, draft: { ...draft, amount: { ...field, value: null } } }],
+		[first, { ...first, id: 'two' }]
+	]) {
+		const out = buildConversationExport({ ...record, session: { ...session, items } }, input);
+		expect(out.candidates[0]).not.toHaveProperty('expected');
+	}
 });
