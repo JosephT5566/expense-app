@@ -740,3 +740,103 @@ it('restores turn summaries with empty transient summaries and clears correction
 	user.set(null);
 	expect(chat.analysisCorrection).toBe('');
 });
+
+it.each([599_000, 600_000, 601_000])(
+	'checks automatic restore after %i ms without changing history',
+	(elapsed) => {
+		vi.useFakeTimers();
+		user.set(null);
+		const record = saved('input');
+		const original = saveConversation(first.id, record, storage);
+		vi.setSystemTime(record.updatedAt + elapsed);
+		user.set(first);
+		expect(chat.conversation).toEqual(elapsed > 600_000 ? [] : record.conversation);
+		expect(chat.text).toBe(elapsed > 600_000 ? '' : record.text);
+		expect(chat.phase).toBe('input');
+		expect(chat.flush()).toBe(true);
+		expect(loadConversation(first.id, Date.now(), storage, record.conversationId)).toEqual(
+			original
+		);
+		expect(listConversations(first.id, Date.now(), storage)).toMatchObject([
+			{ id: record.conversationId, status: '進行中' }
+		]);
+	}
+);
+
+it.each(['processing', 'persisting', 'uncertain'] as const)(
+	'queries idle %s work ahead of a newer completion',
+	(phase) => {
+		vi.useFakeTimers();
+		user.set(null);
+		const record = saved(phase);
+		saveConversation(first.id, record, storage);
+		vi.setSystemTime(record.updatedAt + 601_000);
+		saveConversation(
+			first.id,
+			{
+				...saved('created'),
+				completed: true,
+				conversationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+				conversation: [{ role: 'user', text: '晚餐' }]
+			},
+			storage
+		);
+		vi.mocked(getSemanticEntryStatus).mockReturnValue(new Promise(() => {}));
+		user.set(first);
+		chat.enterPage();
+		expect(chat.conversation).toEqual(record.conversation);
+		expect(chat.phase).toBe('uncertain');
+		expect(getSemanticEntryStatus).toHaveBeenCalledTimes(1);
+	}
+);
+
+it('checks the current thread only on entry, including after an explicit history selection', () => {
+	vi.useFakeTimers();
+	user.set(null);
+	const record = saved('input');
+	const original = saveConversation(first.id, record, storage);
+	user.set(first);
+	vi.setSystemTime(record.updatedAt + 600_000);
+	chat.enterPage();
+	expect(chat.conversation).toEqual(record.conversation);
+	vi.setSystemTime(record.updatedAt + 601_000);
+	expect(chat.conversation).toEqual(record.conversation);
+	chat.enterPage();
+	expect(chat.conversation).toEqual([]);
+	expect(chat.selectConversation(first.id, record)).toBe(true);
+	expect(chat.conversation).toEqual(record.conversation);
+	chat.enterPage();
+	expect(chat.conversation).toEqual([]);
+	expect(loadConversation(first.id, Date.now(), storage, record.conversationId)).toEqual(
+		original
+	);
+});
+
+it.each(['uploading', 'converting'] as const)('keeps idle input while %s', (flag) => {
+	vi.useFakeTimers();
+	chat.text = '早餐';
+	vi.setSystemTime(Date.now() + 601_000);
+	chat[flag] = true;
+	chat.enterPage();
+	expect(chat.text).toBe('早餐');
+});
+
+it('times unsent input from the last image or text change and releases stale previews', () => {
+	vi.useFakeTimers();
+	const revoke = vi.spyOn(URL, 'revokeObjectURL');
+	chat.text = '午餐';
+	vi.setSystemTime(Date.now() + 590_000);
+	const file = new File(['synthetic'], 'receipt.png');
+	const url = URL.createObjectURL(file);
+	chat.selectedImages = [{ file, url }];
+	vi.setSystemTime(Date.now() + 600_000);
+	chat.enterPage();
+	expect(chat.text).toBe('午餐');
+	expect(chat.selectedImages).toHaveLength(1);
+	expect(revoke).not.toHaveBeenCalled();
+	vi.setSystemTime(Date.now() + 1000);
+	chat.enterPage();
+	expect(chat.text).toBe('');
+	expect(chat.selectedImages).toEqual([]);
+	expect(revoke).toHaveBeenCalledWith(url);
+});

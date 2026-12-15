@@ -1,6 +1,7 @@
 import {
 	conversationKey,
 	CONVERSATION_TTL_MS,
+	FRESH_CONVERSATION_IDLE_MS,
 	parseConversation,
 	loadConversation,
 	saveConversation,
@@ -95,6 +96,7 @@ let analysis = $state('');
 let analysisCorrection = $state('');
 let conversation = $state<(ConversationTurn & { imageIds?: string[] })[]>([]);
 let conversationId = $state<string | null>(null);
+let lastInputAt: number | null = null;
 let persistedBase: PersistedConversation | null = null;
 let persistenceInvalidated = false;
 const persistenceError = '無法儲存對話，請檢查儲存空間或其他分頁後再試。';
@@ -179,6 +181,17 @@ export const chat = {
 	get switchingDisabled() {
 		return processing || uploading || converting || checking || lookingUp.size > 0;
 	},
+	enterPage() {
+		if (this.switchingDisabled) {
+			return;
+		}
+		const updatedAt = persistedBase?.updatedAt;
+		const inputAt = text || reply || selectedImages.length ? lastInputAt : null;
+		const activity = inputAt === null ? updatedAt : Math.max(inputAt, updatedAt ?? inputAt);
+		if (activity !== undefined && shouldStartFresh(phase, activity, Date.now())) {
+			resetConversation(accountId, false);
+		}
+	},
 	selectConversation(owner: string, saved: PersistedConversation) {
 		if (owner !== accountId || this.switchingDisabled) {
 			return false;
@@ -255,6 +268,7 @@ export const chat = {
 	},
 	set text(value: typeof text) {
 		text = value;
+		lastInputAt = Date.now();
 	},
 	get session() {
 		return session;
@@ -354,6 +368,7 @@ export const chat = {
 	},
 	set reply(value: typeof reply) {
 		reply = value;
+		lastInputAt = Date.now();
 	},
 	get focusedId() {
 		return focusedId;
@@ -457,6 +472,7 @@ export const chat = {
 	},
 	set selectedImages(value: typeof selectedImages) {
 		selectedImages = value;
+		lastInputAt = Date.now();
 	},
 	get imageError() {
 		return imageError;
@@ -517,11 +533,25 @@ export const chat = {
 	}
 };
 
+function shouldStartFresh(phase: ConversationPhase, updatedAt: number, now: number) {
+	return (
+		now - updatedAt > FRESH_CONVERSATION_IDLE_MS &&
+		!['processing', 'persisting', 'uncertain'].includes(phase)
+	);
+}
+
 function resetAccount(
 	next: string | undefined,
 	removePrevious = true,
 	restoreId?: string | PersistedConversation
 ) {
+	resetConversation(next, removePrevious);
+	if (next) {
+		restoreConversation(next, restoreId);
+	}
+}
+
+function resetConversation(next: string | undefined, removePrevious: boolean) {
 	revision++;
 	controller?.abort();
 	lookupEpoch++;
@@ -559,6 +589,7 @@ function resetAccount(
 		pendingItems = [];
 	}
 	accountId = next;
+	lastInputAt = null;
 	text = '';
 	session = null;
 	draftEditorRequested = false;
@@ -591,9 +622,6 @@ function resetAccount(
 	converting = false;
 	uploading = false;
 	controller = undefined;
-	if (next) {
-		restoreConversation(next, restoreId);
-	}
 }
 
 // Account cleanup also runs while the chat page is unmounted.
@@ -758,16 +786,15 @@ function persistSnapshot(owner: string, snapshot: PersistedConversation) {
 }
 
 function restoreConversation(owner: string, id?: string | PersistedConversation) {
+	const now = Date.now();
 	let saved;
 	try {
 		saved =
-			typeof id === 'object'
-				? id
-				: loadConversation(owner, Date.now(), globalThis.localStorage, id);
+			typeof id === 'object' ? id : loadConversation(owner, now, globalThis.localStorage, id);
 	} catch {
 		return;
 	}
-	if (!saved) {
+	if (!saved || (id === undefined && shouldStartFresh(saved.phase, saved.updatedAt, now))) {
 		return;
 	}
 	persistedBase = structuredClone($state.snapshot(saved));

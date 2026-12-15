@@ -8,7 +8,7 @@
 	} from './persisted';
 	import { chat, attempts, imagePreviews } from './conversation.svelte';
 
-	import { onDestroy, tick, untrack } from 'svelte';
+	import { onDestroy, onMount, tick, untrack } from 'svelte';
 	import { get } from 'svelte/store';
 	import Icon from '@iconify/svelte/dist/OfflineIcon.svelte';
 	import { Button } from '$lib/components/shadcn/button';
@@ -737,6 +737,7 @@
 			});
 		}
 	});
+	onMount(() => chat.enterPage());
 	onDestroy(() => {
 		destroyed = true;
 		closeTray();
