@@ -44,9 +44,15 @@ state 區分 recognized、unrecognized、missing、explicit_null。
 response 都包含 `status`、`requestId`。
 `created` 回傳 1–20 筆 `expenses`、`replayed`、可為 null 的 `metadata`；
 `drafts` 回傳草稿、`reason: multiple | incomplete` 與 metadata。
-`needs_input` 包含 question／issues，可附 UUID `questionId`、最多四個 `{id,label}` 的 `options`、
+`needs_input` 包含 question／issues，可附 UUID `questionId`、最多 100 個 `{id,label}` 的 `options`、
 布林 `allowFreeText` 與 `purpose`。label 為 1–80 字元，不可重複 option id；空 options 必須搭配 `allowFreeText:true`。
-實體題由服務列出可信 context 的成員／分類，`allowFreeText:false`；題目含編號文字 fallback。分類超過四個時，以「其他分類」分頁，每頁最多四個選項；分頁也計入三題上限，分頁 id 不會寫入分類。
+實體題依可信 context 順序一次列出所有成員或分類，`allowFreeText:false`。超過 100 個時只回傳前 100 個，日誌只記欄位與總數。
+選項在四個以內時，題目附編號清單，前端用單選按鈕。超過四個時，題目不附編號清單，前端用下拉選單。瀏覽不送出請求，按「確認」才新增一筆 history。
+
+只有 `needs_input` 可附 `resumeToken`。前端只在下一次以選項回答該分類題的純文字 `analyze` 請求帶回，自由文字回答不帶。
+帶有 token 的請求須有非空 `history`。請求與回應的 token 均限 1–4096 個字元，僅允許 `[A-Za-z0-9_.-]`。
+通過格式檢查後，只有 System One 模式為 `on` 且已設定簽章金鑰與版本時才使用 token，其餘情況忽略。
+
 `rejected` 包含 issues，可附逐草稿 draftIssues。
 狀態查詢為 `completed`（expenses、replayed:true）或 `not_found`。
 SSE `result` 使用上述 v3 response；其餘事件為 `analysis_delta`、
