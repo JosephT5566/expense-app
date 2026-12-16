@@ -561,7 +561,12 @@ async def test_error_body_read_failure_preserves_known_http_status():
     "output,stage",
     [
         ("private-input not JSON", "json"),
-        (json.dumps({"analysis": "分攤對象不明", "extraction": {}}), "envelope"),
+        (
+            json.dumps(
+                {"analysis": "分攤對象不明", "extraction": {}, "decision": "bad"}
+            ),
+            "envelope",
+        ),
     ],
 )
 async def test_invalid_output_identifies_safe_validation_stage(
@@ -587,10 +592,10 @@ async def test_invalid_output_identifies_safe_validation_stage(
                 )
             else:
                 await provider("private-input", CONTEXT)
-    assert exc.value.code == "provider_invalid"
+    assert exc.value.status == 502 and exc.value.code == "provider_invalid"
     assert exc.value.diagnostics == {
         "upstreamVia": "direct",
-        "validationStage": "analysis" if streaming and stage == "json" else stage,
+        "validationStage": "analysis" if streaming else stage,
         "exceptionType": "JSONDecodeError"
         if not streaming and stage == "json"
         else "ValueError",
