@@ -221,9 +221,17 @@ def parse_workers_response(
     return parsed, tokens
 
 
+def mismatch(*names: str) -> RouteResult:
+    return "mismatch", None, {"failedChecks": [{"check": name} for name in names]}
+
+
+def scored(check: str, score: float, threshold: float) -> JSON:
+    return {"check": check, "score": score, "threshold": threshold}
+
+
 def clairic_values(
     fields: JSON, text: str, expected_amount: int, context: JSON
-) -> tuple[Reason, JSON | None]:
+) -> RouteResult:
     amount, confidence, p_null = fields["amount"]
     note, note_confidence, _ = fields["note"]
     payer, payer_confidence, _ = fields["payer_name"]
@@ -236,60 +244,89 @@ def clairic_values(
         or (count is not None and type(count) not in (int, float))
     ):
         raise ValueError("Invalid Clairic value")
+    failed: list[JSON] = []
+
+    def resolve(name: str, check: str) -> JSON | None:
+        try:
+            member, error = resolve_member(name, context)
+        except (KeyError, TypeError, AttributeError):
+            # After a rejection, unavailable context only skips this diagnostic.
+            if not failed:
+                raise
+            return None
+        if error or member is None:
+            failed.append({"check": check})
+            return None
+        return member
+
     source = text.casefold()
     if payer is not None and (not payer or payer.casefold() not in source):
-        return "mismatch", None
-    if (
-        confidence < AMOUNT_CONFIDENCE
-        or p_null > AMOUNT_NULL_LIMIT
-        or note_confidence < FIELD_CONFIDENCE
-        or (payer is not None and payer_confidence < FIELD_CONFIDENCE)
-        or (count is not None and count_confidence < FIELD_CONFIDENCE)
-    ):
-        return "low_confidence", None
+        failed.append({"check": "payerNotInText"})
+    if confidence < AMOUNT_CONFIDENCE:
+        failed.append(scored("amount", confidence, AMOUNT_CONFIDENCE))
+    if p_null > AMOUNT_NULL_LIMIT:
+        failed.append(scored("amountNull", p_null, AMOUNT_NULL_LIMIT))
+    if note_confidence < FIELD_CONFIDENCE:
+        failed.append(scored("note", note_confidence, FIELD_CONFIDENCE))
+    if payer is not None and payer_confidence < FIELD_CONFIDENCE:
+        failed.append(scored("payer", payer_confidence, FIELD_CONFIDENCE))
+    if count is not None and count_confidence < FIELD_CONFIDENCE:
+        failed.append(scored("participantCount", count_confidence, FIELD_CONFIDENCE))
     # UNVERIFIED: Clairic spans on Traditional Chinese. Check source text directly.
-    if (
-        not safe_integer(amount, 1)
-        or amount != expected_amount
-        or amount > MAX_EXPENSE_AMOUNT
-        or not any(
-            int(digits.replace(",", "").replace("，", "")) == expected_amount
-            for digits in AMOUNT.findall(text)
-        )
-        or not note
-        or not 1 <= len(note.strip()) <= 40
-        or note.strip() not in text
-        or any(unicodedata.category(char) in {"Cc", "Cf"} for char in note)
-        or AMOUNT.search(note)
-        or (count is not None and not safe_integer(count, 1))
+    if not safe_integer(amount, 1):
+        failed.append({"check": "amountInvalid"})
+    if amount != expected_amount:
+        failed.append({"check": "amountMismatch"})
+    if amount is not None and amount > MAX_EXPENSE_AMOUNT:
+        failed.append({"check": "amountTooLarge"})
+    if not any(
+        int(digits.replace(",", "").replace("，", "")) == expected_amount
+        for digits in AMOUNT.findall(text)
     ):
-        return "mismatch", None
-    payer_member = None
-    if payer is not None:
-        payer_member, error = resolve_member(payer, context)
-        if error:
-            return "mismatch", None
+        failed.append({"check": "amountNotInText"})
+    stripped_note = note.strip() if note else ""
+    if not note:
+        failed.append({"check": "noteMissing"})
+    else:
+        if not 1 <= len(stripped_note) <= 40:
+            failed.append({"check": "noteLength"})
+        if stripped_note not in text:
+            failed.append({"check": "noteNotInText"})
+        if any(unicodedata.category(char) in {"Cc", "Cf"} for char in note):
+            failed.append({"check": "noteControlCharacter"})
+        if AMOUNT.search(note):
+            failed.append({"check": "noteContainsAmount"})
+    if count is not None and not safe_integer(count, 1):
+        failed.append({"check": "participantCountInvalid"})
+    payer_member = resolve(payer, "payerUnresolved") if payer is not None else None
     names = []
     ids: list[str] = []
     for name, name_confidence in participants:
         if not name or name.casefold() not in source:
-            return "mismatch", None
+            failed.append({"check": "participantNotInText"})
         if name_confidence < FIELD_CONFIDENCE:
-            return "low_confidence", None
-        member, error = resolve_member(name, context)
-        if error or member is None or member["id"] in ids:
-            return "mismatch", None
+            failed.append(scored("participant", name_confidence, FIELD_CONFIDENCE))
+        member = resolve(name, "participantUnresolved")
+        if member is None:
+            continue
+        if member["id"] in ids:
+            failed.append({"check": "duplicateParticipant"})
+            continue
         names.append(name)
         ids.append(member["id"])
-    return "success", {
+    if failed:
+        reason: Reason = "low_confidence" if "score" in failed[0] else "mismatch"
+        return reason, None, {"failedChecks": failed}
+    values = {
         "amount": int(amount),
-        "note": note.strip(),
+        "note": stripped_note,
         "payer": payer_member,
         "payer_name": payer,
         "names": names,
         "ids": ids,
         "count": count,
     }
+    return "success", values, {}
 
 
 def map_extraction(
@@ -299,44 +336,62 @@ def map_extraction(
     request: JSON,
     context: JSON,
     date: JSON,
-) -> tuple[Reason, JSON | None]:
+) -> RouteResult:
     category, category_confidence = (
         (next(iter(categories)), 1.0) if len(categories) == 1 else decisions["category"]
     )
     sharing, sharing_confidence = decisions["sharing"]
-    if (
-        category_confidence < CATEGORY_CONFIDENCE
-        or sharing_confidence < SHARING_CONFIDENCE
-        or decisions["multiple"] > YES_LIMIT
-        or decisions["instruction"] > YES_LIMIT
-    ):
-        return "low_confidence", None
-    if category not in categories or sharing not in ("personal", "equal_split"):
-        return "mismatch", None
+    failed = []
+    if category_confidence < CATEGORY_CONFIDENCE:
+        failed.append(scored("category", category_confidence, CATEGORY_CONFIDENCE))
+    if sharing_confidence < SHARING_CONFIDENCE:
+        failed.append(scored("sharing", sharing_confidence, SHARING_CONFIDENCE))
+    for key in ("multiple", "instruction"):
+        if decisions[key] > YES_LIMIT:
+            failed.append(scored(key, decisions[key], YES_LIMIT))
+    if failed:
+        return "low_confidence", None, {"failedChecks": failed}
+    errors = []
+    if category not in categories:
+        errors.append("categoryUnknown")
+    if sharing not in ("personal", "equal_split"):
+        errors.append("sharingOther")
+    if errors:
+        return mismatch(*errors)
     payer = fields["payer"]
     ids = fields["ids"]
     count = fields["count"]
     shared = sharing == "equal_split"
     if not shared:
+        if ids:
+            errors.append("personalParticipants")
+        if count is not None and count != 1:
+            errors.append("personalCountMismatch")
+        # Preserve the earlier mismatch if the caller email is unavailable.
         if (
-            ids
-            or (count is not None and count != 1)
-            or (payer is not None and payer["email"] != context["currentUserEmail"])
+            payer is not None
+            and (not errors or "currentUserEmail" in context)
+            and payer["email"] != context["currentUserEmail"]
         ):
-            return "mismatch", None
+            errors.append("personalPayerMismatch")
+        if errors:
+            return mismatch(*errors)
     else:
         if len(ids) == 1:
             caller, _ = resolve_member("我", context)
-            if (
-                caller is None
-                or caller["id"] in ids
-                or not re.search(
-                    r"[與跟和]\s*" + re.escape(fields["names"][0]),
-                    request["text"],
-                    re.IGNORECASE,
-                )
+            if caller is None:
+                errors.append("callerUnresolved")
+            elif caller["id"] in ids:
+                errors.append("callerAlreadyIncluded")
+            if not re.search(
+                r"[與跟和]\s*" + re.escape(fields["names"][0]),
+                request["text"],
+                re.IGNORECASE,
             ):
-                return "mismatch", None
+                errors.append("participantLinkMissing")
+            if errors:
+                return mismatch(*errors)
+            assert caller is not None
             ids = [caller["id"], *ids]
         elif not ids:
             text = request["text"].casefold()
@@ -350,15 +405,17 @@ def map_extraction(
                     member["email"].casefold(),
                 )
             ):
-                return "mismatch", None
+                return mismatch("unlistedParticipant")
             ids = [member["id"] for member in context["members"]]
-        if (
-            len(set(ids)) < 2
-            or len(set(ids)) != len(ids)
-            or (count is not None and count != len(ids))
-        ):
-            return "mismatch", None
-    return "success", {
+        if len(set(ids)) < 2:
+            errors.append("tooFewParticipants")
+        if len(set(ids)) != len(ids):
+            errors.append("duplicateParticipant")
+        if count is not None and count != len(ids):
+            errors.append("participantCountMismatch")
+        if errors:
+            return mismatch(*errors)
+    raw = {
         "note": fields["note"],
         "amount": fields["amount"],
         "currency": None,
@@ -376,6 +433,7 @@ def map_extraction(
         "unitAmount": None,
         "participantCount": count if shared else None,
     }
+    return "success", raw, {}
 
 
 async def route_expense(
@@ -411,17 +469,17 @@ async def route_expense(
         expected_amount, date = eligible
         categories = {cat["id"]: cat["name"] for cat in context["categories"]}
         if not categories:
-            return "mismatch", None, {}
+            return mismatch("noCategories")
         async with asyncio.timeout(ROUTER_TIMEOUT):
             payload = await call("clairic", fields=CLAIRIC_FIELDS)
             answers, clairic_tokens = parse_workers_response(
                 payload, CLAIRIC_FIELDS, section="fields"
             )
-            reason, fields = clairic_values(
+            reason, fields, diagnostics = clairic_values(
                 answers, request["text"], expected_amount, context
             )
             if fields is None:
-                return reason, None, {}
+                return reason, None, diagnostics
             # UNVERIFIED: Clef behavior with Traditional Chinese instructions.
             questions: dict[str, JSON] = {
                 "sharing": {
@@ -451,11 +509,11 @@ async def route_expense(
                 questions,
                 section="questions",
             )
-            reason, raw = map_extraction(
+            reason, raw, diagnostics = map_extraction(
                 fields, decisions, categories, request, context, date
             )
             if raw is None:
-                return reason, None, {}
+                return reason, None, diagnostics
             return (
                 "success",
                 {
