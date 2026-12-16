@@ -1847,7 +1847,9 @@
 										<Select.Value
 											placeholder={chat.clarification.purpose ===
 												'category' ||
-											chat.clarification.issues[0]?.field === 'categoryId'
+											(chat.clarification.purpose === undefined &&
+												chat.clarification.issues[0]?.field ===
+													'categoryId')
 												? '選擇類別'
 												: '選擇成員'}
 										/>

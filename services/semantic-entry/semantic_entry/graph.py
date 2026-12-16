@@ -10,7 +10,12 @@ from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
 
 from . import resume_token
-from .clarification import apply_answers, clarification_result, historical_confirmed
+from .clarification import (
+    apply_answers,
+    clarification_result,
+    historical_confirmed,
+    log_truncation,
+)
 from .contracts import JSON, parse_request
 from .date_parse import conversation_date_text, parse_expense_date
 from .enrich import enrich_extraction
@@ -444,9 +449,13 @@ async def invoke(
         return validate_extraction(state)
 
     def identity(state: State) -> JSON:
-        return resume_token.binding(
+        binding = resume_token.binding(
             state["user"]["id"], request, state["context"]["referenceDate"]
         )
+
+        members = [(m["id"], m["email"]) for m in state["context"]["members"]]
+        binding["mh"] = hashlib.sha256(json.dumps(members).encode()).hexdigest()
+        return binding
 
     def resume(state: State) -> JSON:
         nonlocal active_node
@@ -470,13 +479,19 @@ async def invoke(
             return fallback("invalid_answer")
         if history[0]["questionId"] != payload.get("qid"):
             return fallback("mismatch")
-        # validate_extraction rebuilds the signed question against current context
-        # via apply_answers, including option ID, label and question text.
-        extraction = {"raw": payload["x"], "model": ROUTER_MODEL}
-        validated = validate_extraction({**state, "extraction": extraction})
-        if validated["validation"]["status"] != "valid":
+        context = state["context"]
+        answered, trusted, _ = apply_answers(payload["x"], request, context)
+        if not trusted or answered.get("categoryId") != history[0]["optionId"]:
+            return fallback("invalid_answer")
+        # The signed fields are already enriched. A category label is not expense text.
+        raw = {**payload["x"], "categoryId": answered["categoryId"]}
+        validation = normalize_extraction(raw, context)
+        if validation["status"] != "valid":
             return fallback("invalid_extraction")
-        return {"extraction": extraction, **validated}
+        return {
+            "extraction": {"raw": raw, "model": ROUTER_MODEL},
+            "validation": validation,
+        }
 
     async def trial_route(state: State) -> tuple[JSON, JSON]:
         reason = "configuration"
@@ -690,6 +705,7 @@ async def invoke(
     def emit(state: State) -> JSON:
         nonlocal active_node
         active_node = "emit"
+        log_truncation(state["result"], state["context"])
         log(
             "emit_result",
             state["result"]["status"],

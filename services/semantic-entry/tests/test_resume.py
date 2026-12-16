@@ -4,9 +4,11 @@ import pytest
 from conftest import RAW, REQUEST
 from test_options import reply
 
+from semantic_entry import resume_token
 from semantic_entry.errors import SemanticError
 from semantic_entry.graph import input_hash
 from semantic_entry.graph_v3 import invoke_v3
+from semantic_entry.normalize import normalize_extraction
 
 KEY = (b"test-only-resume", "test")
 FIRST = {**REQUEST, "action": "analyze", "referenceDate": "2026-03-01"}
@@ -175,3 +177,55 @@ async def test_normal_first_round(routed, mode):
     adapter.consume_quota.assert_awaited_once()
     if mode == "off":
         deps.route_expense.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "order", ["ac", "acb", "ba"], ids=["replacement", "insertion", "reordering"]
+)
+async def test_member_identity_drift(routed, order):
+    deps, adapter = routed
+    context = adapter.load_context.return_value
+
+    def members(names):
+        return [
+            {"id": f"member-{i}", "email": f"{name}@example.test", "name": name}
+            for i, name in enumerate(names)
+        ]
+
+    context["members"] = members("ab")
+    raw = {
+        **RAW,
+        "categoryId": None,
+        "scope": "household",
+        "hasSharedIntent": True,
+        "payerId": "member-1",
+        "splitMemberIds": ["member-0", "member-1"],
+    }
+    deps.route_expense.side_effect = [
+        ("category_only", {"raw": raw}, {}),
+        ("ineligible", None, {}),
+    ]
+    _, request = await ask(deps)
+    context["members"] = members(order)
+    deps.extract_entry.return_value["raw"]["unsupportedReason"] = "multiple"
+    await invoke_v3(request, "auth", deps)
+    assert adapter.consume_quota.await_count == 2
+    deps.extract_entry.assert_awaited_once()
+    adapter.persist_expense.assert_not_awaited()
+    assert any(c.args[0].get("reason") == "mismatch" for c in deps.log.call_args_list)
+
+
+@pytest.mark.parametrize("label", ["昨天", "每人100元"])
+async def test_resume_preserves_signed_fields_across_midnight(routed, label):
+    deps, adapter = routed
+    context = adapter.load_context.return_value
+    context["categories"][-1]["name"] = label
+    question, request = await ask(deps)
+    signed = resume_token.verify(KEY, request["resumeToken"])["x"]
+    expected = normalize_extraction(
+        {**signed, "categoryId": question["options"][-1]["id"]}, context
+    )["expense"]
+    context["today"] = "2026-03-02"
+    await invoke_v3(request, "auth", deps)
+    deps.extract_entry.assert_not_awaited()
+    assert adapter.persist_expense.await_args.args[2] == expected

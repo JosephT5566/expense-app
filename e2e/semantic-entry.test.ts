@@ -3838,7 +3838,7 @@ for (const image of [false, true]) {
 	});
 }
 
-for (const purpose of ['category', 'payer']) {
+for (const purpose of ['category', 'payer', 'member']) {
 	test(`${purpose} dropdown browses locally and confirms only the chosen option`, async ({
 		page
 	}) => {
@@ -3864,7 +3864,17 @@ for (const purpose of ['category', 'payer']) {
 								allowFreeText: false,
 								...token,
 								issues: [
-									{ field: category ? 'categoryId' : 'payerId', code: 'missing' }
+									...(purpose === 'member'
+										? [{ field: 'categoryId', code: 'missing' }]
+										: []),
+									{
+										field: category
+											? 'categoryId'
+											: purpose === 'member'
+												? 'members'
+												: 'payerId',
+										code: 'missing'
+									}
 								]
 							}
 						: created(body!.requestId)
@@ -3896,30 +3906,45 @@ for (const purpose of ['category', 'payer']) {
 	});
 }
 
-test('allowFreeText clarification retains the supplemental composer', async ({ page }) => {
-	const state = await setup(page, async (route, body) =>
-		route.fulfill({
-			json:
-				state.posts.length === 1
-					? {
-							status: 'needs_input',
-							requestId: body!.requestId,
-							question: '總金額是多少？',
-							allowFreeText: true,
-							resumeToken: 'v1.test.A_-0.sig',
-							options: [],
-							issues: [{ field: 'amount', code: 'missing' }]
-						}
-					: created(body!.requestId)
-		})
-	);
-	await submit(page);
-	await page.getByRole('textbox', { name: '補充資訊', exact: true }).fill('100元');
-	await page.getByRole('button', { name: '送出補充', exact: true }).click();
-	await expect(page.getByText('已新增', { exact: true })).toBeVisible();
-	expect(state.posts[1]).not.toHaveProperty('resumeToken');
-	expect(state.posts[1].history).toEqual([{ question: '總金額是多少？', answer: '100元' }]);
-});
+for (const overflow of [false, true]) {
+	test(`allowFreeText clarification retains the supplemental composer ${overflow ? 'with capped options' : 'without options'}`, async ({
+		page
+	}) => {
+		const question = overflow ? '這筆支出屬於哪個既有分類？' : '總金額是多少？';
+		const answer = overflow ? '分類101' : '100元';
+		const binding = overflow ? { questionId: '11111111-1111-4111-8111-111111111111' } : {};
+		const state = await setup(page, async (route, body) =>
+			route.fulfill({
+				json:
+					state.posts.length === 1
+						? {
+								status: 'needs_input',
+								requestId: body!.requestId,
+								question,
+								...binding,
+								allowFreeText: true,
+								resumeToken: 'v1.test.A_-0.sig',
+								options: overflow
+									? Array.from({ length: 100 }, (_, i) => ({
+											id: String(i),
+											label: '分類' + (i + 1)
+										}))
+									: [],
+								issues: [
+									{ field: overflow ? 'categoryId' : 'amount', code: 'missing' }
+								]
+							}
+						: created(body!.requestId)
+			})
+		);
+		await submit(page);
+		await page.getByRole('textbox', { name: '補充資訊', exact: true }).fill(answer);
+		await page.getByRole('button', { name: '送出補充', exact: true }).click();
+		await expect(page.getByText('已新增', { exact: true })).toBeVisible();
+		expect(state.posts[1]).not.toHaveProperty('resumeToken');
+		expect(state.posts[1].history).toEqual([{ question, ...binding, answer }]);
+	});
+}
 
 test('unknown draft members require explicit radio selection before custom shares can be applied', async ({
 	page

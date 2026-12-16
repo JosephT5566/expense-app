@@ -46,7 +46,7 @@ response 都包含 `status`、`requestId`。
 `drafts` 回傳草稿、`reason: multiple | incomplete` 與 metadata。
 `needs_input` 包含 question／issues，可附 UUID `questionId`、最多 100 個 `{id,label}` 的 `options`、
 布林 `allowFreeText` 與 `purpose`。label 為 1–80 字元，不可重複 option id；空 options 必須搭配 `allowFreeText:true`。
-實體題依可信 context 順序一次列出所有成員或分類，`allowFreeText:false`。超過 100 個時只回傳前 100 個，日誌只記欄位與總數。
+實體題依可信 context 順序一次列出所有成員或分類，`allowFreeText:false`。超過 100 個時只回傳前 100 個，並設為 `allowFreeText:true`，可輸入清單以外的名稱。每次回傳截短的題目時只記錄一次欄位與總數。
 選項在四個以內時，題目附編號清單，前端用單選按鈕。超過四個時，題目不附編號清單，前端用下拉選單。瀏覽不送出請求，按「確認」才新增一筆 history。
 
 只有 `needs_input` 可附 `resumeToken`。前端只在下一次以選項回答該分類題的純文字 `analyze` 請求帶回，自由文字回答不帶。

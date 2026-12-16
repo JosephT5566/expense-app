@@ -43,10 +43,6 @@ SHARED_INTENT_OPTIONS = (
 def entity_options(field: str, context: JSON) -> list[JSON]:
     key = "categories" if field == "categoryId" else "members"
     items = context.get(key, [])
-    if len(items) > MAX_OPTIONS:
-        logging.getLogger(__name__).warning(
-            json.dumps({"field": field, "count": len(items)})
-        )
     visible = items[:MAX_OPTIONS]
     # Keep complete labels in the 300-character numbered fallback, including hints.
     labels = [
@@ -242,11 +238,13 @@ def make_question(
         ensure_ascii=False,
         sort_keys=True,
     )
+    key = "categories" if field == "categoryId" else "members"
+    truncated = field in ENTITY_FIELDS and len(context.get(key, [])) > MAX_OPTIONS
     return {
         "questionId": str(uuid5(NAMESPACE_URL, binding)),
         "question": question,
         "options": options,
-        "allowFreeText": not bool(options),
+        "allowFreeText": not options or truncated,
         "purpose": "category"
         if field == "categoryId"
         else "payer"
@@ -259,6 +257,32 @@ def make_question(
     }
 
 
+def first_issue(issues: list[JSON]) -> JSON:
+    # Identity must be settled before offering monetary split interpretations.
+    return next(
+        (
+            i
+            for i in issues
+            if i["field"] in ("sharedIntent", "payerId", "members", "splitMemberIds")
+        ),
+        issues[0],
+    )
+
+
+def log_truncation(result: JSON, context: JSON) -> None:
+    if (
+        result["status"] != "needs_input"
+        or not result["allowFreeText"]
+        or not result["options"]
+    ):
+        return
+    field = first_issue(result["issues"])["field"]
+    key = "categories" if field == "categoryId" else "members"
+    logging.getLogger(__name__).warning(
+        json.dumps({"field": field, "count": len(context[key])})
+    )
+
+
 def clarification_result(
     validation: JSON, request: JSON, context: JSON | None = None
 ) -> JSON:
@@ -267,16 +291,7 @@ def clarification_result(
         i["field"] in QUESTIONS and i["code"] != "configuration" for i in issues
     )
     if repairable and len(request.get("history", [])) < 3:
-        # Identity must be settled before offering monetary split interpretations.
-        first = next(
-            (
-                i
-                for i in issues
-                if i["field"]
-                in ("sharedIntent", "payerId", "members", "splitMemberIds")
-            ),
-            issues[0],
-        )
+        first = first_issue(issues)
         if (
             first["field"] in ("payerId", "members", "splitMemberIds")
             and len((context or {}).get("members", [])) == 1

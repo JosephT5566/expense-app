@@ -9,6 +9,7 @@ from fakes_v3 import IMAGE_REQUEST, make_setup, raw_draft
 from semantic_entry.clarification import (
     apply_answers,
     clarification_result,
+    log_truncation,
     make_question,
 )
 from semantic_entry.contracts import parse_response_v3
@@ -571,11 +572,33 @@ async def test_numbered_category_fallback_uses_full_list(setup):
     )
 
 
-def test_100_options(caplog):
-    categories = [{"id": str(i), "name": f"private{i}"} for i in range(101)]
-    question = make_question("categoryId", REQUEST, {"categories": categories})
+@pytest.mark.parametrize(
+    "field", ["categoryId", "members", "payerId", "splitMemberIds"]
+)
+def test_100_options(caplog, field):
+    items = [
+        {"id": str(i), "name": f"private{i}", "email": f"{i}@example.test"}
+        for i in range(101)
+    ]
+    context = {**CONTEXT, "categories": items, "members": items}
+    question = clarification_result(
+        {"issues": [{"field": field, "code": "missing"}]}, REQUEST, context
+    )
     assert [o["id"] for o in question["options"]] == [str(i) for i in range(100)]
-    assert caplog.messages == ['{"field": "categoryId", "count": 101}']
+    assert question["allowFreeText"]
+    log_truncation(question, context)
+    apply_answers(RAW, {**REQUEST, "history": [reply(question)]}, context)
+    assert caplog.messages == [f'{{"field": "{field}", "count": 101}}']
+
+
+def test_category_answer_does_not_log_member_cap(caplog):
+    context = {
+        **CONTEXT,
+        "members": [{"id": str(i), "name": str(i)} for i in range(101)],
+    }
+    question = make_question("categoryId", REQUEST, context)
+    apply_answers(RAW, {**REQUEST, "history": [reply(question)]}, context)
+    assert not caplog.messages
 
 
 @pytest.mark.parametrize("field", ["payerId", "members", "splitMemberIds"])
@@ -593,3 +616,15 @@ def test_all_members(field):
             {**CONTEXT, "members": members},
         )
         assert trusted
+
+
+async def test_only_emitted_question_logs_cap(setup, caplog):
+    deps, adapter = setup
+    adapter.load_context.return_value["categories"] = [
+        {"id": f"00000000-0000-4000-8000-{i:012}", "name": f"分類{i}"}
+        for i in range(101)
+    ]
+    deps.extract_entry.return_value["raw"]["categoryId"] = None
+    question = await invoke(REQUEST, "synthetic", deps)
+    await invoke({**REQUEST, "history": [reply(question)]}, "synthetic", deps)
+    assert caplog.messages == ['{"field": "categoryId", "count": 101}']
