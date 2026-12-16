@@ -53,7 +53,16 @@ def parse_provider_envelope(raw: object) -> JSON:
     analysis = string(value["analysis"])
     if len(analysis) > 200 or any(0xD800 <= ord(c) <= 0xDFFF for c in analysis):
         raise ValueError("Invalid analysis")
-    return {"analysis": analysis, "extraction": parse_extraction(value["extraction"])}
+    extraction = object_(value["extraction"])
+    try:
+        parsed = parse_extraction(extraction)
+    except (ValueError, TypeError):
+        return {
+            "analysis": analysis,
+            "extraction": extraction,
+            "extractionSchemaInvalid": True,
+        }
+    return {"analysis": analysis, "extraction": parsed}
 
 
 def trim(value: str) -> str:

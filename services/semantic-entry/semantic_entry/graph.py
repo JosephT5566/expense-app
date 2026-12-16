@@ -373,6 +373,18 @@ async def invoke(
         try:
             raw = parse_extraction(state["extraction"]["raw"])
         except (ValueError, TypeError):
+            extraction = state["extraction"]
+            if extraction.get("extractionSchemaInvalid"):
+                log(
+                    "extract",
+                    "extraction_schema_invalid",
+                    {
+                        "extractionSchemaInvalid": True,
+                        "issues": [{"field": "extraction", "code": "invalid"}],
+                        "providerEntry": extraction["providerEntry"],
+                        "upstreamVia": extraction["upstreamVia"],
+                    },
+                )
             return {
                 "validation": {
                     "status": "rejected",
@@ -628,7 +640,10 @@ async def invoke(
             return {}
         active_node = "retry"
         retried = True
-        log("retry", "started", {"retried": True})
+        details = {"retried": True}
+        if state["extraction"].get("extractionSchemaInvalid"):
+            details["extractionSchemaInvalid"] = True
+        log("retry", "started", details)
         text = (
             conversation_payload(request) if request.get("history") else request["text"]
         )

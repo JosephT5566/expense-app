@@ -1,4 +1,4 @@
-"""Offline graph retry evidence; malformed extraction cases bypass Provider schema parsing."""
+"""Offline graph retry evidence; fake providers inject raw validation cases directly."""
 
 import json
 from copy import deepcopy

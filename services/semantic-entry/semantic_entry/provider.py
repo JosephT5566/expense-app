@@ -118,10 +118,10 @@ class Provider:
             diagnostics["exceptionType"] = type(error).__name__
         return SemanticError(502, "provider_error", diagnostics=diagnostics)
 
-    def result(self, envelope: JSON, usage: JSON) -> JSON:
+    def result(self, envelope: JSON, usage: JSON, entry: str) -> JSON:
         output = usage.get("candidatesTokenCount")
         thoughts = usage.get("thoughtsTokenCount", 0)
-        return {
+        result: JSON = {
             "raw": envelope["extraction"],
             "analysis": envelope["analysis"],
             "model": self.model,
@@ -134,6 +134,14 @@ class Provider:
             and safe_integer(output + thoughts)
             else None,
         }
+
+        if envelope.get("extractionSchemaInvalid"):
+            result.update(
+                extractionSchemaInvalid=True,
+                providerEntry=entry,
+                upstreamVia="ai_gateway" if self.gateway_url else "direct",
+            )
+        return result
 
     @staticmethod
     def candidate(data: JSON) -> JSON | None:
@@ -214,7 +222,7 @@ class Provider:
                 stage = "envelope"
                 envelope = parse_provider_envelope(raw)
                 stage = "usage"
-                return self.result(envelope, data.get("usageMetadata") or {})
+                return self.result(envelope, data.get("usageMetadata") or {}, "call")
         except SemanticError as error:
             error.diagnostics["upstreamVia"] = via
             raise
@@ -246,7 +254,11 @@ class Provider:
         via = "ai_gateway" if self.gateway_url else "direct"
         usage: JSON = {}
 
+        final_call = False
+
         async def call(final: bool, exchange: list[JSON]) -> JSON:
+            nonlocal final_call
+            final_call = final
             body = self.request_body(text, context)
             if not final:
                 body["generationConfig"].pop("responseFormat")
@@ -279,14 +291,18 @@ class Provider:
             return candidate
 
         def parse(candidate: JSON) -> JSON:
-            return parse_provider_envelope(load_provider_json(self.text(candidate)))
+            envelope = parse_provider_envelope(load_provider_json(self.text(candidate)))
+            if not final_call and envelope.get("extractionSchemaInvalid"):
+                # Preserve the tool loop's schema-only final call.
+                raise ValueError("Invalid extraction")
+            return envelope
 
         try:
             async with asyncio.timeout(self.deadline):
                 envelope = await bounded_tool_loop(call, parse, tool)
                 if envelope is None:
                     return {"raw": {}, "model": self.model, "historyBlocked": True}
-                return self.result(envelope, usage)
+                return self.result(envelope, usage, "with_tool")
         except SemanticError as error:
             error.diagnostics["upstreamVia"] = via
             raise
@@ -356,7 +372,7 @@ class Provider:
                 stage = "analysis"
                 decoder.finish(envelope["analysis"])
                 stage = "usage"
-                return self.result(envelope, usage)
+                return self.result(envelope, usage, "stream")
         except SemanticError as error:
             error.diagnostics["upstreamVia"] = via
             raise

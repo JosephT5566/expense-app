@@ -37,10 +37,11 @@ def test_omitted_personal_fields_default_to_callers_expense(omitted):
 @pytest.mark.parametrize("patch", [{"hasSharedIntent": True}, {"scope": "household"}])
 def test_shared_intent_does_not_default_missing_personal_fields(patch):
     raw = {k: v for k, v in {**RAW, **patch}.items() if k != "splitMemberIds"}
-    with pytest.raises(ValueError):
-        parse_provider_envelope(
-            {"analysis": "共同午餐，分攤對象不明。", "extraction": raw}
-        )
+    parsed = parse_provider_envelope(
+        {"analysis": "共同午餐，分攤對象不明。", "extraction": raw}
+    )
+    assert parsed["extractionSchemaInvalid"] is True
+    assert parsed["extraction"] == raw
 
 
 @pytest.mark.parametrize("payer", ["b", "__unknown__", "__ambiguous__"])
