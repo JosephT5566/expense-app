@@ -49,10 +49,27 @@ def parse_provider_envelope(raw: object) -> JSON:
     from .normalize import parse_extraction
 
     value = object_(raw)
-    exact_keys(value, ["analysis", "extraction"])
+    exact_keys(value, ["analysis", "extraction"], ["items"])
     analysis = string(value["analysis"])
     if len(analysis) > 200 or any(0xD800 <= ord(c) <= 0xDFFF for c in analysis):
         raise ValueError("Invalid analysis")
+    items = value.get("items")
+    if items is not None or ("items" in value and value["extraction"] is None):
+        try:
+            if (
+                value["extraction"] is not None
+                or not isinstance(items, list)
+                or len(items) < 2
+            ):
+                raise ValueError("Invalid items")
+            parsed_items = [parse_extraction(item) for item in items]
+        except (ValueError, TypeError):
+            return {
+                "analysis": analysis,
+                "extraction": None,
+                "extractionSchemaInvalid": True,
+            }
+        return {"analysis": analysis, "extraction": parsed_items}
     extraction = object_(value["extraction"])
     try:
         parsed = parse_extraction(extraction)

@@ -16,7 +16,7 @@ from .clarification import (
     historical_confirmed,
     log_truncation,
 )
-from .contracts import JSON, parse_request
+from .contracts import DRAFT_FIELDS, JSON, MAX_DRAFTS, parse_request
 from .date_parse import conversation_date_text, parse_expense_date
 from .enrich import enrich_extraction
 from .errors import SemanticError, error_details, log_failure
@@ -187,10 +187,6 @@ def input_hash_v4(request: JSON, images: list[JSON] | None = None) -> str:
 
 
 def editable_draft(expense: JSON, context: JSON) -> JSON:
-    from uuid import uuid4
-
-    from .drafts import normalize_draft
-
     values = {
         "note": expense["note"],
         "amount": expense["amount"],
@@ -210,10 +206,18 @@ def editable_draft(expense: JSON, context: JSON) -> JSON:
         .date()
         .isoformat()
     )
+    return _editable_fields(values, expense["shares_json"], context)
+
+
+def _editable_fields(values: JSON, shares: JSON | None, context: JSON) -> JSON:
+    from uuid import uuid4
+
+    from .drafts import normalize_draft
+
     raw = {
         "draftId": str(uuid4()),
         "originalAmountText": None,
-        "shares": expense["shares_json"],
+        "shares": shares,
         **{
             key: {
                 "value": value,
@@ -227,6 +231,68 @@ def editable_draft(expense: JSON, context: JSON) -> JSON:
     return normalize_draft(raw, context)
 
 
+def _text_draft(item: JSON, context: JSON) -> JSON:
+    from .drafts import draft_issues
+    from .normalize import valid_date
+
+    # Re-scanning the whole sentence would leak dates and unit prices across items.
+    raw = enrich_extraction(item, "", context)
+    validation = normalize_extraction(raw, context, for_draft=True)
+
+    def provenance(draft: JSON) -> JSON:
+        defaults = {
+            "currency": item["currency"] is None,
+            "date": item["date"]["kind"] == "missing",
+            "scope": item["scope"] is None and not item["hasSharedIntent"],
+            "payerEmail": item["payerId"] is None,
+            "splitMemberEmails": item["splitMemberIds"] is None,
+        }
+        for key in DRAFT_FIELDS:
+            draft[key]["source"] = "default" if defaults.get(key) else "text"
+        return draft
+
+    if validation["status"] == "valid":
+        return provenance(editable_draft(validation["expense"], context))
+
+    values = validation["values"]
+    fields = {issue["field"] for issue in validation["issues"]}
+    # v3 has no intent field. Require a corrected positive amount before commit.
+    if fields & {"intent", "amountBasis", "amount"}:
+        values["amount"] = None
+    if fields & {"shares", "members", "splitMemberIds", "sharedIntent"}:
+        values["scope"] = "household"
+        values["splitMemberEmails"] = None
+    shares = (
+        validation["shares"]
+        if values["amount"] and values["splitMemberEmails"]
+        else None
+    )
+    draft = _editable_fields(values, shares, context)
+    # Receipt defaults must not silently make an invalid text date committable.
+    if "date" in fields:
+        day = values["date"]
+        if day and valid_date(day) and day > context["today"]:
+            draft["date"].update(value=day, defaulted=None, state="recognized")
+        else:
+            draft["date"].update(value=None, defaulted=None, state="unrecognized")
+    specific = []
+    if "intent" in fields:
+        specific.append({"field": "amount", "code": "invalid"})
+    for issue in validation["issues"]:
+        if issue["code"] in ("unknown_member", "ambiguous_member"):
+            field = "payerEmail" if issue["field"] == "payerId" else "splitMemberEmails"
+            detail = {"field": field, "code": issue["code"]}
+            if detail not in specific:
+                specific.append(detail)
+    draft["issues"] = specific + [
+        issue
+        for issue in draft_issues(draft, context)
+        if not any(detail["field"] == issue["field"] for detail in specific)
+    ]
+    draft["status"] = "incomplete" if draft["issues"] else "complete"
+    return provenance(draft)
+
+
 async def invoke(
     request: JSON,
     token: str,
@@ -234,6 +300,8 @@ async def invoke(
     on_persisting: Callable[[JSON], Awaitable[None]] | None = None,
     on_analysis: AnalysisCallback | None = None,
     on_correction: AnalysisCallback | None = None,
+    *,
+    allow_multiple: bool = False,
 ) -> JSON:
     request = parse_request(request)
     start = deps.clock()
@@ -371,7 +439,15 @@ async def invoke(
 
     def validate_extraction(state: State) -> JSON:
         try:
-            raw = parse_extraction(state["extraction"]["raw"])
+            output = state["extraction"]["raw"]
+            items = (
+                [parse_extraction(item) for item in output]
+                if isinstance(output, list)
+                else [parse_extraction(output)]
+            )
+            if isinstance(output, list) and len(items) < 2:
+                raise ValueError("Expected multiple items")
+            raw = items[0]
         except (ValueError, TypeError):
             extraction = state["extraction"]
             if extraction.get("extractionSchemaInvalid"):
@@ -394,6 +470,28 @@ async def invoke(
                     "status": "rejected",
                     "requestId": request["requestId"],
                     "issues": [{"field": "extraction", "code": "invalid"}],
+                },
+            }
+        if len(items) > 1:
+            if not allow_multiple or len(items) > MAX_DRAFTS:
+                issue = (
+                    {"field": "drafts", "code": "too_many_drafts"}
+                    if allow_multiple
+                    else {"field": "intent", "code": "unsupported"}
+                )
+                rejected = {"status": "rejected", "issues": [issue]}
+                return {
+                    "validation": rejected,
+                    "result": {**rejected, "requestId": request["requestId"]},
+                }
+            return {
+                "validation": {"status": "drafts"},
+                "result": {
+                    "status": "drafts",
+                    "requestId": request["requestId"],
+                    "drafts": [_text_draft(item, state["context"]) for item in items],
+                    "reason": "multiple",
+                    "metadata": metadata(state["extraction"]),
                 },
             }
         historical = None

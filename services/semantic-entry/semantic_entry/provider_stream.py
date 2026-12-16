@@ -107,7 +107,7 @@ class AnalysisDecoder:
                     key, end = json.JSONDecoder().raw_decode(self.buffer, self.pos)
                 except json.JSONDecodeError:
                     break
-                if key not in ("analysis", "extraction") or key in self.keys:
+                if key not in ("analysis", "extraction", "items") or key in self.keys:
                     raise ValueError("Invalid envelope key")
                 self.key = key
                 self.keys.add(key)
@@ -125,18 +125,19 @@ class AnalysisDecoder:
                     self.pos += 1
                     self.state = "analysis"
                 else:
-                    if char != "{":
-                        raise ValueError("Expected extraction object")
                     try:
                         _, end = json.JSONDecoder().raw_decode(self.buffer, self.pos)
                     except json.JSONDecodeError:
+                        break
+                    # A number may still gain digits, a fraction or an exponent.
+                    if end == len(self.buffer) or self.buffer[end] not in ",} \r\n\t":
                         break
                     self.pos = end
                     self.state = "after"
             elif self.state == "after":
                 if char == ",":
                     self.state = "key"
-                elif char == "}" and self.keys == {"analysis", "extraction"}:
+                elif char == "}" and {"analysis", "extraction"} <= self.keys:
                     self.state = "done"
                 else:
                     raise ValueError("Invalid envelope separator")

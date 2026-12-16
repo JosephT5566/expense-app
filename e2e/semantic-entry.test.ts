@@ -3987,6 +3987,58 @@ test('unknown draft members require explicit radio selection before custom share
 	});
 });
 
+test('multi-item text opens editable drafts and commits both together', async ({ page }) => {
+	const drafts = [1, 2].map(makeDraft);
+	for (const [index, draft] of drafts.entries()) {
+		draft.note.value = index ? '午餐' : '早餐';
+		draft.amount.value = index ? 120 : 60;
+		draft.shares = { [user.email]: draft.amount.value };
+		for (const field of [
+			draft.note,
+			draft.amount,
+			draft.currency,
+			draft.date,
+			draft.categoryId,
+			draft.scope,
+			draft.payerEmail,
+			draft.splitMemberEmails
+		]) {
+			field.source = [draft.note, draft.amount, draft.categoryId].some((f) => f === field)
+				? 'text'
+				: 'default';
+			field.confidence = null;
+		}
+	}
+	const state = await setup(page, async (route, body) => {
+		if (body?.action === 'commit') {
+			const expenses = body.drafts!.map((draft, index) => ({
+				...batchRows[index],
+				note: draft.note.value,
+				amount: draft.amount.value,
+				shares_json: { [user.email]: draft.amount.value }
+			}));
+			return route.fulfill({ json: { ...created(body.requestId), expenses } });
+		}
+		return route.fulfill({ json: draftResponse(body!.requestId, drafts) });
+	});
+	await page.getByLabel('記帳內容').fill('早餐 60 午餐 120');
+	await submit(page);
+	await expect(draftBlock(page).getByRole('listitem')).toHaveCount(2);
+	expect(state.posts).toHaveLength(1);
+	expect(state.posts[0]).toMatchObject({ action: 'analyze', text: '早餐 60 午餐 120' });
+	expect(state.posts[0].images).toBeUndefined();
+	await openDraftEditor(page);
+	await editDialog(page).getByRole('button', { name: '編輯第 1 筆', exact: true }).click();
+	const panel = page.getByRole('dialog', { name: '編輯草稿 1/2', exact: true });
+	await panel.locator('#amount-input').fill('65');
+	await panel.getByRole('button', { name: '套用到草稿', exact: true }).click();
+	await editDialog(page).getByRole('button', { name: '完成，回到對話', exact: true }).click();
+	await commitDrafts(page, 2).click();
+	await expect(createdSummary(page)).toContainText('已記帳 2 筆');
+	expect(state.posts.map((post) => post.action)).toEqual(['analyze', 'commit']);
+	expect(state.posts[1].drafts!.map((draft) => draft.amount.value)).toEqual([65, 120]);
+});
+
 test('choosing custom split opens editable drafts without automatic persistence', async ({
 	page
 }) => {
