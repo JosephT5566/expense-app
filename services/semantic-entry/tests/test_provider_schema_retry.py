@@ -252,3 +252,260 @@ async def test_router_on_schema_retry(setup, fallback):
     assert len(bodies) == (2 if fallback else 0)
     if fallback:
         assert_retry(bodies, deps, "call")
+
+
+# Boundary cases that stay provider_invalid (or provider_refusal): expected status,
+# code and exact diagnostics per entry, recorded identically on master 670efab.
+def stop_body(text):
+    return {
+        "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": text}]}}]
+    }
+
+
+BOUNDARIES = {
+    "duplicate_keys": (
+        '{"analysis":"a","analysis":"b","extraction":{}}',
+        ("json", "ValueError"),
+        ("analysis", "ValueError"),
+    ),
+    "nan": (
+        '{"analysis":"a","extraction":{"amount":NaN}}',
+        ("json", "ValueError"),
+        ("json", "ValueError"),
+    ),
+    "infinity": (
+        '{"analysis":"a","extraction":{"amount":Infinity}}',
+        ("json", "ValueError"),
+        ("json", "ValueError"),
+    ),
+    "root_list": ("[]", ("json", "ValueError"), ("analysis", "ValueError")),
+    "root_string": ('"x"', ("json", "ValueError"), ("analysis", "ValueError")),
+    "http_not_json": (
+        ("raw", "not json"),
+        ("response", "JSONDecodeError"),
+        ("sse", "ValueError"),
+    ),
+    "no_candidates": (
+        ("json", {}),
+        ("candidate", "ValueError"),
+        ("candidate", "ValueError"),
+    ),
+    "bad_parts": (
+        ("json", {"candidates": [{"finishReason": "STOP", "content": {"parts": "x"}}]}),
+        ("content", "ValueError"),
+        ("content", "ValueError"),
+    ),
+    "max_tokens": (
+        (
+            "json",
+            {
+                "candidates": [
+                    {
+                        "finishReason": "MAX_TOKENS",
+                        "content": {"parts": [{"text": '{"analysis":"a"}'}]},
+                    }
+                ]
+            },
+        ),
+        "max_tokens",
+        "max_tokens",
+    ),
+    "safety": (
+        (
+            "json",
+            {
+                "candidates": [
+                    {
+                        "finishReason": "SAFETY",
+                        "content": {"parts": [{"text": '{"analysis":"a"}'}]},
+                    }
+                ]
+            },
+        ),
+        "refusal",
+        "refusal",
+    ),
+    "no_finish": (
+        (
+            "json",
+            {"candidates": [{"content": {"parts": [{"text": output({})}]}}]},
+        ),
+        ("candidate", "ValueError"),
+        ("completion", "ValueError"),
+    ),
+    "stream_bad_frame": (
+        ("streamraw", "data: not json\n\n"),
+        ("response", "JSONDecodeError"),
+        ("response", "JSONDecodeError"),
+    ),
+    "stream_incomplete": (
+        (
+            "streamraw",
+            "data: "
+            + json.dumps(
+                {"candidates": [{"content": {"parts": [{"text": output({})}]}}]}
+            )
+            + "\n\n",
+        ),
+        ("response", "JSONDecodeError"),
+        ("completion", "ValueError"),
+    ),
+}
+
+
+def boundary_client(bodies, case):
+    def respond(request):
+        bodies.append(json.loads(request.content) if request.content else None)
+        streaming = request.url.path.endswith(":streamGenerateContent")
+        if isinstance(case, tuple):
+            kind, body = case
+            if kind in ("raw", "streamraw"):
+                return httpx.Response(200, content=body)
+            if streaming:
+                return httpx.Response(200, content=f"data: {json.dumps(body)}\n\n")
+            return httpx.Response(200, json=body)
+        if streaming:
+            return httpx.Response(
+                200, content=f"data: {json.dumps(stop_body(case))}\n\n"
+            )
+        return httpx.Response(200, json=stop_body(case))
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+
+@pytest.mark.parametrize("entry", ["call", "stream", "with_tool"])
+@pytest.mark.parametrize("name", list(BOUNDARIES))
+async def test_boundary_diagnostics_unchanged(name, entry):
+    case, call_expected, stream_expected = BOUNDARIES[name]
+    bodies = []
+    async with boundary_client(bodies, case) as client:
+        provider = Provider(client, "synthetic")
+        with pytest.raises(SemanticError) as exc:
+            if entry == "with_tool":
+                await provider.with_tool(TEXT, CONTEXT, session(AsyncMock()))
+            elif entry == "stream":
+                await provider.stream("test", CONTEXT, AsyncMock())
+            else:
+                await provider("test", CONTEXT)
+    expected_kind = stream_expected if entry == "stream" else call_expected
+    if expected_kind == "refusal":
+        assert (exc.value.status, exc.value.code) == (502, "provider_refusal")
+        assert exc.value.diagnostics == {"upstreamVia": "direct"}
+        return
+    assert (exc.value.status, exc.value.code) == (502, "provider_invalid")
+    if expected_kind == "max_tokens":
+        assert exc.value.diagnostics == {
+            "validationStage": "candidate",
+            "finishReason": "MAX_TOKENS",
+            "upstreamVia": "direct",
+        }
+    elif entry == "with_tool":
+        assert exc.value.diagnostics == {"upstreamVia": "direct"}
+    else:
+        stage, exception = expected_kind
+        assert exc.value.diagnostics == {
+            "upstreamVia": "direct",
+            "validationStage": stage,
+            "exceptionType": exception,
+        }
+
+
+MARKERS = ("extractionSchemaInvalid", "providerEntry", "upstreamVia")
+
+
+def keys_in(value):
+    if isinstance(value, dict):
+        return set(value).union(*(keys_in(v) for v in value.values()))
+    if isinstance(value, (list, tuple)):
+        return set().union(*(keys_in(v) for v in value))
+    return set()
+
+
+def assert_no_markers(*values):
+    for value in values:
+        assert not set(MARKERS) & keys_in(value), keys_in(value)
+
+
+def sse_data(text):
+    return [
+        json.loads(line[len("data: ") :])
+        for line in text.splitlines()
+        if line.startswith("data: ")
+    ]
+
+
+@pytest.mark.parametrize(
+    "gateway",
+    ["", "https://gateway.ai.cloudflare.com/v1/" + "a" * 32 + "/test/google-ai-studio"],
+)
+@pytest.mark.parametrize("case", ["success", "invalid", "budget"])
+async def test_markers_do_not_leak(setup, case, gateway, monkeypatch):
+    deps, adapter = setup
+    if case == "budget":
+        deps.http_deadline = 14
+    bodies = []
+    second = output({} if case == "invalid" else RAW)
+    async with gemini(bodies, output({"amount": "private-value"}), second) as client:
+        deps.extract_entry = Provider(
+            client,
+            "synthetic",
+            gateway_url=gateway,
+            gateway_token="synthetic-gateway" if gateway else "",
+        )
+        result = await invoke(REQUEST, "t", deps)
+    markers = [
+        c.args[0]
+        for c in deps.log.call_args_list
+        if c.args[0].get("status") == "extraction_schema_invalid"
+    ]
+    assert markers and all(
+        m["upstreamVia"] == ("ai_gateway" if gateway else "direct") for m in markers
+    )
+    assert_no_markers(result, adapter.persist_expense.await_args_list)
+    if case == "success":
+        # The ledger replays the stored expense for the same request.
+        adapter.lookup_completed.return_value = {
+            "expense": adapter.persist_expense.await_args.args[2],
+            "replayed": True,
+        }
+        replay = await invoke(REQUEST, "t", deps)
+        assert replay.get("replayed")
+        assert_no_markers(replay)
+    # A failing logger must not change the outcome or leak anything.
+    deps.log.side_effect = RuntimeError("log down")
+    async with gemini([], output({"amount": "private-value"}), second) as client:
+        deps.extract_entry = Provider(
+            client,
+            "synthetic",
+            gateway_url=gateway,
+            gateway_token="synthetic-gateway" if gateway else "",
+        )
+        again = await invoke(REQUEST, "t", deps)
+    assert again["status"] == result["status"]
+    assert_no_markers(again)
+
+
+@pytest.mark.parametrize(
+    "gateway",
+    ["", "https://gateway.ai.cloudflare.com/v1/" + "a" * 32 + "/test/google-ai-studio"],
+)
+async def test_stream_markers_do_not_leak(setup, gateway):
+    deps, adapter = setup
+    async with gemini([], output({}), output(RAW, "corrected")) as client:
+        deps.extract_entry = Provider(
+            client,
+            "synthetic",
+            gateway_url=gateway,
+            gateway_token="synthetic-gateway" if gateway else "",
+        )
+        deps.stream_entry = deps.extract_entry.stream
+        response = await client_response(
+            deps,
+            json={**REQUEST, "action": "analyze"},
+            headers={
+                "Authorization": "Bearer t",
+                "Accept": "text/event-stream; semantic-version=3",
+            },
+        )
+    assert '"status":"created"' in response.text
+    assert_no_markers(sse_data(response.text), adapter.persist_expense.await_args_list)
