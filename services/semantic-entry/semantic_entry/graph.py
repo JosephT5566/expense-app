@@ -9,6 +9,7 @@ from typing import Protocol, TypedDict
 from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
 
+from . import resume_token
 from .clarification import apply_answers, clarification_result, historical_confirmed
 from .contracts import JSON, parse_request
 from .date_parse import conversation_date_text, parse_expense_date
@@ -65,6 +66,7 @@ class Dependencies:
     extract_drafts: Callable[[JSON, JSON], Awaitable[JSON]] | None = None
     clock: Callable[[], float] = time.monotonic
     router_mode: Mode = "off"
+    resume_key: tuple[bytes, str] | None = None
     route_expense: Callable[[JSON, JSON, bool], Awaitable[RouteResult]] | None = None
 
 
@@ -441,6 +443,41 @@ async def invoke(
         active_node = "validate"
         return validate_extraction(state)
 
+    def identity(state: State) -> JSON:
+        return resume_token.binding(
+            state["user"]["id"], request, state["context"]["referenceDate"]
+        )
+
+    def resume(state: State) -> JSON:
+        nonlocal active_node
+        active_node = "resume"
+
+        def fallback(reason: str) -> JSON:
+            log("resume", "fallback", {"reason": reason})
+            return {}
+
+        if not deps.resume_key:
+            return fallback("no_key")
+        if not request.get("resumeToken"):
+            return fallback("no_token")
+        payload = resume_token.verify(deps.resume_key, request["resumeToken"])
+        if payload is None:
+            return fallback("invalid_token")
+        if any(payload.get(k) != v for k, v in identity(state).items()):
+            return fallback("mismatch")
+        history = request["history"]
+        if len(history) != 1 or not history[0].get("optionId"):
+            return fallback("invalid_answer")
+        if history[0]["questionId"] != payload.get("qid"):
+            return fallback("mismatch")
+        # validate_extraction rebuilds the signed question against current context
+        # via apply_answers, including option ID, label and question text.
+        extraction = {"raw": payload["x"], "model": ROUTER_MODEL}
+        validated = validate_extraction({**state, "extraction": extraction})
+        if validated["validation"]["status"] != "valid":
+            return fallback("invalid_extraction")
+        return {"extraction": extraction, **validated}
+
     async def trial_route(state: State) -> tuple[JSON, JSON]:
         reason = "configuration"
         extraction = None
@@ -451,7 +488,27 @@ async def invoke(
                 reason, extraction, diagnostics = await deps.route_expense(
                     request, state["context"], history_tool is not None
                 )
-            if extraction is not None:
+            if reason == "category_only":
+                if (
+                    deps.router_mode == "on"
+                    and deps.resume_key
+                    and not request.get("history")
+                    and extraction is not None
+                ):
+                    validated = validate_extraction({**state, "extraction": extraction})
+                    validation = validated["validation"]
+                    if validation["status"] == "rejected" and validation["issues"] == [
+                        {"field": "categoryId", "code": "missing"}
+                    ]:
+                        question = validated["result"]
+                        question["resumeToken"] = resume_token.sign(
+                            deps.resume_key,
+                            identity(state),
+                            question["questionId"],
+                            validation["extraction"],
+                        )
+                        candidate = {"result": question}
+            elif extraction is not None:
                 validated = validate_extraction({**state, "extraction": extraction})
                 if validated["validation"]["status"] == "valid":
                     candidate = {"extraction": extraction, **validated}
@@ -666,10 +723,29 @@ async def invoke(
         graph.add_node("route", route)
         graph.add_edge("quota", "route")
         graph.add_conditional_edges(
-            "route", lambda state: "persist" if state.get("validation") else "extract"
+            "route",
+            lambda state: (
+                "emit_result"
+                if state.get("result")
+                else "persist"
+                if state.get("validation")
+                else "extract"
+            ),
+        )
+    if deps.router_mode == "on":
+        graph.add_node("resume", resume)
+        graph.add_conditional_edges(
+            "resume", lambda state: "persist" if state.get("validation") else "quota"
         )
     graph.add_conditional_edges(
-        "lookup", lambda state: "emit_result" if state.get("result") else "quota"
+        "lookup",
+        lambda state: (
+            "emit_result"
+            if state.get("result")
+            else "resume"
+            if deps.router_mode == "on"
+            else "quota"
+        ),
     )
     graph.add_conditional_edges(
         "retry_validation",

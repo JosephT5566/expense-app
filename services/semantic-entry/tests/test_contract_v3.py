@@ -488,7 +488,7 @@ def vectors():
         "response",
         {
             **option_needs,
-            "options": [{"id": str(index), "label": "🍜" * 80} for index in range(4)],
+            "options": [{"id": str(index), "label": "🍜" * 80} for index in range(100)],
         },
     )
     for patch in (
@@ -498,7 +498,7 @@ def vectors():
         {"allowFreeText": 1},
         {"options": [{"id": "a", "label": ""}]},
         {"options": [{"id": "a", "label": "🍜" * 81}]},
-        {"options": [{"id": str(index), "label": "甲"} for index in range(5)]},
+        {"options": [{"id": str(index), "label": "甲"} for index in range(101)]},
         {"options": [{"id": "a", "label": "甲"}] * 2},
         {"options": [{"id": "a", "label": "甲", "extra": True}]},
         {"extra": True},
@@ -787,3 +787,53 @@ def test_unconfirmed_issue_code(field):
     for extended in (False, True):
         with pytest.raises(ValueError, match="Invalid issue"):
             issues_v3([{"field": field, "code": "invented"}], extended)
+
+
+@pytest.mark.parametrize(
+    "token", ["v1.test.A_-0.sig", "x" * 4096, "", "x" * 4097, " x", "x=", None, 1]
+)
+def test_resume_wire(token):
+    legacy = {
+        **REQUEST,
+        "history": [{"question": "q", "answer": "a"}],
+        "resumeToken": token,
+    }
+    request = {
+        **legacy,
+        "action": "analyze",
+        "conversationStartedAt": "2026-11-26T03:00:00Z",
+    }
+    response = dict(
+        status="needs_input",
+        requestId=REQUEST_ID,
+        question="q",
+        issues=[{"field": "categoryId", "code": "missing"}],
+        resumeToken=token,
+    )
+    for parse, body in [
+        (parse_request, legacy),
+        (parse_request_v3, request),
+        (parse_response_v3, response),
+    ]:
+        if token in ("v1.test.A_-0.sig", "x" * 4096):
+            assert parse(body)["resumeToken"] == token
+        else:
+            with pytest.raises(ValueError):
+                parse(body)
+    for parse, body in [
+        (parse_request, {**legacy, "history": []}),
+        (parse_request_v3, {**request, "history": []}),
+        (parse_request_v3, {**request, "images": ["uploads/synthetic/a.png"]}),
+        (parse_request_v3, {**request, "action": "revise", "drafts": [draft()]}),
+        (
+            parse_response_v3,
+            dict(
+                status="rejected",
+                requestId=REQUEST_ID,
+                issues=response["issues"],
+                resumeToken=token,
+            ),
+        ),
+    ]:
+        with pytest.raises(ValueError):
+            parse(body)

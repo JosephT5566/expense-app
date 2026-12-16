@@ -16,6 +16,7 @@ from .graph import Dependencies
 from .handler import handle
 from .images import GcsImageStore
 from .provider import DEFAULT_MODEL, Provider
+from .resume_token import signing_key
 from .router import parse_mode, route_expense
 from .supabase import SupabaseAdapter
 
@@ -77,6 +78,10 @@ def environment_dependencies(client: httpx.AsyncClient) -> Dependencies:
         ),
         stream_entry=provider.stream,
         router_mode=router_mode,
+        resume_key=signing_key(
+            os.environ.get("SEMANTIC_RESUME_HMAC_KEY", ""),
+            os.environ.get("SEMANTIC_RESUME_HMAC_KID", ""),
+        ),
         route_expense=(
             partial(
                 route_expense,

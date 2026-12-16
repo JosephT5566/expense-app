@@ -234,7 +234,7 @@ async def test_unknown_category_requires_answer_before_write(setup, category):
     first = await invoke(REQUEST, "t", deps)
     assert first["status"] == "needs_input"
     assert first["issues"][0]["field"] == "categoryId"
-    assert "分類" in first["question"]
+    assert first["question"] == "這筆支出屬於哪個既有分類？\n1. 其他\n2. 交通"
     adapter.persist_expense.assert_not_awaited()
     deps.extract_entry.return_value["raw"] = RAW
     answer = {**REQUEST, "history": [{"question": first["question"], "answer": "其他"}]}

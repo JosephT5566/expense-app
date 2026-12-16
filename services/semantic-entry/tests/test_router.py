@@ -378,11 +378,13 @@ async def test_below_threshold(section, key, value, calls):
     (fields if section == "fields" else questions)[key] = value
     mock = replies(fields, questions)
     context = {**CONTEXT, "categories": [*CONTEXT["categories"], OTHER_CATEGORY]}
-    assert (
-        await run_router(
-            mock, context=context, request={**REQUEST, "text": "午餐851我跟乙平分"}
-        )
-    )[0] == "low_confidence"
+    result = await run_router(
+        mock, context=context, request={**REQUEST, "text": "午餐851我跟乙平分"}
+    )
+    if key == "category":
+        assert result[0] == "category_only" and result[1]["raw"]["categoryId"] is None
+    else:
+        assert result[0] == "low_confidence"
     assert mock.await_count == calls
 
 
@@ -1031,7 +1033,7 @@ async def test_failed_checks_log(setup, mode, case):
     deps, adapter = graph_setup(setup)
     adapter.load_context.return_value["categories"].append(OTHER_CATEGORY)
     fields, questions = clairic(), clef()
-    reason = "low_confidence"
+    reason = "category_only" if case == "category" else "low_confidence"
     if case == "note":
         fields["note"] = field("午餐", 0.81234)
         checks = [{"check": "note", "score": 0.81234, "threshold": 0.9}]

@@ -1,6 +1,7 @@
 """Rule-selected questions rebuilt from caller-scoped context on every turn."""
 
 import json
+import logging
 import math
 import re
 import unicodedata
@@ -9,7 +10,7 @@ from fractions import Fraction
 from itertools import combinations
 from uuid import NAMESPACE_URL, uuid5
 
-from .contracts import JSON
+from .contracts import JSON, MAX_OPTIONS
 from .enrich import (
     _current_member,
     _resolved_payer,
@@ -39,14 +40,14 @@ SHARED_INTENT_OPTIONS = (
 )
 
 
-def entity_options(field: str, context: JSON, page: int = 0) -> list[JSON]:
+def entity_options(field: str, context: JSON) -> list[JSON]:
     key = "categories" if field == "categoryId" else "members"
     items = context.get(key, [])
-    start = page * 3 if field == "categoryId" else 0
-    remaining = items[start:]
-    visible = (
-        remaining[:3] if field == "categoryId" and len(remaining) > 4 else remaining[:4]
-    )
+    if len(items) > MAX_OPTIONS:
+        logging.getLogger(__name__).warning(
+            json.dumps({"field": field, "count": len(items)})
+        )
+    visible = items[:MAX_OPTIONS]
     # Keep complete labels in the 300-character numbered fallback, including hints.
     labels = [
         unicodedata.normalize("NFC", " ".join(item["name"].split()))[:60]
@@ -67,8 +68,6 @@ def entity_options(field: str, context: JSON, page: int = 0) -> list[JSON]:
                 serial += 1
         used.add(label.casefold())
         options.append({"id": item["id"], "label": label})
-    if field == "categoryId" and len(remaining) > 4:
-        options.append({"id": f"category-page:{page + 1}", "label": "其他分類"})
     return options
 
 
@@ -202,22 +201,6 @@ def make_question(
     extraction: JSON | None = None,
 ) -> JSON:
     index = len(request.get("history", [])) if turn is None else turn
-    page = 0
-    for previous_index, previous in enumerate(request.get("history", [])[:index]):
-        identifier = previous.get("optionId", "")
-        if not identifier and field == "categoryId":
-            prior = make_question(field, request, context, turn=previous_index)
-            if prior["question"] == previous["question"]:
-                identifier = next(
-                    (
-                        o["id"]
-                        for number, o in enumerate(prior["options"], 1)
-                        if previous["answer"] in (str(number), o["label"])
-                    ),
-                    "",
-                )
-        if identifier == f"category-page:{page + 1}":
-            page += 1
     if field == "amountBasis":
         raw = extraction or {}
         basis_amount = raw.get("unitAmount") or raw.get("amount")
@@ -230,7 +213,7 @@ def make_question(
     else:
         basis_amount = 0
     options = (
-        entity_options(field, context, page)
+        entity_options(field, context)
         if field in ENTITY_FIELDS
         else split_options(split, context)
         if field == "shares" and split
@@ -241,9 +224,7 @@ def make_question(
         else []
     )
     question = contextual_question(field, context, split, extraction)
-    if field == "categoryId" and page:
-        question += f"（第 {page + 1} 頁）"
-    if options:
+    if 0 < len(options) <= 4:
         # Four labels of at most 80 characters must also fit the legacy 300-character question.
         budget = max(1, (300 - len(question) - 20) // len(options))
         question += "\n" + "\n".join(
@@ -298,7 +279,7 @@ def clarification_result(
         )
         if (
             first["field"] in ("payerId", "members", "splitMemberIds")
-            and len(entity_options(first["field"], context or {})) == 1
+            and len((context or {}).get("members", [])) == 1
         ):
             return {
                 "status": "rejected",
@@ -463,9 +444,7 @@ def apply_answers(
                     ):
                         result["amount"] = int(amount)
             elif field == "categoryId":
-                result["categoryId"] = (
-                    None if chosen["id"].startswith("category-page:") else chosen["id"]
-                )
+                result["categoryId"] = chosen["id"]
             elif field == "payerId":
                 previous_payer = result.get("payerId")
                 result["payerId"] = chosen["id"]
@@ -568,7 +547,7 @@ def apply_answers(
             return result, False, False
     # A sole category is unambiguous. An explicit unresolved payer must never
     # silently become the caller, even when that is the only allowed member.
-    options = entity_options("categoryId", context)
+    options = context.get("categories", [])
     if len(options) == 1 and not any(
         c["id"] == result.get("categoryId") for c in context["categories"]
     ):

@@ -22,6 +22,7 @@ Reason = Literal[
     "router_timeout",
     "router_error",
     "low_confidence",
+    "category_only",
     "mismatch",
     "validation_failed",
     "success",
@@ -349,7 +350,12 @@ def map_extraction(
     for key in ("multiple", "instruction"):
         if decisions[key] > YES_LIMIT:
             failed.append(scored(key, decisions[key], YES_LIMIT))
-    if failed:
+    category_only = (
+        len(categories) > 1
+        and category_confidence < CATEGORY_CONFIDENCE
+        and len(failed) == 1
+    )
+    if failed and not category_only:
         return "low_confidence", None, {"failedChecks": failed}
     errors = []
     if category not in categories:
@@ -424,7 +430,7 @@ def map_extraction(
         "scope": "household" if shared else "personal",
         "hasSharedIntent": shared,
         "splitMemberIds": ids if shared else None,
-        "categoryId": category,
+        "categoryId": None if category_only else category,
         "unsupportedReason": None,
         "shares": None,
         "splitDifference": None,
@@ -433,6 +439,8 @@ def map_extraction(
         "unitAmount": None,
         "participantCount": count if shared else None,
     }
+    if category_only:
+        return "category_only", raw, {"failedChecks": failed}
     return "success", raw, {}
 
 
@@ -515,7 +523,7 @@ async def route_expense(
             if raw is None:
                 return reason, None, diagnostics
             return (
-                "success",
+                reason,
                 {
                     "raw": raw,
                     "analysis": "",
@@ -523,7 +531,7 @@ async def route_expense(
                     "inputTokens": clairic_tokens + clef_tokens,
                     "outputTokens": 0,
                 },
-                {},
+                diagnostics,
             )
     except (TimeoutError, httpx.TimeoutException):
         return "router_timeout", None, {}
