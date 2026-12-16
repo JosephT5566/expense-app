@@ -16,7 +16,7 @@ from .clarification import (
     historical_confirmed,
     log_truncation,
 )
-from .contracts import JSON, MAX_DRAFTS, parse_request
+from .contracts import DRAFT_FIELDS, JSON, MAX_DRAFTS, parse_request
 from .date_parse import conversation_date_text, parse_expense_date
 from .enrich import enrich_extraction
 from .errors import SemanticError, error_details, log_failure
@@ -238,8 +238,21 @@ def _text_draft(item: JSON, context: JSON) -> JSON:
     # Re-scanning the whole sentence would leak dates and unit prices across items.
     raw = enrich_extraction(item, "", context)
     validation = normalize_extraction(raw, context, for_draft=True)
+
+    def provenance(draft: JSON) -> JSON:
+        defaults = {
+            "currency": item["currency"] is None,
+            "date": item["date"]["kind"] == "missing",
+            "scope": item["scope"] is None and not item["hasSharedIntent"],
+            "payerEmail": item["payerId"] is None,
+            "splitMemberEmails": item["splitMemberIds"] is None,
+        }
+        for key in DRAFT_FIELDS:
+            draft[key]["source"] = "default" if defaults.get(key) else "text"
+        return draft
+
     if validation["status"] == "valid":
-        return editable_draft(validation["expense"], context)
+        return provenance(editable_draft(validation["expense"], context))
 
     values = validation["values"]
     fields = {issue["field"] for issue in validation["issues"]}
@@ -262,9 +275,22 @@ def _text_draft(item: JSON, context: JSON) -> JSON:
             draft["date"].update(value=day, defaulted=None, state="recognized")
         else:
             draft["date"].update(value=None, defaulted=None, state="unrecognized")
-    draft["issues"] = draft_issues(draft, context)
+    specific = []
+    if "intent" in fields:
+        specific.append({"field": "amount", "code": "invalid"})
+    for issue in validation["issues"]:
+        if issue["code"] in ("unknown_member", "ambiguous_member"):
+            field = "payerEmail" if issue["field"] == "payerId" else "splitMemberEmails"
+            detail = {"field": field, "code": issue["code"]}
+            if detail not in specific:
+                specific.append(detail)
+    draft["issues"] = specific + [
+        issue
+        for issue in draft_issues(draft, context)
+        if not any(detail["field"] == issue["field"] for detail in specific)
+    ]
     draft["status"] = "incomplete" if draft["issues"] else "complete"
-    return draft
+    return provenance(draft)
 
 
 async def invoke(
@@ -419,8 +445,8 @@ async def invoke(
                 if isinstance(output, list)
                 else [parse_extraction(output)]
             )
-            if not items:
-                raise ValueError("Empty items")
+            if isinstance(output, list) and len(items) < 2:
+                raise ValueError("Expected multiple items")
             raw = items[0]
         except (ValueError, TypeError):
             extraction = state["extraction"]

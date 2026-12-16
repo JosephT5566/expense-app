@@ -26,6 +26,8 @@ def gemini(bodies, *responses):
     def respond(request):
         bodies.append(json.loads(request.content))
         response = responses[len(bodies) - 1]
+        if isinstance(response, bytes):
+            return httpx.Response(200, content=response)
         if isinstance(response, int):
             return httpx.Response(response)
         if isinstance(response, str):

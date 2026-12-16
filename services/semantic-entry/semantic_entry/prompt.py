@@ -79,7 +79,7 @@ PROVIDER_SCHEMA = {
     "properties": {
         "analysis": {"type": "string", "minLength": 1, "maxLength": 200},
         "extraction": {**EXTRACTION_SCHEMA, "type": ["object", "null"]},
-        "items": {"type": ["array", "null"], "items": EXTRACTION_SCHEMA},
+        "items": {"type": ["array", "null"], "minItems": 2, "items": EXTRACTION_SCHEMA},
     },
 }
 

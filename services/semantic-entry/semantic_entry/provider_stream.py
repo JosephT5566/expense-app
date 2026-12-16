@@ -44,7 +44,6 @@ class AnalysisDecoder:
         self.state = "start"
         self.key = ""
         self.keys: set[str] = set()
-        self.null_extraction = False
         self.analysis = ""
         self.high: int | None = None
 
@@ -126,13 +125,12 @@ class AnalysisDecoder:
                     self.pos += 1
                     self.state = "analysis"
                 else:
-                    if self.key == "extraction":
-                        if char not in "{n":
-                            raise ValueError("Expected extraction object or null")
-                        self.null_extraction = char == "n"
                     try:
                         _, end = json.JSONDecoder().raw_decode(self.buffer, self.pos)
                     except json.JSONDecodeError:
+                        break
+                    # A number may still gain digits, a fraction or an exponent.
+                    if end == len(self.buffer) or self.buffer[end] not in ",} \r\n\t":
                         break
                     self.pos = end
                     self.state = "after"
@@ -140,8 +138,6 @@ class AnalysisDecoder:
                 if char == ",":
                     self.state = "key"
                 elif char == "}" and {"analysis", "extraction"} <= self.keys:
-                    if self.null_extraction and "items" not in self.keys:
-                        raise ValueError("Missing items")
                     self.state = "done"
                 else:
                     raise ValueError("Invalid envelope separator")

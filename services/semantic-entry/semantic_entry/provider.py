@@ -367,9 +367,8 @@ class Provider:
                     raise ValueError("Missing completion")
                 stage = "json"
                 raw = load_provider_json(decoder.buffer)
-                stage = "envelope"
-                envelope = parse_provider_envelope(raw)
                 stage = "analysis"
+                envelope = parse_provider_envelope(raw)
                 decoder.finish(envelope["analysis"])
                 stage = "usage"
                 return self.result(envelope, usage, "stream")

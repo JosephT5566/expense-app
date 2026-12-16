@@ -8,11 +8,13 @@ from fakes_v3 import make_setup
 from test_graph_handler import client_response
 from test_graph_v3 import run
 from test_provider_schema_retry import assert_retry, gemini
+from test_provider_stream import frame
 from test_same_split import raw, row
 from test_tool_loop import TEXT, function_response
 
 from semantic_entry.contracts import parse_provider_envelope
-from semantic_entry.graph import invoke
+from semantic_entry.errors import SemanticError
+from semantic_entry.graph import input_hash_v4, invoke
 from semantic_entry.prompt import system_prompt
 from semantic_entry.provider import Provider
 
@@ -38,13 +40,20 @@ def test_prompt_and_single_envelope():
 
 async def test_two_meals_commit():
     deps, adapter, _ = make_setup()
-    async with gemini([], envelope(ITEMS)) as client:
+    bodies = []
+    async with gemini(bodies, envelope(ITEMS)) as client:
         deps.extract_entry = Provider(client, "synthetic")
         result = await run(ANALYZE, deps)
+    assert len(bodies) == 1
     assert result["status"] == "drafts" and result["reason"] == "multiple"
     drafts = result["drafts"]
     assert [d["note"]["value"] for d in drafts] == ["早餐", "午餐"]
     assert all(d["status"] == "complete" for d in drafts)
+    for d in drafts:
+        for key in ("note", "amount", "categoryId"):
+            assert d[key]["source"] == "text"
+        for key in ("date", "scope", "currency", "payerEmail", "splitMemberEmails"):
+            assert d[key]["source"] == "default"
     adapter.persist_expense.assert_not_awaited()
     adapter.persist_expenses.assert_not_awaited()
     adapter.persist_expenses.return_value["expenses"] = [ROW] * 2
@@ -52,7 +61,24 @@ async def test_two_meals_commit():
     assert (await run(request, deps))["status"] == "created"
     adapter.lookup_completed_v3.return_value = {"expenses": [ROW] * 2, "replayed": True}
     assert (await run(request, deps))["replayed"]
-    adapter.persist_expenses.assert_awaited_once()
+    adapter.persist_expenses.assert_awaited_once_with(
+        request["requestId"],
+        input_hash_v4(request),
+        [
+            {
+                "amount": amount,
+                "note": note,
+                "currency": "TWD",
+                "ts": "2026-02-28T16:00:00.000Z",
+                "payer_email": "a@example.test",
+                "shares_json": {"a@example.test": amount},
+                "scope": "personal",
+                "category_id": RAW["categoryId"],
+                "is_settled": True,
+            }
+            for amount, note in [(60, "早餐"), (120, "午餐")]
+        ],
+    )
     adapter.consume_quota.assert_awaited_once()
 
 
@@ -69,6 +95,7 @@ async def test_shared_and_item_specific_fields():
     }
     deps.router_mode = "on"
     result = await run({**ANALYZE, "referenceDate": "2026-02-27"}, deps)
+    deps.extract_entry.assert_awaited_once()
     assert result["status"] == "drafts" and "resumeToken" not in result
     first, second, last = result["drafts"]
     for d in (first, second):
@@ -95,6 +122,7 @@ async def test_invalid_items_block_commit():
     ]
     deps.extract_entry.return_value = {"raw": [{**RAW, **p} for p in patches]}
     drafts = (await run(ANALYZE, deps))["drafts"]
+    deps.extract_entry.assert_awaited_once()
     for d, field in zip(
         drafts,
         ["currency", "date", "amount", "amount", "payerEmail", "splitMemberEmails"],
@@ -113,10 +141,11 @@ async def test_limits(count):
     deps, adapter, _ = make_setup()
     deps.extract_entry.return_value = {"raw": [RAW] * count}
     result = await run(ANALYZE, deps)
+    assert deps.extract_entry.await_count == (2 if count == 1 else 1)
     if count == 1:
-        assert result["status"] == "created"
-        return
-    if count == 20:
+        assert result["status"] == "rejected"
+        assert result["issues"] == [{"field": "extraction", "code": "invalid"}]
+    elif count == 20:
         assert len(result["drafts"]) == 20
     else:
         assert result["issues"] == [{"field": "drafts", "code": "too_many_drafts"}]
@@ -128,6 +157,7 @@ async def test_legacy(setup):
     deps, adapter = setup
     deps.extract_entry.return_value = {"raw": ITEMS}
     result = await invoke(REQUEST, "t", deps)
+    deps.extract_entry.assert_awaited_once()
     assert result["issues"] == [{"field": "intent", "code": "unsupported"}]
     adapter.persist_expense.assert_not_awaited()
 
@@ -138,7 +168,8 @@ async def test_legacy(setup):
         (None, None),
         ([], None),
         ({}, None),
-        ([1], None),
+        ([RAW], None),
+        ([1, RAW], None),
         ([RAW, {}], None),
         (ITEMS, RAW),
     ],
@@ -173,7 +204,10 @@ async def test_history_ignored(setup):
 
 async def test_stream(setup):
     deps, _ = setup
-    async with gemini([], envelope(ITEMS)) as client:
+    bodies = []
+    text = envelope(ITEMS)
+    cut = text.index("meals")
+    async with gemini(bodies, frame(text[:cut]) + frame(text[cut:], "STOP")) as client:
         deps.extract_entry = Provider(client, "synthetic")
         deps.stream_entry = deps.extract_entry.stream
         response = await client_response(
@@ -184,7 +218,13 @@ async def test_stream(setup):
                 "Accept": "text/event-stream; semantic-version=3",
             },
         )
-    assert response.text.index("two meals") < response.text.index("event: result")
+    assert len(bodies) == 1
+    assert response.text.count("event: analysis_delta") == 2
+    assert (
+        response.text.index('"text":"two "')
+        < response.text.index('"text":"meals"')
+        < response.text.index("event: result")
+    )
     assert '"status":"drafts"' in response.text
 
 
@@ -194,6 +234,7 @@ async def test_revise_text_drafts_without_images():
     deps, adapter, store = make_setup()
     deps.extract_entry.return_value = {"raw": ITEMS}
     drafts = (await run(ANALYZE, deps))["drafts"]
+    deps.extract_entry.assert_awaited_once()
     revised = []
     for draft in drafts:
         item = raw_draft()
@@ -216,10 +257,81 @@ async def test_malformed_items_reach_graph(entry, setup):
     adapter.find_recent_household_splits = AsyncMock(return_value=[row()])
     bodies = []
     responses = [function_response()] if entry == "with_tool" else []
-    async with gemini(bodies, *responses, envelope([{}]), envelope([])) as client:
+    async with gemini(bodies, *responses, envelope([RAW]), envelope([RAW])) as client:
         deps.extract_entry = Provider(client, "synthetic")
         deps.stream_entry = deps.extract_entry.stream
         request = {**ANALYZE, "text": TEXT} if entry == "with_tool" else ANALYZE
         result = await run(request, deps, on_analysis=AsyncMock())
+    adapter.persist_expense.assert_not_awaited()
     assert result["issues"] == [{"field": "extraction", "code": "invalid"}]
+    assert len(bodies) == len(responses) + 2
     assert_retry(bodies, deps, entry, repeated=True)
+
+
+@pytest.mark.parametrize("mode", ["call", "whole", "fragmented"])
+@pytest.mark.parametrize(
+    "text,retryable",
+    [
+        (envelope(12), True),
+        (envelope(12.34), True),
+        (envelope([], 12), True),
+        (envelope([RAW]), True),
+        (envelope([{}, {}]), True),
+        ('{"analysis":"ok","extraction":12}', False),
+        ('{"analysis":"ok","extraction":null}', False),
+        ('{"analysis":"","extraction":null,"items":12}', False),
+        ('{"analysis":"ok","extraction":null,"items":12,"extra":1}', False),
+    ],
+)
+async def test_malformed_parity(mode, text, retryable):
+    bodies = []
+    response = text
+    if mode == "fragmented":
+        response = b"".join(frame(c) for c in text[:-1]) + frame(text[-1], "STOP")
+    async with gemini(bodies, response) as client:
+        provider = Provider(client, "synthetic")
+        call = (
+            provider("test", CONTEXT)
+            if mode == "call"
+            else provider.stream("test", CONTEXT, AsyncMock())
+        )
+        if retryable:
+            assert (await call)["extractionSchemaInvalid"] is True
+        else:
+            with pytest.raises(SemanticError) as exc:
+                await call
+            assert (exc.value.status, exc.value.code) == (502, "provider_invalid")
+    assert len(bodies) == 1
+
+
+@pytest.mark.parametrize(
+    "patch,field,code",
+    [
+        ({"unsupportedReason": "refund"}, "amount", "invalid"),
+        *[
+            (patch, field, code)
+            for sentinel, code in [
+                ("__unknown__", "unknown_member"),
+                ("__ambiguous__", "ambiguous_member"),
+            ]
+            for patch, field in [
+                ({"payerId": sentinel}, "payerEmail"),
+                (
+                    {"scope": "household", "splitMemberIds": ["a", sentinel]},
+                    "splitMemberEmails",
+                ),
+            ]
+        ],
+    ],
+)
+async def test_specific_issue_blocks_commit(patch, field, code):
+    deps, adapter, _ = make_setup()
+    deps.extract_entry.return_value = {"raw": [RAW, {**RAW, **patch}]}
+    drafts = (await run(ANALYZE, deps))["drafts"]
+    deps.extract_entry.assert_awaited_once()
+    draft = drafts[1]
+    assert draft[field]["value"] is None
+    assert draft[field]["source"] == "text"
+    assert {"field": field, "code": code} in draft["issues"]
+    assert (await run(commit(drafts), deps))["status"] == "rejected"
+    adapter.persist_expenses.assert_not_awaited()

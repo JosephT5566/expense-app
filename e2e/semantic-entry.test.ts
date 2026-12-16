@@ -3992,6 +3992,7 @@ test('multi-item text opens editable drafts and commits both together', async ({
 	for (const [index, draft] of drafts.entries()) {
 		draft.note.value = index ? '午餐' : '早餐';
 		draft.amount.value = index ? 120 : 60;
+		draft.shares = { [user.email]: draft.amount.value };
 		for (const field of [
 			draft.note,
 			draft.amount,
@@ -4002,7 +4003,9 @@ test('multi-item text opens editable drafts and commits both together', async ({
 			draft.payerEmail,
 			draft.splitMemberEmails
 		]) {
-			field.source = 'text';
+			field.source = [draft.note, draft.amount, draft.categoryId].some((f) => f === field)
+				? 'text'
+				: 'default';
 			field.confidence = null;
 		}
 	}

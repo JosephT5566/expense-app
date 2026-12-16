@@ -59,7 +59,7 @@ def parse_provider_envelope(raw: object) -> JSON:
             if (
                 value["extraction"] is not None
                 or not isinstance(items, list)
-                or not items
+                or len(items) < 2
             ):
                 raise ValueError("Invalid items")
             parsed_items = [parse_extraction(item) for item in items]
