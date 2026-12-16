@@ -297,7 +297,8 @@ export function buildConversationExport(record: PersistedConversation, input: Ex
 		status: summarizeConversation(record, input.now).status,
 		conversation: clean(conversation),
 		history: clean(history),
-		clarification: clarification && clean({ ...clarification, issues: undefined }),
+		clarification:
+			clarification && clean({ ...clarification, issues: undefined, resumeToken: undefined }),
 		session: clean(session),
 		payload:
 			payload &&

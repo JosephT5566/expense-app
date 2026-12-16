@@ -259,12 +259,74 @@ assert.deepEqual(
 );
 for (const patch of [
 	{ options: [] },
-	{ options: Array(5).fill({ id: 'x', label: '甲' }) },
+
 	{ options: [{ id: 'x', label: '甲'.repeat(81) }] },
 	{ allowFreeText: 'false' }
 ]) {
 	assert.throws(() => parseResponseV3({ ...optionsQuestion, ...patch }));
 }
+
+const resumeToken = 'v1.test.A_-0.sig';
+const legacy = { requestId: id, text: '午餐', history: [answer], resumeToken };
+const analyze = { ...legacy, action: 'analyze', conversationStartedAt: '2026-11-26T03:00:00Z' };
+const options = Array.from({ length: 101 }, (_, i) => ({ id: String(i), label: '成員' + i }));
+const vectors = [
+	['parse_response_v3', { ...optionsQuestion, options: options.slice(0, 100) }, true],
+	['parse_response_v3', { ...optionsQuestion, options }, false],
+	[
+		'parse_response_v3',
+		{ status: 'rejected', requestId: id, issues: optionsQuestion.issues, resumeToken },
+		false
+	],
+	['parse_request', { ...legacy, history: [] }, false],
+	['parse_request_v3', { ...analyze, history: [] }, false],
+	['parse_request_v3', { ...analyze, images: ['uploads/synthetic/image.png'] }, false]
+];
+for (const token of [resumeToken, 'x'.repeat(4096), '', 'x'.repeat(4097), 'x=', 'x\n', null, 1]) {
+	const valid = token === resumeToken || token === 'x'.repeat(4096);
+	for (const [name, body] of [
+		['parse_request', legacy],
+		['parse_request_v3', analyze],
+		['parse_response_v3', optionsQuestion]
+	]) {
+		vectors.push([name, { ...body, resumeToken: token }, valid]);
+	}
+}
+const results = JSON.parse(
+	execFileSync(
+		python,
+		[
+			'-c',
+			`
+import json, sys
+from semantic_entry import contracts
+results = []
+for name, raw, _ in json.load(sys.stdin):
+    try:
+        results.append(getattr(contracts, name)(raw))
+    except ValueError:
+        results.append(None)
+print(json.dumps(results))
+`
+		],
+		{ cwd: service, input: JSON.stringify(vectors), encoding: 'utf8' }
+	)
+);
+for (const [i, [name, raw, valid]] of vectors.entries()) {
+	const parse = {
+		parse_request: parseRequest,
+		parse_request_v3: parseRequestV3,
+		parse_response_v3: parseResponseV3
+	}[name];
+	if (valid) {
+		assert.deepEqual(parse(raw), results[i]);
+		assert.equal(results[i].resumeToken, raw.resumeToken);
+	} else {
+		assert.equal(results[i], null);
+		assert.throws(() => parse(raw));
+	}
+}
+console.log(`Python/browser options and resume parity: ${vectors.length} vectors passed`);
 
 // Base bundles omit all option metadata; the new parser keeps accepting that wire shape.
 const baseQuestion = {

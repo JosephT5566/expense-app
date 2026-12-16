@@ -58,6 +58,23 @@ describe('conversation persistence', () => {
 		saveConversation(id, record(), s);
 		expect(loadConversation(id, now, s)).toEqual({ ...record(), revision: 1 });
 	});
+	it('restores a validated clarification resume token', () => {
+		vi.useFakeTimers().setSystemTime(now);
+		const s = storage();
+		const clarification = {
+			status: 'needs_input' as const,
+			requestId: id,
+			question: '分類？',
+			issues: [{ field: 'categoryId', code: 'missing' as const }],
+			resumeToken: 'v1.test.A_-0.sig'
+		};
+		saveConversation(
+			id,
+			{ ...record(), phase: 'needs_input', question: clarification.question, clarification },
+			s
+		);
+		expect(loadConversation(id, now, s)?.clarification).toEqual(clarification);
+	});
 	it('expires at exactly 24 hours from first submission, not last update', () => {
 		vi.useFakeTimers().setSystemTime(now);
 		const s = storage();

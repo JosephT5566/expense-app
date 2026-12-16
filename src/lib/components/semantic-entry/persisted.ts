@@ -282,6 +282,7 @@ export function parseConversation(raw: unknown, now: number): PersistedConversat
 						'questionId',
 						'purpose',
 						'options',
+						'resumeToken',
 						'allowFreeText'
 					]);
 		if (clarification) {

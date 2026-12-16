@@ -3822,6 +3822,8 @@ for (const image of [false, true]) {
 		});
 		await expect(page.getByText('已回答：合成乙', { exact: true })).toBeVisible();
 		const locked = page.getByRole('radiogroup', { name: '已回答的選項', exact: true });
+		await expect(locked.getByRole('radio')).toHaveCount(1);
+		await expect(page.getByLabel('助手訊息').filter({ hasText: '合成甲' })).toHaveCount(0);
 		await expect(locked.getByRole('radio', { name: '合成乙', exact: true })).toBeDisabled();
 		await expect(locked.getByRole('radio', { name: '合成乙', exact: true })).toBeChecked();
 		if (image) {
@@ -3836,6 +3838,64 @@ for (const image of [false, true]) {
 	});
 }
 
+for (const purpose of ['category', 'payer']) {
+	test(`${purpose} dropdown browses locally and confirms only the chosen option`, async ({
+		page
+	}) => {
+		const category = purpose === 'category';
+		const question = category ? '這筆支出屬於哪個既有分類？' : '由誰付款？';
+		const questionId = '11111111-1111-4111-8111-111111111111';
+		const options = Array.from({ length: 6 }, (_, i) => ({
+			id: String(i),
+			label: (category ? '分類' : '成員') + (i + 1)
+		}));
+		const token = category ? { resumeToken: 'v1.test.A_-0.sig' } : {};
+		const state = await setup(page, async (route, body) =>
+			route.fulfill({
+				json:
+					state.posts.length === 1
+						? {
+								status: 'needs_input',
+								requestId: body!.requestId,
+								questionId,
+								question,
+								options,
+								purpose,
+								allowFreeText: false,
+								...token,
+								issues: [
+									{ field: category ? 'categoryId' : 'payerId', code: 'missing' }
+								]
+							}
+						: created(body!.requestId)
+			})
+		);
+		await submit(page);
+		await expect(page.getByText(question, { exact: true })).toBeVisible();
+		const trigger = page.locator('[data-slot="select-trigger"]');
+		await expect(trigger).toHaveText(category ? '選擇類別' : '選擇成員');
+		await trigger.click();
+		await page.keyboard.press('End');
+		await expect(page.getByRole('option')).toHaveCount(6);
+		expect(state.posts).toHaveLength(1);
+		const { id: optionId, label: answer } = options[5];
+		await page.getByRole('option', { name: answer, exact: true }).click();
+		await expect(trigger).toHaveText(answer);
+		expect(state.posts).toHaveLength(1);
+		await page.getByRole('button', { name: '確認', exact: true }).click();
+		const locked = page.getByRole('radiogroup', { name: '已回答的選項' });
+		await expect(locked.getByRole('radio')).toHaveCount(1);
+		await expect(locked.getByRole('radio', { name: answer })).toBeChecked();
+		await expect(page.getByText('已新增', { exact: true })).toBeVisible();
+		expect(state.posts).toHaveLength(2);
+		expect(state.posts[1]).toEqual({
+			...state.posts[0],
+			...token,
+			history: [{ question, answer, questionId, optionId }]
+		});
+	});
+}
+
 test('allowFreeText clarification retains the supplemental composer', async ({ page }) => {
 	const state = await setup(page, async (route, body) =>
 		route.fulfill({
@@ -3846,6 +3906,7 @@ test('allowFreeText clarification retains the supplemental composer', async ({ p
 							requestId: body!.requestId,
 							question: '總金額是多少？',
 							allowFreeText: true,
+							resumeToken: 'v1.test.A_-0.sig',
 							options: [],
 							issues: [{ field: 'amount', code: 'missing' }]
 						}
@@ -3856,6 +3917,7 @@ test('allowFreeText clarification retains the supplemental composer', async ({ p
 	await page.getByRole('textbox', { name: '補充資訊', exact: true }).fill('100元');
 	await page.getByRole('button', { name: '送出補充', exact: true }).click();
 	await expect(page.getByText('已新增', { exact: true })).toBeVisible();
+	expect(state.posts[1]).not.toHaveProperty('resumeToken');
 	expect(state.posts[1].history).toEqual([{ question: '總金額是多少？', answer: '100元' }]);
 });
 

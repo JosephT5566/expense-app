@@ -10,6 +10,7 @@ export interface SemanticRequest {
 	requestId: string;
 	text: string;
 	history?: ClarificationTurn[];
+	resumeToken?: string;
 	referenceDate?: string;
 }
 export interface SemanticContext {
@@ -86,6 +87,7 @@ export type SemanticResponse =
 			questionId?: string;
 			options?: { id: string; label: string }[];
 			allowFreeText?: boolean;
+			resumeToken?: string;
 			purpose?: string;
 	  };
 export type StatusResponse =
@@ -153,9 +155,18 @@ function boundedText(raw: unknown, maximum: number): string {
 	}
 	return value.normalize('NFC');
 }
+export const MAX_OPTIONS = 100;
+
+function parseResumeToken(value: unknown): string {
+	if (typeof value !== 'string' || !/^[A-Za-z0-9_.-]{1,4096}$/.test(value)) {
+		throw new Error('Invalid resume token');
+	}
+	return value;
+}
+
 export function parseRequest(raw: unknown): SemanticRequest {
 	const r = object(raw);
-	exactKeys(r, ['requestId', 'text'], ['history', 'referenceDate']);
+	exactKeys(r, ['requestId', 'text'], ['history', 'referenceDate', 'resumeToken']);
 	const parsed: SemanticRequest = {
 		requestId: requestId(r.requestId),
 		text: boundedText(r.text, 500)
@@ -197,6 +208,12 @@ export function parseRequest(raw: unknown): SemanticRequest {
 		if (history.length) {
 			parsed.history = history;
 		}
+	}
+	if (Object.hasOwn(r, 'resumeToken')) {
+		if (!parsed.history) {
+			throw new Error('Resume requires history');
+		}
+		parsed.resumeToken = parseResumeToken(r.resumeToken);
 	}
 	return parsed;
 }
@@ -270,7 +287,9 @@ export function parseResponse(raw: unknown): SemanticResponse {
 			r.status === 'needs_input'
 				? ['status', 'requestId', 'issues', 'question']
 				: ['status', 'requestId', 'issues'],
-			r.status === 'needs_input' ? ['questionId', 'options', 'allowFreeText', 'purpose'] : []
+			r.status === 'needs_input'
+				? ['questionId', 'options', 'allowFreeText', 'purpose', 'resumeToken']
+				: []
 		);
 		if (!Array.isArray(r.issues) || !r.issues.length) {
 			throw new Error('Invalid issues');
@@ -286,13 +305,16 @@ export function parseResponse(raw: unknown): SemanticResponse {
 		});
 		const clarification: Partial<Extract<SemanticResponse, { status: 'needs_input' }>> = {};
 		if (r.status === 'needs_input') {
+			if (Object.hasOwn(r, 'resumeToken')) {
+				clarification.resumeToken = parseResumeToken(r.resumeToken);
+			}
 			if (Object.hasOwn(r, 'questionId')) {
 				clarification.questionId = requestId(r.questionId);
 			}
 			if (Object.hasOwn(r, 'options')) {
 				clarification.options = listV3(
 					r.options,
-					4,
+					MAX_OPTIONS,
 					(raw) => {
 						const option = object(raw);
 						exactKeys(option, ['id', 'label']);
@@ -511,6 +533,7 @@ export type SemanticRequestV3 = { requestId: string; referenceDate?: string } & 
 			conversationStartedAt?: string;
 			text: string;
 			history?: ClarificationTurn[];
+			resumeToken?: string;
 			images?: never;
 			drafts?: never;
 	  }
@@ -777,6 +800,7 @@ export function parseRequestV3(raw: unknown): SemanticRequestV3 {
 		[
 			'referenceDate',
 			...(r.action === 'commit' ? [] : ['conversationStartedAt']),
+			...(r.action === 'analyze' && !image ? ['resumeToken'] : []),
 			...(image ? ['text', 'history'] : r.action === 'commit' ? [] : ['history'])
 		]
 	);
@@ -804,6 +828,12 @@ export function parseRequestV3(raw: unknown): SemanticRequestV3 {
 	}
 	if (Object.hasOwn(r, 'conversationStartedAt')) {
 		result.conversationStartedAt = conversationStartedAt(r.conversationStartedAt);
+	}
+	if (Object.hasOwn(r, 'resumeToken')) {
+		if (!result.history) {
+			throw new Error('Resume requires history');
+		}
+		result.resumeToken = parseResumeToken(r.resumeToken);
 	}
 	if (result.history && !Object.hasOwn(result, 'conversationStartedAt')) {
 		throw new Error('conversationStartedAt is required with non-empty history');

@@ -17,6 +17,7 @@
 	import TriangleAlert from 'lucide-svelte/icons/triangle-alert';
 	import * as Dialog from '$lib/components/shadcn/dialog';
 	import * as AlertDialog from '$lib/components/shadcn/alert-dialog';
+	import * as Select from '$lib/components/shadcn/select';
 	import * as RadioGroup from '$lib/components/shadcn/radio-group';
 	import { Label } from '$lib/components/shadcn/label';
 	import * as pending from './pending';
@@ -183,7 +184,7 @@
 			return;
 		}
 		chat.reply = option.label;
-		await execute();
+		await execute(undefined, false, option.id);
 	}
 
 	// Pending tray: a popover under the page title badge.
@@ -1235,7 +1236,7 @@
 			await execute(id, restoredResend);
 		}
 	}
-	async function execute(retryId?: string, restoredResend = false) {
+	async function execute(retryId?: string, restoredResend = false, optionId?: string) {
 		chat.refreshToday();
 		if (chat.phase === 'drafts' && !retryId) {
 			await executeDraft('revise');
@@ -1246,7 +1247,7 @@
 			chat.processing ||
 			chat.converting ||
 			!$user ||
-			(chat.optionQuestion && !chat.selectedOption)
+			(chat.optionQuestion && !optionId && chat.clarification?.allowFreeText === false)
 		) {
 			return;
 		}
@@ -1290,9 +1291,7 @@
 									...(chat.clarification?.questionId
 										? { questionId: chat.clarification.questionId }
 										: {}),
-									...(chat.optionQuestion && chat.selectedOption
-										? { optionId: chat.selectedOption }
-										: {})
+									...(optionId ? { optionId } : {})
 								}
 							]
 						: chat.history;
@@ -1375,6 +1374,11 @@
 		if (!id) {
 			return;
 		}
+		const resumeToken =
+			optionId && !operation?.images ? chat.clarification?.resumeToken : undefined;
+		if (chat.clarification) {
+			delete chat.clarification.resumeToken;
+		}
 		if (chat.phase === 'needs_input' || chat.phase === 'uncertain') {
 			chat.conversation.push({
 				role: 'assistant',
@@ -1388,7 +1392,7 @@
 							...(chat.clarification?.options
 								? { options: chat.clarification.options }
 								: {}),
-							optionId: chat.selectedOption
+							...(optionId ? { optionId } : {})
 						}
 					: {}),
 				analysis: chat.phase === 'needs_input' ? chat.analysis : '',
@@ -1465,6 +1469,7 @@
 					...(operation.images ? { images: operation.images } : {}),
 					...(operation.drafts ? { drafts: operation.drafts } : {}),
 					...(operation.text !== undefined ? { text: operation.text } : {}),
+					...(resumeToken ? { resumeToken } : {}),
 					...(operation.history ? { history: operation.history } : {}),
 					...(operation.action !== 'commit'
 						? {
@@ -1769,13 +1774,13 @@
 										class="h-12 w-12 rounded-lg object-cover"
 									/>{/each}
 							</div>{/if}
-						{#if entry.options?.length}
+						{#if entry.options?.length && entry.optionId}
 							<RadioGroup.Root
 								value={entry.optionId}
 								disabled
 								aria-label="已回答的選項"
 							>
-								{#each entry.options as option (option.id)}
+								{#each entry.options.filter((option) => option.id === entry.optionId) as option (option.id)}
 									<div class="flex items-center gap-2 py-2">
 										<RadioGroup.Item
 											id={`answered-${index}-${option.id}`}
@@ -1796,7 +1801,7 @@
 							aria-label={entry.role === 'user' ? '你的訊息' : '助手訊息'}
 							class="whitespace-pre-wrap break-words"
 						>
-							{entry.text}
+							{entry.optionId ? entry.text.split('\n1. ')[0] : entry.text}
 						</p>
 					</div>
 				</div>
@@ -1828,26 +1833,54 @@
 					{#if chat.phase === 'needs_input'}
 						<p role="status" class="whitespace-pre-wrap font-medium">{chat.question}</p>
 						{#if chat.optionQuestion && chat.clarification?.options}
-							<RadioGroup.Root
-								bind:value={chat.selectedOption}
-								disabled={chat.readOnly}
-								aria-label="補充資訊選項"
-							>
-								{#each chat.clarification.options as option, index (option.id)}
-									<div
-										class="flex items-center gap-3 rounded-lg border px-3 py-3"
-									>
-										<RadioGroup.Item
-											id={`semantic-option-${index}`}
-											value={option.id}
+							{#if chat.clarification.options.length > 4}
+								<Select.Root
+									type="single"
+									bind:value={chat.selectedOption}
+									disabled={chat.readOnly}
+									items={chat.clarification.options.map(({ id, label }) => ({
+										value: id,
+										label
+									}))}
+								>
+									<Select.Trigger class="w-full">
+										<Select.Value
+											placeholder={chat.clarification.purpose ===
+												'category' ||
+											chat.clarification.issues[0]?.field === 'categoryId'
+												? '選擇類別'
+												: '選擇成員'}
 										/>
-										<Label
-											class="flex-1 leading-normal"
-											for={`semantic-option-${index}`}>{option.label}</Label
+									</Select.Trigger>
+									<Select.Content>
+										{#each chat.clarification.options as option (option.id)}
+											<Select.Item value={option.id} label={option.label} />
+										{/each}
+									</Select.Content>
+								</Select.Root>
+							{:else}
+								<RadioGroup.Root
+									bind:value={chat.selectedOption}
+									disabled={chat.readOnly}
+									aria-label="補充資訊選項"
+								>
+									{#each chat.clarification.options as option, index (option.id)}
+										<div
+											class="flex items-center gap-3 rounded-lg border px-3 py-3"
 										>
-									</div>
-								{/each}
-							</RadioGroup.Root>
+											<RadioGroup.Item
+												id={`semantic-option-${index}`}
+												value={option.id}
+											/>
+											<Label
+												class="flex-1 leading-normal"
+												for={`semantic-option-${index}`}
+												>{option.label}</Label
+											>
+										</div>
+									{/each}
+								</RadioGroup.Root>
+							{/if}
 							<Button
 								disabled={chat.readOnly || !chat.selectedOption || !$user}
 								onclick={confirmOption}>確認</Button
