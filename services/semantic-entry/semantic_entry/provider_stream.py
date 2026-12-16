@@ -44,6 +44,7 @@ class AnalysisDecoder:
         self.state = "start"
         self.key = ""
         self.keys: set[str] = set()
+        self.null_extraction = False
         self.analysis = ""
         self.high: int | None = None
 
@@ -107,7 +108,7 @@ class AnalysisDecoder:
                     key, end = json.JSONDecoder().raw_decode(self.buffer, self.pos)
                 except json.JSONDecodeError:
                     break
-                if key not in ("analysis", "extraction") or key in self.keys:
+                if key not in ("analysis", "extraction", "items") or key in self.keys:
                     raise ValueError("Invalid envelope key")
                 self.key = key
                 self.keys.add(key)
@@ -125,8 +126,10 @@ class AnalysisDecoder:
                     self.pos += 1
                     self.state = "analysis"
                 else:
-                    if char != "{":
-                        raise ValueError("Expected extraction object")
+                    if self.key == "extraction":
+                        if char not in "{n":
+                            raise ValueError("Expected extraction object or null")
+                        self.null_extraction = char == "n"
                     try:
                         _, end = json.JSONDecoder().raw_decode(self.buffer, self.pos)
                     except json.JSONDecodeError:
@@ -136,7 +139,9 @@ class AnalysisDecoder:
             elif self.state == "after":
                 if char == ",":
                     self.state = "key"
-                elif char == "}" and self.keys == {"analysis", "extraction"}:
+                elif char == "}" and {"analysis", "extraction"} <= self.keys:
+                    if self.null_extraction and "items" not in self.keys:
+                        raise ValueError("Missing items")
                     self.state = "done"
                 else:
                     raise ValueError("Invalid envelope separator")

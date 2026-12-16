@@ -114,7 +114,7 @@ def valid_date(value: str) -> bool:
         return False
 
 
-def normalize_extraction(raw: Any, ctx: JSON) -> JSON:
+def normalize_extraction(raw: Any, ctx: JSON, *, for_draft: bool = False) -> JSON:
     try:
         r = parse_extraction(raw)
         from .enrich import apply_amount_basis
@@ -249,6 +249,23 @@ def normalize_extraction(raw: Any, ctx: JSON) -> JSON:
     else:
         offset = {"yesterday": 1, "day_before_yesterday": 2}.get(r["date"]["kind"], 0)
         day = (date.fromisoformat(day) - timedelta(days=offset)).isoformat()
+    if issues and for_draft:
+        # Keep resolved fields even when the single-expense path would reject.
+        return {
+            "status": "rejected",
+            "issues": issues,
+            "values": {
+                "note": r["note"],
+                "amount": r["amount"],
+                "currency": r["currency"],
+                "date": r["date"]["value"] if r["date"]["kind"] == "absolute" else day,
+                "payerEmail": payer["email"] if payer else r["payerId"],
+                "categoryId": category,
+                "scope": scope,
+                "splitMemberEmails": list(shares) or r["splitMemberIds"],
+            },
+            "shares": shares or None,
+        }
     if issues and (not split_context or any(i["field"] != "shares" for i in issues)):
         return {"status": "rejected", "issues": issues}
     if not payer or r["amount"] is None or not r["note"]:

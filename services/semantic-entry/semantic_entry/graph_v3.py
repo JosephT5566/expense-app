@@ -103,6 +103,7 @@ async def invoke_v3(
             on_persisting,
             on_analysis,
             on_correction,
+            allow_multiple=True,
         )
         if result["status"] == "created":
             result = {k: v for k, v in result.items() if k != "expense"} | {
