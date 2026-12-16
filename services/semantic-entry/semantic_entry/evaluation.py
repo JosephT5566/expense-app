@@ -227,9 +227,10 @@ async def run_evaluation(
             try:
                 if mode == "live":
                     paid_calls += 1
-                    extracted = await provider(payload, case["context"])
-                    if extracted.get("extractionSchemaInvalid"):
+                    candidate = await provider(payload, case["context"])
+                    if candidate.get("extractionSchemaInvalid"):
                         raise ValueError("Invalid extraction")
+                    extracted = candidate
                     raw = extracted["raw"]
                 enriched = (
                     enrich_extraction(

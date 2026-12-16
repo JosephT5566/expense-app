@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from conftest import CONTEXT, RAW, REQUEST
+from conftest import CONTEXT, RAW, REQUEST, ROW
 from test_graph_handler import client_response
 from test_router import clairic, clef, graph_run, replies
 from test_same_split import raw, row
@@ -268,6 +268,11 @@ BOUNDARIES = {
         ("json", "ValueError"),
         ("analysis", "ValueError"),
     ),
+    "duplicate_extraction_keys": (
+        '{"analysis":"a","extraction":{"amount":1,"amount":2}}',
+        ("json", "ValueError"),
+        ("json", "ValueError"),
+    ),
     "nan": (
         '{"analysis":"a","extraction":{"amount":NaN}}',
         ("json", "ValueError"),
@@ -332,6 +337,21 @@ BOUNDARIES = {
         ),
         ("candidate", "ValueError"),
         ("completion", "ValueError"),
+    ),
+    "other_finish": (
+        (
+            "json",
+            {
+                "candidates": [
+                    {
+                        "finishReason": "OTHER",
+                        "content": {"parts": [{"text": output({})}]},
+                    }
+                ]
+            },
+        ),
+        ("candidate", "ValueError"),
+        ("candidate", "ValueError"),
     ),
     "stream_bad_frame": (
         ("streamraw", "data: not json\n\n"),
@@ -439,8 +459,21 @@ def sse_data(text):
     ["", "https://gateway.ai.cloudflare.com/v1/" + "a" * 32 + "/test/google-ai-studio"],
 )
 @pytest.mark.parametrize("case", ["success", "invalid", "budget"])
-async def test_markers_do_not_leak(setup, case, gateway, monkeypatch):
+async def test_markers_do_not_leak(setup, case, gateway):
     deps, adapter = setup
+    ledger = {}
+
+    async def persist(request_id, digest, expense):
+        stored = {**ROW, **expense}
+        ledger[(request_id, digest)] = stored
+        return {"expense": stored, "replayed": False}
+
+    async def lookup(request_id, digest):
+        stored = ledger.get((request_id, digest))
+        return {"expense": stored, "replayed": True} if stored else None
+
+    adapter.persist_expense = AsyncMock(side_effect=persist)
+    adapter.lookup_completed = AsyncMock(side_effect=lookup)
     if case == "budget":
         deps.http_deadline = 14
     bodies = []
@@ -453,27 +486,33 @@ async def test_markers_do_not_leak(setup, case, gateway, monkeypatch):
             gateway_token="synthetic-gateway" if gateway else "",
         )
         result = await invoke(REQUEST, "t", deps)
+    assert result["status"] == ("created" if case == "success" else "rejected")
+    assert len(bodies) == (1 if case == "budget" else 2)
     markers = [
         c.args[0]
         for c in deps.log.call_args_list
         if c.args[0].get("status") == "extraction_schema_invalid"
     ]
     assert markers and all(
-        m["upstreamVia"] == ("ai_gateway" if gateway else "direct") for m in markers
+        m["providerEntry"] == "call"
+        and m["upstreamVia"] == ("ai_gateway" if gateway else "direct")
+        for m in markers
     )
     assert_no_markers(result, adapter.persist_expense.await_args_list)
     if case == "success":
-        # The ledger replays the stored expense for the same request.
-        adapter.lookup_completed.return_value = {
-            "expense": adapter.persist_expense.await_args.args[2],
-            "replayed": True,
-        }
+        assert adapter.persist_expense.await_count == 1
         replay = await invoke(REQUEST, "t", deps)
-        assert replay.get("replayed")
+        assert replay["replayed"] is True
+        assert replay["expense"] == result["expense"]
+        assert adapter.consume_quota.await_count == 1
         assert_no_markers(replay)
     # A failing logger must not change the outcome or leak anything.
+    ledger.clear()
     deps.log.side_effect = RuntimeError("log down")
-    async with gemini([], output({"amount": "private-value"}), second) as client:
+    again_bodies = []
+    async with gemini(
+        again_bodies, output({"amount": "private-value"}), second
+    ) as client:
         deps.extract_entry = Provider(
             client,
             "synthetic",
@@ -481,17 +520,21 @@ async def test_markers_do_not_leak(setup, case, gateway, monkeypatch):
             gateway_token="synthetic-gateway" if gateway else "",
         )
         again = await invoke(REQUEST, "t", deps)
+    assert len(again_bodies) == (1 if case == "budget" else 2)
     assert again["status"] == result["status"]
-    assert_no_markers(again)
+    assert again.get("replayed") is (False if case == "success" else None)
+    assert_no_markers(again, adapter.persist_expense.await_args_list)
 
 
 @pytest.mark.parametrize(
     "gateway",
     ["", "https://gateway.ai.cloudflare.com/v1/" + "a" * 32 + "/test/google-ai-studio"],
 )
-async def test_stream_markers_do_not_leak(setup, gateway):
+@pytest.mark.parametrize("case", ["success", "invalid"])
+async def test_stream_markers_do_not_leak(setup, case, gateway):
     deps, adapter = setup
-    async with gemini([], output({}), output(RAW, "corrected")) as client:
+    second = output(RAW, "corrected") if case == "success" else output({}, "corrected")
+    async with gemini([], output({}), second) as client:
         deps.extract_entry = Provider(
             client,
             "synthetic",
@@ -507,5 +550,15 @@ async def test_stream_markers_do_not_leak(setup, gateway):
                 "Accept": "text/event-stream; semantic-version=3",
             },
         )
-    assert '"status":"created"' in response.text
+    expected_status = "created" if case == "success" else "rejected"
+    assert f'"status":"{expected_status}"' in response.text
+    markers = [
+        c.args[0]
+        for c in deps.log.call_args_list
+        if c.args[0].get("status") == "extraction_schema_invalid"
+    ]
+    assert markers and markers[0]["providerEntry"] == "stream"
+    assert all(
+        m["upstreamVia"] == ("ai_gateway" if gateway else "direct") for m in markers
+    )
     assert_no_markers(sse_data(response.text), adapter.persist_expense.await_args_list)

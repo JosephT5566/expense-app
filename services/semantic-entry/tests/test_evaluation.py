@@ -179,14 +179,30 @@ async def test_live_provider_failure_is_counted_without_retry():
 async def test_live_schema_invalid_extraction_is_counted_as_provider_failure():
     case = {**CASES[0], "suite": "model"}
     provider = AsyncMock(
-        return_value={"raw": {}, "analysis": "x", "extractionSchemaInvalid": True}
+        return_value={
+            "raw": {},
+            "analysis": "x",
+            "inputTokens": 120,
+            "outputTokens": 30,
+            "extractionSchemaInvalid": True,
+        }
     )
     result = await run_evaluation("live", 1, 1, [case], provider)
     assert provider.await_count == result["paidCalls"] == 1
     assert result["summary"]["failures"] == 1
     assert result["summary"]["qualityObservations"] == 0
-    assert result["observations"][0]["raw"] is None
-    assert result["observations"][0]["score"]["error"] == "provider_error"
+    obs = result["observations"][0]
+    assert obs["raw"] is None
+    assert obs["result"] == {"status": "rejected", "issues": []}
+    assert obs["score"]["error"] == "provider_error"
+    assert obs["score"]["inputTokens"] is None
+    assert obs["score"]["outputTokens"] is None
+    assert result["summary"]["usage"] == {
+        "inputTokens": None,
+        "outputTokens": None,
+        "knownInputObservations": 0,
+        "knownOutputObservations": 0,
+    }
 
 
 async def test_model_cases_cannot_be_scored_as_raw_fixtures():
