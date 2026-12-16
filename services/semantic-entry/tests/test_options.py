@@ -6,7 +6,12 @@ import pytest
 from conftest import CONTEXT, RAW, REQUEST
 from fakes_v3 import IMAGE_REQUEST, make_setup, raw_draft
 
-from semantic_entry.clarification import clarification_result, make_question
+from semantic_entry.clarification import (
+    apply_answers,
+    clarification_result,
+    log_truncation,
+    make_question,
+)
 from semantic_entry.contracts import parse_response_v3
 from semantic_entry.graph import invoke
 from semantic_entry.graph_v3 import invoke_v3
@@ -129,7 +134,7 @@ def test_option_cap_labels_and_free_text_rules():
     context["members"] *= 4
     context["members"][0]["name"] = "名字" * 80
     question = make_question("members", REQUEST, context)
-    assert len(question["options"]) == 4
+    assert len(question["options"]) == 8
     assert all(1 <= len(o["label"]) <= 80 for o in question["options"])
     assert len(question["question"]) <= 300 and not question["allowFreeText"]
     free = make_question("amount", REQUEST, context)
@@ -288,19 +293,16 @@ async def test_categories_beyond_four_remain_reachable_and_page_ids_cannot_write
     ]
     deps.extract_entry.return_value["raw"]["categoryId"] = None
     first = await invoke(REQUEST, "synthetic", deps)
-    assert len(first["options"]) == 4 and first["options"][-1]["label"] == "其他分類"
-    second = await invoke({**REQUEST, "history": [reply(first, 3)]}, "synthetic", deps)
-    assert second["status"] == "needs_input"
+    assert first["question"] == "這筆支出屬於哪個既有分類？"
+    assert [o["id"] for o in first["options"]] == [
+        c["id"] for c in adapter.load_context.return_value["categories"]
+    ]
+    old = {**reply(first), "optionId": "category-page:1", "answer": "其他分類"}
+    rejected = await invoke({**REQUEST, "history": [old]}, "synthetic", deps)
+    assert rejected["status"] == "rejected"
+    assert rejected["issues"] == [{"field": "history", "code": "invalid"}]
     adapter.persist_expense.assert_not_awaited()
-    third = await invoke(
-        {**REQUEST, "history": [reply(first, 3), reply(second, 3)]}, "synthetic", deps
-    )
-    assert third["status"] == "needs_input"
-    result = await invoke(
-        {**REQUEST, "history": [reply(first, 3), reply(second, 3), reply(third, 1)]},
-        "synthetic",
-        deps,
-    )
+    result = await invoke({**REQUEST, "history": [reply(first, 7)]}, "synthetic", deps)
     assert result["status"] == "created"
     assert (
         adapter.persist_expense.call_args.args[2]["category_id"]
@@ -554,20 +556,75 @@ async def test_base_history_exact_number_or_label_resolves_trusted_option(
         )
 
 
-async def test_numbered_category_fallback_can_advance_pages(setup):
+async def test_numbered_category_fallback_uses_full_list(setup):
     deps, adapter = setup
     adapter.load_context.return_value["categories"] = [
         {"id": f"00000000-0000-4000-8000-{i:012}", "name": f"分類{i}"} for i in range(6)
     ]
     deps.extract_entry.return_value["raw"]["categoryId"] = None
     first = await invoke(REQUEST, "synthetic", deps)
-    history = [{"question": first["question"], "answer": "4"}]
-    second = await invoke({**REQUEST, "history": history}, "synthetic", deps)
-    assert second["status"] == "needs_input"
-    history.append({"question": second["question"], "answer": "2"})
+    history = [{"question": first["question"], "answer": "5"}]
     result = await invoke({**REQUEST, "history": history}, "synthetic", deps)
     assert result["status"] == "created"
     assert (
         adapter.persist_expense.call_args.args[2]["category_id"]
         == adapter.load_context.return_value["categories"][4]["id"]
     )
+
+
+@pytest.mark.parametrize(
+    "field", ["categoryId", "members", "payerId", "splitMemberIds"]
+)
+def test_100_options(caplog, field):
+    items = [
+        {"id": str(i), "name": f"private{i}", "email": f"{i}@example.test"}
+        for i in range(101)
+    ]
+    context = {**CONTEXT, "categories": items, "members": items}
+    question = clarification_result(
+        {"issues": [{"field": field, "code": "missing"}]}, REQUEST, context
+    )
+    assert [o["id"] for o in question["options"]] == [str(i) for i in range(100)]
+    assert question["allowFreeText"]
+    log_truncation(question, context)
+    apply_answers(RAW, {**REQUEST, "history": [reply(question)]}, context)
+    assert caplog.messages == [f'{{"field": "{field}", "count": 101}}']
+
+
+def test_category_answer_does_not_log_member_cap(caplog):
+    context = {
+        **CONTEXT,
+        "members": [{"id": str(i), "name": str(i)} for i in range(101)],
+    }
+    question = make_question("categoryId", REQUEST, context)
+    apply_answers(RAW, {**REQUEST, "history": [reply(question)]}, context)
+    assert not caplog.messages
+
+
+@pytest.mark.parametrize("field", ["payerId", "members", "splitMemberIds"])
+def test_all_members(field):
+    members = [
+        {"id": str(i), "email": f"{i}@example.test", "name": f"m{i}"} for i in range(7)
+    ]
+    question = make_question(field, REQUEST, {**CONTEXT, "members": members})
+    assert [o["id"] for o in question["options"]] == [m["id"] for m in members]
+    assert "\n" not in question["question"]
+    for index in range(len(members)):
+        _, trusted, _ = apply_answers(
+            RAW,
+            {**REQUEST, "history": [reply(question, index)]},
+            {**CONTEXT, "members": members},
+        )
+        assert trusted
+
+
+async def test_only_emitted_question_logs_cap(setup, caplog):
+    deps, adapter = setup
+    adapter.load_context.return_value["categories"] = [
+        {"id": f"00000000-0000-4000-8000-{i:012}", "name": f"分類{i}"}
+        for i in range(101)
+    ]
+    deps.extract_entry.return_value["raw"]["categoryId"] = None
+    question = await invoke(REQUEST, "synthetic", deps)
+    await invoke({**REQUEST, "history": [reply(question)]}, "synthetic", deps)
+    assert caplog.messages == ['{"field": "categoryId", "count": 101}']

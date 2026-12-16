@@ -13,6 +13,8 @@ from datetime import date, datetime
 from typing import Any
 
 JSON = dict[str, Any]
+MAX_OPTIONS = 100
+RESUME_TOKEN = re.compile(r"[A-Za-z0-9_.-]{1,4096}")
 MAX_SAFE_INTEGER = 2**53 - 1
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 # ECMAScript String.trim whitespace, rather than Python's broader str.strip.
@@ -107,9 +109,22 @@ def date_only(value: Any) -> str:
     return s
 
 
+def parse_resume_token(value: Any) -> str:
+    if not isinstance(value, str) or not RESUME_TOKEN.fullmatch(value):
+        raise ValueError("Invalid resume token")
+    return value
+
+
+def read_resume_token(raw: JSON, result: JSON) -> None:
+    if "resumeToken" in raw:
+        if not result.get("history"):
+            raise ValueError("Resume requires history")
+        result["resumeToken"] = parse_resume_token(raw["resumeToken"])
+
+
 def parse_request(raw: Any) -> JSON:
     r = object_(raw)
-    exact_keys(r, ["requestId", "text"], ["history", "referenceDate"])
+    exact_keys(r, ["requestId", "text"], ["history", "referenceDate", "resumeToken"])
     parsed: JSON = {
         "requestId": request_id(r["requestId"]),
         "text": bounded_text(r["text"], 500),
@@ -143,6 +158,7 @@ def parse_request(raw: Any) -> JSON:
             )
         if history:
             parsed["history"] = history
+    read_resume_token(r, parsed)
     return parsed
 
 
@@ -442,6 +458,7 @@ def parse_request_v3(raw: Any) -> JSON:
         ["requestId", "action", *required],
         [
             "referenceDate",
+            *(["resumeToken"] if action == "analyze" and not image else []),
             *(["conversationStartedAt"] if action != "commit" else []),
             *(
                 ["text", "history"]
@@ -482,6 +499,7 @@ def parse_request_v3(raw: Any) -> JSON:
         result["conversationStartedAt"] = conversation_started_at(
             r["conversationStartedAt"]
         )
+    read_resume_token(r, result)
     if result.get("history") and "conversationStartedAt" not in result:
         raise ValueError("conversationStartedAt is required with non-empty history")
     if image:
@@ -555,8 +573,10 @@ def parse_response_v3(raw: Any) -> JSON:
         exact_keys(
             r,
             ["status", "requestId", "question", "issues"],
-            ["questionId", "options", "allowFreeText", "purpose"],
+            ["questionId", "options", "allowFreeText", "purpose", "resumeToken"],
         )
+        if "resumeToken" in r:
+            result["resumeToken"] = parse_resume_token(r["resumeToken"])
         if "questionId" in r:
             result["questionId"] = request_id(r["questionId"])
         if "options" in r:
@@ -569,7 +589,7 @@ def parse_response_v3(raw: Any) -> JSON:
                     "label": bounded_text(item["label"], 80),
                 }
 
-            result["options"] = list_v3(r["options"], 4, option, 0)
+            result["options"] = list_v3(r["options"], MAX_OPTIONS, option, 0)
             if len({item["id"] for item in result["options"]}) != len(
                 result["options"]
             ):

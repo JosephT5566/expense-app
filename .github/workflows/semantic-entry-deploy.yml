@@ -51,6 +51,7 @@ jobs:
             SEMANTIC_AIG_TOKEN_SECRET: ${{ vars.SEMANTIC_AIG_TOKEN_SECRET }}
             SEMANTIC_SYSTEM_ONE_MODE: ${{ vars.SEMANTIC_SYSTEM_ONE_MODE }}
             SEMANTIC_WORKERS_AI_TOKEN_SECRET: ${{ vars.SEMANTIC_WORKERS_AI_TOKEN_SECRET }}
+            SEMANTIC_RESUME_HMAC_SECRET: ${{ vars.SEMANTIC_RESUME_HMAC_SECRET }}
             SEMANTIC_MODEL: ${{ vars.SEMANTIC_MODEL || 'gemini-3.5-flash-lite' }}
             PUBLIC_EMAIL_NAME_MAPPING: ${{ vars.PUBLIC_EMAIL_NAME_MAPPING }}
             SEMANTIC_UPLOAD_BUCKET: ${{ vars.SEMANTIC_UPLOAD_BUCKET }}
@@ -85,6 +86,9 @@ jobs:
                   gateway_secret = os.environ.get('SEMANTIC_AIG_TOKEN_SECRET', '')
                   system_one_mode = os.environ.get('SEMANTIC_SYSTEM_ONE_MODE', '')
                   workers_secret = os.environ.get('SEMANTIC_WORKERS_AI_TOKEN_SECRET', '')
+                  resume_secret = os.environ.get('SEMANTIC_RESUME_HMAC_SECRET', '')
+                  if resume_secret and not re.fullmatch(patterns['SEMANTIC_GEMINI_SECRET'], resume_secret):
+                    raise SystemExit('Invalid configuration: SEMANTIC_RESUME_HMAC_SECRET')
                   if system_one_mode not in ('', 'off', 'shadow', 'on'):
                     raise SystemExit('Invalid configuration: SEMANTIC_SYSTEM_ONE_MODE')
                   if system_one_mode in ('shadow', 'on'):
@@ -122,6 +126,8 @@ jobs:
                     runtime['SEMANTIC_AI_GATEWAY_URL'] = gateway_url
                   if system_one_mode in ('shadow', 'on'):
                     runtime['SEMANTIC_SYSTEM_ONE_MODE'] = system_one_mode
+                  if resume_secret:
+                    runtime['SEMANTIC_RESUME_HMAC_KID'] = resume_secret.split(':')[1]
                   Path(os.environ['RUNNER_TEMP'],'semantic-runtime.json').write_text(json.dumps(runtime))
                   image = f"{os.environ['GCP_REGION']}-docker.pkg.dev/{os.environ['GCP_PROJECT_ID']}/{os.environ['GCP_ARTIFACT_REPOSITORY']}/{os.environ['GCP_CLOUD_RUN_SERVICE']}:{os.environ['GITHUB_SHA']}"
                   with open(os.environ['GITHUB_ENV'],'a') as output:
@@ -131,6 +137,8 @@ jobs:
                     bindings += f"CF_AIG_TOKEN={gateway_secret}\n"
                   if system_one_mode in ('shadow', 'on'):
                     bindings += f"CF_WORKERS_AI_TOKEN={workers_secret}\n"
+                  if resume_secret:
+                    bindings += f"SEMANTIC_RESUME_HMAC_KEY={resume_secret}\n"
                   with open(os.environ['GITHUB_ENV'],'a') as output:
                     output.write(f'SEMANTIC_SECRET_BINDINGS<<SEMANTIC_SECRET_BINDINGS\n{bindings}\nSEMANTIC_SECRET_BINDINGS\n')
                   PY

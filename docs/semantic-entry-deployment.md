@@ -34,6 +34,8 @@ uv run --directory services/semantic-entry --locked python -m semantic_entry.ser
 | `SEMANTIC_AI_GATEWAY_URL`   | Optional gateway base URL for Gemini text and System One. Set with `CF_AIG_TOKEN`.                                                                                  |
 | `CF_AIG_TOKEN`              | Optional backend secret, bound from `SEMANTIC_AIG_TOKEN_SECRET`                                                                                                     |
 | `SEMANTIC_SYSTEM_ONE_MODE`  | Optional text routing mode. Defaults to `off`.                                                                                                                      |
+| `SEMANTIC_RESUME_HMAC_KEY`  | Optional signing secret for category answers.                                                                                                                       |
+| `SEMANTIC_RESUME_HMAC_KID`  | Plain numeric version of the signing secret. Both settings are required for signing and resume.                                                                     |
 | `CF_WORKERS_AI_TOKEN`       | Optional backend secret, bound from `SEMANTIC_WORKERS_AI_TOKEN_SECRET`                                                                                              |
 | `SEMANTIC_MODEL`            | `gemini-3.5-flash-lite` by default                                                                                                                                  |
 | `SEMANTIC_MEMBER_NAMES`     | Runtime JSON email-to-name map, e.g. `{"a@example.test":"甲"}`; deployment derives it from GitHub `vars.PUBLIC_EMAIL_NAME_MAPPING`; local tests may set it directly |
@@ -168,6 +170,7 @@ Create the GitHub environment `semantic-entry-production`, restrict it to `maste
 | `SEMANTIC_AI_GATEWAY_URL`          | Optional full Google AI Studio gateway base URL; paired with `SEMANTIC_AIG_TOKEN_SECRET`           |
 | `SEMANTIC_AIG_TOKEN_SECRET`        | Optional Secret Manager `name:version`, numeric version, bound to backend `CF_AIG_TOKEN`           |
 | `SEMANTIC_SYSTEM_ONE_MODE`         | Empty or `off` by default. `shadow` and `on` are forwarded to runtime.                             |
+| `SEMANTIC_RESUME_HMAC_SECRET`      | Optional pinned Secret Manager reference for category answers.                                     |
 | `SEMANTIC_WORKERS_AI_TOKEN_SECRET` | Secret Manager `name:version`, bound to `CF_WORKERS_AI_TOKEN` only in `shadow` and `on`.           |
 | `SEMANTIC_MODEL`                   | Optional; defaults to `gemini-3.5-flash-lite`                                                      |
 | `PUBLIC_EMAIL_NAME_MAPPING`        | Single source: JSON email-to-object map, e.g. `{"a@example.test":{"name":"甲","color":"#808080"}}` |
@@ -214,6 +217,16 @@ To return to direct text requests, clear both repository variables and redeploy.
 
 Hosted gateway behavior is **UNVERIFIED**. Operator smoke tests must check `v1beta` acceptance, incremental SSE forwarding within the deadline, function calling with thought signatures, structured output, and 401/429/5xx body formats. Also verify whether the gateway automatically retries and whether `cf-aig-collect-log-payload: false` suppresses payloads with the configured Legacy Logs or Workers Logs backend while retaining usage/cost metadata. Offline mocks prove request construction and error handling only.
 
+### Optional category signing key
+
+Deploy the frontend first and the backend soon afterwards. Cached PWA clients can keep running the previous parser until users accept the update. That parser rejects responses with more than four options or a `resumeToken`.
+
+1. To enable direct category questions in System One mode `on`, have the owner create a dedicated Secret Manager secret. Generate at least 32 cryptographically random bytes and store a text encoding such as base64 in an enabled version. Grant the Cloud Run runtime service account Secret Manager Secret Accessor on that secret.
+2. In the GitHub environment `semantic-entry-production`, set the variable `SEMANTIC_RESUME_HMAC_SECRET` to `<secret-name>:<version>`. Use a positive numeric version without leading zeros. Keep the key material in Secret Manager and never use `latest`. The workflow binds the secret as `SEMANTIC_RESUME_HMAC_KEY` and supplies the version as plain `SEMANTIC_RESUME_HMAC_KID`.
+3. To rotate, create a new enabled version, update the variable and redeploy. The new revision accepts only its current key ID. Answers carrying an old ID during the token’s 24-hour lifetime fall back to normal quota and Gemini processing.
+
+Leaving the variable unset disables direct category questions and resume without preventing startup. Removing it and redeploying omits both settings from the replacement secret bindings and runtime environment file. Hosted configuration and behavior remain unverified.
+
 ### System One text routing
 
 Issue #103 reuses the #104 gateway settings. The service derives the account and gateway IDs from `SEMANTIC_AI_GATEWAY_URL`. Deployment requires that URL and both secret references, `SEMANTIC_AIG_TOKEN_SECRET` and `SEMANTIC_WORKERS_AI_TOKEN_SECRET`, for `shadow` and `on`. Incomplete router settings at runtime fall through to the existing Gemini path, where a one-sided Gemini Gateway configuration still raises the existing #104 configuration error.
@@ -227,7 +240,7 @@ To roll back routing, set `SEMANTIC_SYSTEM_ONE_MODE=off` and redeploy. Gemini re
 
 Cloudflare bills Workers AI usage under Standard billing. Google/GCP continues to bill Gemini usage with the existing Gemini key. Workers AI receives the user's input text, which may contain names the user typed. Clef also receives category names and IDs when it needs to choose a category. The member roster and its emails stay local. Cloudflare describes the models as zero data retention. Hosted retention and the effect of the gateway's payload logging opt-out are unverified.
 
-The `route` log uses status `system_one` or `llm` and records `mode`, `reason`, and `routerMs`. In both `on` and `shadow`, the first failed check determines the reason (`low_confidence` or `mismatch`). For Clairic, `failedChecks` lists all failures that can be evaluated in order, including repeated checks for different participants. A Clairic failure skips Clef. For Clef, the list covers only the first failing decision block. Scored entries contain `check`, `score`, and `threshold` (an upper limit for `amountNull`, `multiple`, and `instruction`). Structural entries contain only `check`. Other reasons omit `failedChecks`. The list excludes input text, extracted values, names, and raw model output. When available it adds `upstreamHttpStatus` or `exceptionType`. A completed shadow candidate can add `matches` with per-field booleans. The reason enum is `ineligible`, `configuration`, `router_timeout`, `router_error`, `low_confidence`, `mismatch`, `validation_failed`, `success`, and `shadow_timeout`.
+The `route` log uses status `system_one` or `llm` and records `mode`, `reason`, and `routerMs`. In both `on` and `shadow`, the first failed check determines the reason (`low_confidence` or `mismatch`) except when only category confidence fails and structural checks pass (`category_only`). For Clairic, `failedChecks` lists all failures that can be evaluated in order, including repeated checks for different participants. A Clairic failure skips Clef. For Clef, the list covers only the first failing decision block. Scored entries contain `check`, `score`, and `threshold` (an upper limit for `amountNull`, `multiple`, and `instruction`). Structural entries contain only `check`. Other reasons omit `failedChecks`. The list excludes input text, extracted values, names, and raw model output. When available it adds `upstreamHttpStatus` or `exceptionType`. A completed shadow candidate can add `matches` with per-field booleans. The reason enum is `ineligible`, `configuration`, `router_timeout`, `router_error`, `category_only`, `low_confidence`, `mismatch`, `validation_failed`, `success`, and `shadow_timeout`.
 
 Clairic requests use `fields` with typed specifications, `instructions`, and `items: "text"` for participant names. Clef requests use `questions` with `type`, `instructions`, and `criteria` for choices. Both models return `answers`. 請求/回應格式依 2026-12-14 的 Cloudflare 官方文件，尚未對線上驗證。
 

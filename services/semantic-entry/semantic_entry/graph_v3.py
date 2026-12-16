@@ -11,6 +11,7 @@ from .clarification import (
     apply_answers,
     clarification_result,
     historical_confirmed,
+    log_truncation,
     split_context,
 )
 from .contracts import DRAFT_FIELDS, JSON, parse_request_v3
@@ -468,6 +469,7 @@ async def invoke_v3(
         }
 
     def emit(state: DraftState) -> JSON:
+        log_truncation(state["result"], state["context"])
         return {}
 
     graph = StateGraph(DraftState)

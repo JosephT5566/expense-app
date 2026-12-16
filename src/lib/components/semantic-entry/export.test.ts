@@ -209,13 +209,21 @@ it('links saved results to the corresponding analyze turn and strips clarificati
 				{ role: 'user', text: other },
 				{ role: 'assistant', text: '完成', expenses: [expense] }
 			],
-			clarification: { status: 'needs_input', requestId: 'q', question: '小安？', issues: [] }
+			clarification: {
+				status: 'needs_input',
+				requestId: 'q',
+				question: '小安？',
+				issues: [],
+				resumeToken: 'v1.test.private.sig'
+			}
 		},
 		input
 	);
 	expect(out.status).toBe('已完成');
 	expect(out.clarification).toMatchObject({ question: '成員A？' });
 	expect(out.clarification).not.toHaveProperty('issues');
+	expect(out.clarification).not.toHaveProperty('resumeToken');
+	expect(JSON.stringify(out)).not.toContain('v1.test.private.sig');
 	expect(out.conversation).toMatchObject([
 		{},
 		{ answer: '成員A', options: [{ label: b }] },
