@@ -1,8 +1,9 @@
+import asyncio
 import json
 import logging
 import os
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from functools import partial
 
 import httpx
@@ -19,6 +20,7 @@ from .provider import DEFAULT_MODEL, Provider
 from .resume_token import signing_key
 from .router import parse_mode, route_expense
 from .supabase import SupabaseAdapter
+from .tracing import TraceRequests, create_client
 
 # Force external payload tracing off, including environment-enabled tracing.
 os.environ["LANGCHAIN_TRACING_V2"] = "false"
@@ -112,7 +114,13 @@ def create_app(deps: Dependencies | None = None) -> FastAPI:
             timeout=30, transport=httpx.AsyncHTTPTransport(retries=0)
         ) as client:
             app.state.deps = deps or environment_dependencies(client)
-            yield
+            app.state.tracing = create_client()
+            try:
+                yield
+            finally:
+                if app.state.tracing is not None:
+                    with suppress(Exception):
+                        await asyncio.to_thread(app.state.tracing.shutdown)
 
     async def endpoint(request: Request) -> Response:
         return await handle(request, deps or request.app.state.deps)
@@ -124,6 +132,7 @@ def create_app(deps: Dependencies | None = None) -> FastAPI:
         redoc_url=None,
         redirect_slashes=False,
     )
+    app.add_middleware(TraceRequests)
     # Read Request directly so the portable validators, body limit and wire
     # errors remain authoritative instead of FastAPI's automatic validation.
     app.add_api_route("/health", endpoint, methods=["GET"], name="health")
