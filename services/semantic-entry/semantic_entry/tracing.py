@@ -1,13 +1,19 @@
 """Opt-in, metadata-only tracing. Never give the SDK request objects or exceptions."""
 
 import asyncio
+import hmac
+import json
+import math
 import os
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
+from uuid import UUID
 
+from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 
@@ -26,8 +32,121 @@ def create_client() -> Any:
     return None
 
 
+# Closed schema: arbitrary nested values, free text, events and errors never
+# cross this boundary. Names come from code, never from a graph payload.
+NODES = frozenset(
+    "authenticate load_context lookup quota resume route extract validate retry_validation persist emit_result metadata emit".split()
+)
+STEPS = NODES | {
+    "semantic-entry",
+    "semantic-status",
+    "system-one-routing",
+    "system-one-model",
+    "expense-history",
+    "model",
+    "tools",
+    "final",
+    "gemini-draft",
+    "gemini-draft-final",
+    "gemini-text",
+    "gemini-stream",
+    "gemini-final",
+}
+ENUMS = {
+    "action": {"analyze", "revise", "commit", "status"},
+    "mode": {"on", "off", "shadow"},
+    "result": {
+        "created",
+        "drafts",
+        "needs_input",
+        "rejected",
+        "completed",
+        "not_found",
+    },
+    "branch": {"replay", "fast", "fallback", "resume", "shadow", "question"},
+    "pricing": {"configured"},
+}
+
+
+def mask_metadata(values: dict[str, Any]) -> dict[str, str]:
+    return {
+        k: v
+        for k, v in values.items()
+        if type(v) is str
+        and (
+            (k in ENUMS and v in ENUMS[k])
+            or (
+                k in ("requestKey", "sourceRequestKey")
+                and re.fullmatch("[0-9a-f]{64}", v)
+            )
+        )
+    }
+
+
+@dataclass
+class Trace:
+    conversation: str | None = None
+    source: str | None = None
+    session: str | None = None
+    tags: dict[str, str] = field(default_factory=dict)
+
+
+def correlate(
+    user: dict[str, Any], identifier: str, action: str, mode: str | None = None
+) -> None:
+    active = _current.get()
+    if active is None or active.trace is None:
+        return
+    trace = active.trace
+    with suppress(Exception):
+        trace.tags.update(mask_metadata({"action": action, "mode": mode}))
+        secret = os.environ.get("SEMANTIC_TRACE_KEY")
+        if (
+            not secret
+            or not secret.strip()
+            or not trace.conversation
+            or not isinstance(user.get("id"), str)
+            or not user["id"]
+        ):
+            return
+
+        def key(domain: str, value: str) -> str:
+            if len(value) != 36 or str(UUID(value)) != value.lower():
+                raise ValueError
+            data = json.dumps([domain, user["id"], value.lower()]).encode()
+            return hmac.digest(secret.encode(), data, "sha256").hex()
+
+        session = key("session", trace.conversation)
+        tags = {"requestKey": key("request", identifier)}
+        if trace.source is not None:
+            tags["sourceRequestKey"] = key("request", trace.source)
+        trace.session = session
+        trace.tags.update(tags)
+
+
+def generation_cost(model: str, counts: dict[str, int]) -> dict[str, float] | None:
+    """Operator-supplied USD per million tokens, keyed by exact model."""
+    with suppress(Exception):
+        rates = json.loads(os.environ["SEMANTIC_TRACE_RATES"])[model]
+        required = {"input"} if model in {"clairic", "clef"} else {"input", "output"}
+        if not required.issubset(counts):
+            return None
+        costs = {}
+        for key, count in counts.items():
+            rate = rates[key]
+            if type(rate) not in (int, float) or rate < 0 or not math.isfinite(rate):
+                return None
+            amount = count * rate / 1_000_000
+            if not math.isfinite(amount):
+                return None
+            costs[key] = amount
+        return costs
+    return None
+
+
 @dataclass
 class Observation:
+    trace: Trace | None = None
     span: Any = None
     outcome: str = "ok"
     usage: dict[str, int] | None = None
@@ -36,16 +155,17 @@ class Observation:
         if not isinstance(data, dict):
             return
         counts = {}
-        for key, field in (
+        for key, token_field in (
             ("input", "promptTokenCount"),
             ("output", "candidatesTokenCount"),
             ("reasoning", "thoughtsTokenCount"),
         ):
-            value = data.get(field)
+            value = data.get(token_field)
             if type(value) is int and 0 <= value < 2**53:
                 counts[key] = value
         if counts:
-            self.usage = counts
+            # Streaming usage snapshots are cumulative and can omit earlier fields.
+            self.usage = (self.usage or {}) | counts
 
 
 _current = ContextVar[Observation | None]("semantic_observation", default=None)
@@ -57,11 +177,24 @@ def observe(
 ) -> Iterator[Observation]:
     parent = _current.get()
     source = client if client is not None else parent.span if parent else None
-    item = Observation()
-    if source is not None:
+    item = Observation(
+        trace=Trace() if client is not None else parent.trace if parent else None
+    )
+    if source is not None and name in STEPS:
         with suppress(Exception):
+            if model is not None:
+                from .provider import MODEL
+
+                if model not in ("clairic", "clef") and not MODEL.fullmatch(model):
+                    model = None
             item.span = source.start_observation(
-                name=name, as_type="generation" if model else kind, model=model
+                name=name,
+                as_type="generation"
+                if model
+                else "retriever"
+                if kind == "retriever"
+                else "span",
+                model=model,
             )
     token = _current.set(item)
     try:
@@ -77,13 +210,54 @@ def observe(
         _current.reset(token)
         if item.span is not None:
             with suppress(Exception):
+                tags = mask_metadata(item.trace.tags) if item.trace else {}
+                if item.trace and item.trace.session:
+                    # Langfuse 5.3 explicit (non-current) spans predate authentication.
+                    # Set the OTel session attribute on each before it ends.
+                    item.span._otel_span.set_attribute("session.id", item.trace.session)
+                costs = (
+                    generation_cost(model, item.usage) if model and item.usage else None
+                )
+                if costs:
+                    tags["pricing"] = "configured"
                 item.span.update(
+                    metadata=tags or None,
+                    **({"cost_details": costs} if costs else {}),
                     level="DEFAULT" if item.outcome == "ok" else "ERROR",
-                    status_message=item.outcome,
+                    status_message=item.outcome
+                    if item.outcome in ("ok", "cancelled", "error")
+                    else "error",
                     **({"usage_details": item.usage} if item.usage else {}),
                 )
             with suppress(Exception):
                 item.span.end()
+
+
+def record_result(status: str) -> None:
+    item = _current.get()
+    if item and item.trace:
+        with suppress(Exception):
+            item.trace.tags.update(mask_metadata({"result": status}))
+
+
+def record_node(name: str, update: dict[str, Any]) -> None:
+    item = _current.get()
+    if not item or not item.trace:
+        return
+    tags = item.trace.tags
+    if name == "lookup" and update.get("result"):
+        tags["branch"] = "replay"
+    if name == "resume" and update.get("validation"):
+        tags["branch"] = "resume"
+    if name == "route":
+        if tags.get("mode") == "shadow":
+            tags["branch"] = "shadow"
+        elif update.get("result"):
+            tags["branch"] = "question"
+        elif update.get("validation"):
+            tags["branch"] = "fast"
+        else:
+            tags["branch"] = "fallback"
 
 
 class TraceRequests:
@@ -93,16 +267,25 @@ class TraceRequests:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if (
-            scope["type"] != "http"
-            or scope["method"] != "POST"
-            or scope["path"] != "/semantic-entry"
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        status = scope["method"] == "GET" and re.fullmatch(
+            r"/semantic-entry/[^/]+", scope["path"]
+        )
+        if not status and (
+            scope["method"] != "POST" or scope["path"] != "/semantic-entry"
         ):
             return await self.app(scope, receive, send)
         client = getattr(scope["app"].state, "tracing", None)
         if client is None:
             return await self.app(scope, receive, send)
-        with observe("semantic-entry", client=client) as root:
+        with observe(
+            "semantic-status" if status else "semantic-entry", client=client
+        ) as root:
+            if root.trace:
+                headers = Headers(raw=scope.get("headers", []))
+                root.trace.conversation = headers.get("x-semantic-conversation")
+                root.trace.source = headers.get("x-semantic-source")
             complete = False
 
             async def forward(message: Message) -> None:

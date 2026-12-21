@@ -476,7 +476,11 @@ async def route_expense(
                     usage = result.get("usage", payload.get("usage"))
                     if isinstance(usage, dict):
                         generation.tokens(
-                            {"promptTokenCount": usage.get("input_tokens")}
+                            {
+                                "promptTokenCount": usage.get("input_tokens"),
+                                "candidatesTokenCount": usage.get("output_tokens"),
+                                "thoughtsTokenCount": usage.get("reasoning_tokens"),
+                            }
                         )
         return payload
 

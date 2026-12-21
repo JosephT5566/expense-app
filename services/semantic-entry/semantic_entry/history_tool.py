@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Any, TypedDict
 
 from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import StructuredTool
 from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode
@@ -198,10 +199,24 @@ async def bounded_tool_loop(
         name=TOOL_NAME,
         description=TOOL_SCHEMA["description"],
     )
+    tool_node = ToolNode([registered], handle_tool_errors=False)
+
+    async def tools(state: LoopState, config: RunnableConfig) -> JSON:
+        with observe("tools"):
+            return dict(await tool_node.ainvoke(state, config))
+
+    async def traced_model(state: LoopState) -> JSON:
+        with observe("model"):
+            return await model(state)
+
+    async def traced_final(state: LoopState) -> JSON:
+        with observe("final"):
+            return await final(state)
+
     graph = StateGraph(LoopState)
-    graph.add_node("model", model)
-    graph.add_node("tools", ToolNode([registered], handle_tool_errors=False))
-    graph.add_node("final", final)
+    graph.add_node("model", traced_model)
+    graph.add_node("tools", tools)
+    graph.add_node("final", traced_final)
     graph.add_edge(START, "model")
     graph.add_conditional_edges(
         "model", lambda s: s["route"], {"tools": "tools", "final": "final", "done": END}
