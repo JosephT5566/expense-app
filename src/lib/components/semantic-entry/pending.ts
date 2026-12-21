@@ -4,6 +4,8 @@ export const SNIPPET_LENGTH = 12;
 
 export type PendingKind = 'analyze' | 'commit' | 'legacy';
 export type PendingItem = {
+	conversationId?: string;
+	sourceRequestId?: string;
 	requestId: string;
 	submittedAt: number | null;
 	kind: PendingKind;
@@ -47,6 +49,12 @@ function parseItem(raw: unknown): PendingItem | null {
 	}
 	return {
 		requestId: raw.requestId,
+		...(typeof raw.conversationId === 'string' && uuid.test(raw.conversationId)
+			? { conversationId: raw.conversationId }
+			: {}),
+		...(typeof raw.sourceRequestId === 'string' && uuid.test(raw.sourceRequestId)
+			? { sourceRequestId: raw.sourceRequestId }
+			: {}),
 		submittedAt: finite(raw.submittedAt) ? raw.submittedAt : null,
 		kind: raw.kind,
 		...(raw.kind === 'analyze' && typeof raw.snippet === 'string'

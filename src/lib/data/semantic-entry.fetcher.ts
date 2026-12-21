@@ -34,11 +34,26 @@ export class SemanticEntryError extends Error {
 		super(code);
 	}
 }
+type TraceContext = { conversationId?: string; sourceRequestId?: string };
+const traceUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function traceHeaders(trace?: TraceContext): Record<string, string> {
+	if (!trace?.conversationId || !traceUuid.test(trace.conversationId)) {
+		return {};
+	}
+	return {
+		'X-Semantic-Conversation': trace.conversationId,
+		...(trace.sourceRequestId && traceUuid.test(trace.sourceRequestId)
+			? { 'X-Semantic-Source': trace.sourceRequestId }
+			: {})
+	};
+}
+
 async function call(
 	path: string,
 	method: 'GET' | 'POST',
 	body?: SemanticRequestV3 | UploadRequest | { paths: string[] },
 	signal?: AbortSignal,
+	trace?: TraceContext,
 	onPersisting?: () => void,
 	onAnalysis?: (delta: SemanticAnalysisDelta) => void,
 	onCorrection?: (correction: { requestId: string; text: string }) => void
@@ -71,6 +86,7 @@ async function call(
 		const response = await fetch(url, {
 			method,
 			headers: {
+				...traceHeaders(trace),
 				Authorization: `Bearer ${data.session.access_token}`,
 				...(body
 					? {
@@ -239,7 +255,8 @@ export async function submitSemanticEntry(
 	signal?: AbortSignal,
 	onPersisting?: () => void,
 	onAnalysis?: (delta: SemanticAnalysisDelta) => void,
-	onCorrection?: (correction: { requestId: string; text: string }) => void
+	onCorrection?: (correction: { requestId: string; text: string }) => void,
+	trace?: TraceContext
 ): Promise<SemanticResponseV3> {
 	let parsed: SemanticRequestV3;
 	try {
@@ -253,6 +270,7 @@ export async function submitSemanticEntry(
 		'POST',
 		parsed,
 		signal,
+		trace,
 		() => {
 			persisting = true;
 			onPersisting?.();
@@ -272,9 +290,10 @@ export async function submitSemanticEntry(
 }
 export async function getSemanticEntryStatus(
 	requestId: string,
-	signal?: AbortSignal
+	signal?: AbortSignal,
+	trace?: TraceContext
 ): Promise<{ expenses: ExpenseRow[]; replayed: true } | null> {
-	const result = await call(`/${encodeURIComponent(requestId)}`, 'GET', undefined, signal);
+	const result = await call(`/${encodeURIComponent(requestId)}`, 'GET', undefined, signal, trace);
 	try {
 		const response = parseStatusResponseV3(result);
 		if (response.requestId !== requestId) {
