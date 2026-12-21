@@ -8,6 +8,7 @@ dependencies = [
     "google-cloud-storage>=3.17.1,<4",
     "google-genai>=2.33,<3",
     "httpx>=0.28,<0.29",
+    "langfuse==5.3.0",
     "langgraph>=1.0,<2",
     "langsmith>=0.14,<1",
     "starlette>=0.52,<1",

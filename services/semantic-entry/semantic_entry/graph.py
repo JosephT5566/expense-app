@@ -27,6 +27,7 @@ from .prompt import PROMPT_VERSION
 from .provider_stream import AnalysisCallback
 from .router import ROUTER_MODEL, ROUTER_PROMPT_VERSION, Mode, RouteResult
 from .same_split import history_applies, prepare_history
+from .tracing import observe
 
 # Unknown or mixed issue sets fail closed; date/invalid additionally needs parser absence.
 RETRYABLE_ISSUES = {
@@ -610,9 +611,10 @@ async def invoke(
         candidate: JSON = {}
         try:
             if deps.route_expense is not None:
-                reason, extraction, diagnostics = await deps.route_expense(
-                    request, state["context"], history_tool is not None
-                )
+                with observe("system-one-routing"):
+                    reason, extraction, diagnostics = await deps.route_expense(
+                        request, state["context"], history_tool is not None
+                    )
             if reason == "category_only":
                 if (
                     deps.router_mode == "on"

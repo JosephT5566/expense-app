@@ -14,6 +14,7 @@ from langgraph.prebuilt import ToolNode
 from langsmith import tracing_context
 
 from .contracts import JSON, safe_integer, timestamp
+from .tracing import observe
 
 TOOL_NAME = "find_recent_household_splits"
 TOOL_SCHEMA: JSON = {
@@ -113,8 +114,9 @@ class HistoryTool:
             return {"untrusted": True, "rows": []}
         self.queries += 1
         try:
-            async with asyncio.timeout(2):
-                self.rows = sanitize_rows(await self.read())
+            with observe("expense-history", kind="retriever"):
+                async with asyncio.timeout(2):
+                    self.rows = sanitize_rows(await self.read())
         except Exception:
             self.rows = []
         return {"untrusted": True, "rows": self.rows}

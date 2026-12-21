@@ -17,6 +17,7 @@ from .gateway import resolve_gateway
 from .history_tool import TOOL_SCHEMA, HistoryTool, bounded_tool_loop
 from .prompt import PROVIDER_SCHEMA, system_prompt
 from .provider_stream import AnalysisCallback, AnalysisDecoder, iter_sse_data
+from .tracing import observe
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 MODEL = re.compile(
@@ -203,14 +204,18 @@ class Provider:
         stage = "response"
         try:
             async with asyncio.timeout(self.deadline):
-                response = await self.client.post(
-                    f"{base}/v1beta/models/{self.model}:generateContent",
-                    headers=headers,
-                    json=body,
-                )
-                if not response.is_success:
-                    raise await self.http_error(response)
-                data = load_json(response.content)
+                with observe("gemini-text", model=self.model) as generation:
+                    response = await self.client.post(
+                        f"{base}/v1beta/models/{self.model}:generateContent",
+                        headers=headers,
+                        json=body,
+                    )
+                    if not response.is_success:
+                        raise await self.http_error(response)
+                    data = load_json(response.content)
+                    generation.tokens(
+                        data.get("usageMetadata") if isinstance(data, dict) else None
+                    )
                 stage = "candidate"
                 candidate = self.candidate(data)
                 if not candidate or candidate.get("finishReason") != "STOP":
@@ -264,14 +269,20 @@ class Provider:
                 body["generationConfig"].pop("responseFormat")
                 body["tools"] = [{"functionDeclarations": [TOOL_SCHEMA]}]
             body["contents"].extend(exchange)
-            response = await self.client.post(
-                f"{base}/v1beta/models/{self.model}:generateContent",
-                headers=headers,
-                json=body,
-            )
-            if not response.is_success:
-                raise await self.http_error(response)
-            data = load_json(response.content)
+            with observe(
+                "gemini-final" if final else "gemini-text", model=self.model
+            ) as generation:
+                response = await self.client.post(
+                    f"{base}/v1beta/models/{self.model}:generateContent",
+                    headers=headers,
+                    json=body,
+                )
+                if not response.is_success:
+                    raise await self.http_error(response)
+                data = load_json(response.content)
+                generation.tokens(
+                    data.get("usageMetadata") if isinstance(data, dict) else None
+                )
             for key in (
                 "promptTokenCount",
                 "candidatesTokenCount",
@@ -333,35 +344,37 @@ class Provider:
         stage = "sse"
         try:
             async with asyncio.timeout(self.deadline):
-                async with self.client.stream(
-                    "POST",
-                    f"{base}/v1beta/models/{self.model}:streamGenerateContent",
-                    params={"alt": "sse"},
-                    headers=headers,
-                    json=body,
-                ) as response:
-                    if not response.is_success:
-                        raise await self.http_error(response)
-                    async for payload in iter_sse_data(response.aiter_bytes()):
-                        stage = "response"
-                        data = load_provider_json(payload)
-                        stage = "candidate"
-                        candidate = self.candidate(data)
-                        if "usageMetadata" in data:
-                            usage = data["usageMetadata"] or {}
-                        if candidate is None:
+                with observe("gemini-stream", model=self.model) as generation:
+                    async with self.client.stream(
+                        "POST",
+                        f"{base}/v1beta/models/{self.model}:streamGenerateContent",
+                        params={"alt": "sse"},
+                        headers=headers,
+                        json=body,
+                    ) as response:
+                        if not response.is_success:
+                            raise await self.http_error(response)
+                        async for payload in iter_sse_data(response.aiter_bytes()):
+                            stage = "response"
+                            data = load_provider_json(payload)
+                            stage = "candidate"
+                            candidate = self.candidate(data)
+                            if "usageMetadata" in data:
+                                usage = data["usageMetadata"] or {}
+                                generation.tokens(usage)
+                            if candidate is None:
+                                stage = "sse"
+                                continue
+                            if finished:
+                                raise ValueError("Candidate after completion")
+                            stage = "content"
+                            output = self.text(candidate)
+                            stage = "analysis"
+                            delta = decoder.feed(output)
+                            if delta:
+                                await on_analysis(delta)
+                            finished = candidate.get("finishReason") == "STOP"
                             stage = "sse"
-                            continue
-                        if finished:
-                            raise ValueError("Candidate after completion")
-                        stage = "content"
-                        output = self.text(candidate)
-                        stage = "analysis"
-                        delta = decoder.feed(output)
-                        if delta:
-                            await on_analysis(delta)
-                        finished = candidate.get("finishReason") == "STOP"
-                        stage = "sse"
                 stage = "completion"
                 if not finished:
                     raise ValueError("Missing completion")

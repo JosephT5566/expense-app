@@ -14,6 +14,7 @@ from .enrich import UNIT_PRICE
 from .errors import SemanticError
 from .gateway import resolve_gateway
 from .normalize import MAX_EXPENSE_AMOUNT, resolve_member
+from .tracing import observe
 
 Mode = Literal["off", "shadow", "on"]
 Reason = Literal[
@@ -460,14 +461,23 @@ async def route_expense(
     base, headers = config
 
     async def call(model: str, **body: JSON) -> JSON:
-        response = await client.post(
-            f"{base}/{model}",
-            headers=headers,
-            json={"model": model, "state": request["text"], **body},
-            follow_redirects=False,
-        )
-        response.raise_for_status()
-        payload: JSON = response.json()
+        with observe("system-one-model", model=model) as generation:
+            response = await client.post(
+                f"{base}/{model}",
+                headers=headers,
+                json={"model": model, "state": request["text"], **body},
+                follow_redirects=False,
+            )
+            response.raise_for_status()
+            payload: JSON = response.json()
+            if isinstance(payload, dict):
+                result = payload.get("result", payload)
+                if isinstance(result, dict):
+                    usage = result.get("usage", payload.get("usage"))
+                    if isinstance(usage, dict):
+                        generation.tokens(
+                            {"promptTokenCount": usage.get("input_tokens")}
+                        )
         return payload
 
     try:

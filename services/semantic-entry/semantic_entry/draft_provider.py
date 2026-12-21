@@ -14,6 +14,7 @@ from .errors import SemanticError
 from .history_tool import TOOL_SCHEMA, HistoryTool, bounded_tool_loop
 from .prompt import RECEIPT_SCHEMA, receipt_system_prompt
 from .provider import DEFAULT_MODEL, MODEL, Provider
+from .tracing import observe
 
 
 class DraftProvider:
@@ -105,17 +106,22 @@ class DraftProvider:
                                 ]
                             )
                         ]
-                    response = await self.client.aio.models.generate_content(
+                    with observe(
+                        "gemini-draft-final" if exchange else "gemini-draft",
                         model=self.model,
-                        contents=[
-                            types.Content(role="user", parts=parts),
-                            *[types.Content.model_validate(c) for c in exchange],
-                        ],
-                        config=request_config,
-                    )
-                    envelope = response.model_dump(
-                        mode="json", by_alias=True, exclude_none=True
-                    )
+                    ) as generation:
+                        response = await self.client.aio.models.generate_content(
+                            model=self.model,
+                            contents=[
+                                types.Content(role="user", parts=parts),
+                                *[types.Content.model_validate(c) for c in exchange],
+                            ],
+                            config=request_config,
+                        )
+                        envelope = response.model_dump(
+                            mode="json", by_alias=True, exclude_none=True
+                        )
+                        generation.tokens(envelope.get("usageMetadata"))
                     for key in (
                         "promptTokenCount",
                         "candidatesTokenCount",

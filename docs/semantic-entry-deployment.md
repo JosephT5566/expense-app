@@ -49,6 +49,14 @@ Cloud Run allows 90 seconds and 1 GiB. The image analyze service deadline is cur
 
 The runtime validates Supabase JWTs through HTTPS `/auth/v1/user`, checks the settings allowlist, and sends the same caller JWT to HTTPS Data API/RPC. Cloud Run does not need a PostgreSQL password, direct DB connection, connection pool, or service-role credential. Public Cloud Run ingress and CORS are not authorization. Disable external LangSmith tracing; the server forcibly disables tracing environment flags and emits only sanitized events.
 
+### Optional Langfuse tracing
+
+Tracing is off by default. To enable it for a test project, configure the FastAPI process with `LANGFUSE_TRACING_ENABLED=true`, the project's `LANGFUSE_BASE_URL` (including the correct region), `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY`. Inject keys from the operator's secret store. Keep all four settings out of browser builds. Restart after configuration changes. Unset the flag and restart to disable export. The existing deployment workflow does not provision these settings.
+
+The service uses [Langfuse observations](https://langfuse.com/docs/observability/sdk/instrumentation) for POST `/semantic-entry` through JSON or SSE completion. Inspect the `semantic-entry` trace for routing, history retrieval and individual generation timings. Only model names, available token counts, fixed step names and outcomes are supplied by the app. No request or response bodies, receipt images, expense fields, user IDs or raw exceptions are attached. LangSmith remains disabled.
+
+Before enabling export for real traffic, send synthetic text and receipt fixtures in an isolated environment with mocked providers and storage. Check nesting, token counts, cancellation and error outcomes in Langfuse, then inspect exported fields for fixture content. Missing configuration disables tracing. Export is best effort and buffered until background delivery or graceful shutdown. Abrupt termination may lose spans.
+
 ## Rollout order
 
 For the clarification-options release, merge first, wait for the GitHub Pages frontend deployment to complete, then dispatch the semantic-entry deployment. The new frontend accepts both old and new response shapes; older cached bundles reject the added option fields. Reload stale open tabs before using the updated service.
