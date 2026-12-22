@@ -52,6 +52,12 @@ jobs:
             SEMANTIC_SYSTEM_ONE_MODE: ${{ vars.SEMANTIC_SYSTEM_ONE_MODE }}
             SEMANTIC_WORKERS_AI_TOKEN_SECRET: ${{ vars.SEMANTIC_WORKERS_AI_TOKEN_SECRET }}
             SEMANTIC_RESUME_HMAC_SECRET: ${{ vars.SEMANTIC_RESUME_HMAC_SECRET }}
+            LANGFUSE_TRACING_ENABLED: ${{ vars.LANGFUSE_TRACING_ENABLED }}
+            LANGFUSE_BASE_URL: ${{ vars.LANGFUSE_BASE_URL }}
+            LANGFUSE_PUBLIC_KEY_SECRET: ${{ vars.LANGFUSE_PUBLIC_KEY_SECRET }}
+            LANGFUSE_SECRET_KEY_SECRET: ${{ vars.LANGFUSE_SECRET_KEY_SECRET }}
+            SEMANTIC_TRACE_KEY_SECRET: ${{ vars.SEMANTIC_TRACE_KEY_SECRET }}
+            SEMANTIC_TRACE_RATES: ${{ vars.SEMANTIC_TRACE_RATES }}
             SEMANTIC_MODEL: ${{ vars.SEMANTIC_MODEL || 'gemini-3.5-flash-lite' }}
             PUBLIC_EMAIL_NAME_MAPPING: ${{ vars.PUBLIC_EMAIL_NAME_MAPPING }}
             SEMANTIC_UPLOAD_BUCKET: ${{ vars.SEMANTIC_UPLOAD_BUCKET }}
@@ -64,7 +70,7 @@ jobs:
               shell: bash
               run: |
                   python3 - <<'PY'
-                  import json, os, re, runpy
+                  import json, math, os, re, runpy
                   from pathlib import Path
                   from urllib.parse import urlparse
                   patterns = {
@@ -128,6 +134,50 @@ jobs:
                     runtime['SEMANTIC_SYSTEM_ONE_MODE'] = system_one_mode
                   if resume_secret:
                     runtime['SEMANTIC_RESUME_HMAC_KID'] = resume_secret.split(':')[1]
+                  tracing = os.environ.get('LANGFUSE_TRACING_ENABLED', '')
+                  if tracing not in ('', 'false', 'true'):
+                    raise SystemExit('Invalid configuration: LANGFUSE_TRACING_ENABLED')
+                  trace_bindings = ''
+                  if tracing == 'true':
+                    url = os.environ.get('LANGFUSE_BASE_URL', '')
+                    try:
+                      parsed = urlparse(url)
+                      host = parsed.hostname or ''
+                      if ':' not in host:
+                        for label in host.encode('idna').decode().removesuffix('.').split('.'):
+                          if not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', label):
+                            raise ValueError
+                      if (parsed.scheme != 'https' or parsed.username is not None
+                          or parsed.port == 0
+                          or re.search(r'[\s\x00-\x1f\x7f-\x9f<>"{}|^`\\]|%(?![0-9A-Fa-f]{2})', url)):
+                        raise ValueError
+                    except ValueError:
+                      raise SystemExit('Missing or invalid configuration: LANGFUSE_BASE_URL') from None
+                    runtime.update(LANGFUSE_TRACING_ENABLED=tracing, LANGFUSE_BASE_URL=url)
+                    for key in ('LANGFUSE_PUBLIC_KEY', 'LANGFUSE_SECRET_KEY', 'SEMANTIC_TRACE_KEY'):
+                      name = key + '_SECRET'
+                      ref = os.environ.get(name, '')
+                      if key == 'SEMANTIC_TRACE_KEY' and not ref:
+                        continue
+                      if not re.fullmatch(patterns['SEMANTIC_GEMINI_SECRET'], ref):
+                        raise SystemExit(f'Missing or invalid configuration: {name}')
+                      trace_bindings += f'{key}={ref}\n'
+                    rates = os.environ.get('SEMANTIC_TRACE_RATES', '')
+                    if rates:
+                      try:
+                        def reject_constant(value):
+                          raise ValueError
+                        models = json.loads(rates, parse_constant=reject_constant)
+                        if not isinstance(models, dict):
+                          raise ValueError
+                        for usage in models.values():
+                          if not isinstance(usage, dict) or not all(
+                              type(rate) in (int, float) and rate >= 0 and math.isfinite(rate)
+                              for rate in usage.values()):
+                            raise ValueError
+                      except (ValueError, OverflowError, RecursionError):
+                        raise SystemExit('Invalid configuration: SEMANTIC_TRACE_RATES') from None
+                      runtime['SEMANTIC_TRACE_RATES'] = rates
                   Path(os.environ['RUNNER_TEMP'],'semantic-runtime.json').write_text(json.dumps(runtime))
                   image = f"{os.environ['GCP_REGION']}-docker.pkg.dev/{os.environ['GCP_PROJECT_ID']}/{os.environ['GCP_ARTIFACT_REPOSITORY']}/{os.environ['GCP_CLOUD_RUN_SERVICE']}:{os.environ['GITHUB_SHA']}"
                   with open(os.environ['GITHUB_ENV'],'a') as output:
@@ -139,6 +189,7 @@ jobs:
                     bindings += f"CF_WORKERS_AI_TOKEN={workers_secret}\n"
                   if resume_secret:
                     bindings += f"SEMANTIC_RESUME_HMAC_KEY={resume_secret}\n"
+                  bindings += trace_bindings
                   with open(os.environ['GITHUB_ENV'],'a') as output:
                     output.write(f'SEMANTIC_SECRET_BINDINGS<<SEMANTIC_SECRET_BINDINGS\n{bindings}\nSEMANTIC_SECRET_BINDINGS\n')
                   PY
