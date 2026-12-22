@@ -54,7 +54,7 @@ jobs:
             SEMANTIC_RESUME_HMAC_SECRET: ${{ vars.SEMANTIC_RESUME_HMAC_SECRET }}
             LANGFUSE_TRACING_ENABLED: ${{ vars.LANGFUSE_TRACING_ENABLED }}
             LANGFUSE_BASE_URL: ${{ vars.LANGFUSE_BASE_URL }}
-            LANGFUSE_PUBLIC_KEY_SECRET: ${{ vars.LANGFUSE_PUBLIC_KEY_SECRET }}
+            LANGFUSE_PUBLIC_KEY: ${{ vars.LANGFUSE_PUBLIC_KEY }}
             LANGFUSE_SECRET_KEY_SECRET: ${{ vars.LANGFUSE_SECRET_KEY_SECRET }}
             SEMANTIC_TRACE_KEY_SECRET: ${{ vars.SEMANTIC_TRACE_KEY_SECRET }}
             SEMANTIC_TRACE_RATES: ${{ vars.SEMANTIC_TRACE_RATES }}
@@ -154,7 +154,11 @@ jobs:
                     except ValueError:
                       raise SystemExit('Missing or invalid configuration: LANGFUSE_BASE_URL') from None
                     runtime.update(LANGFUSE_TRACING_ENABLED=tracing, LANGFUSE_BASE_URL=url)
-                    for key in ('LANGFUSE_PUBLIC_KEY', 'LANGFUSE_SECRET_KEY', 'SEMANTIC_TRACE_KEY'):
+                    public_key = os.environ.get('LANGFUSE_PUBLIC_KEY', '')
+                    if not public_key or re.search(r'[\s\x00-\x1f\x7f-\x9f]', public_key):
+                      raise SystemExit('Missing or invalid configuration: LANGFUSE_PUBLIC_KEY')
+                    runtime['LANGFUSE_PUBLIC_KEY'] = public_key
+                    for key in ('LANGFUSE_SECRET_KEY', 'SEMANTIC_TRACE_KEY'):
                       name = key + '_SECRET'
                       ref = os.environ.get(name, '')
                       if key == 'SEMANTIC_TRACE_KEY' and not ref:

@@ -51,7 +51,7 @@ The runtime validates Supabase JWTs through HTTPS `/auth/v1/user`, checks the se
 
 ### Optional Langfuse tracing
 
-Tracing is off by default. To enable it for a test project, configure the FastAPI process with `LANGFUSE_TRACING_ENABLED=true`, the project's `LANGFUSE_BASE_URL` (including the correct region), `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY`. Inject keys from the operator's secret store. Keep all four settings out of browser builds. Restart after configuration changes. Unset the flag and restart to disable export. The [GitHub Actions workflow](#optional-langfuse-release-settings) provisions these settings on Cloud Run.
+Tracing is off by default. To enable it for a test project, configure the FastAPI process with `LANGFUSE_TRACING_ENABLED=true`, the project's `LANGFUSE_BASE_URL` (including the correct region), `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY`. Inject `LANGFUSE_SECRET_KEY` from the operator's secret store. Keep all four settings out of browser builds. Restart after configuration changes. Unset the flag and restart to disable export. The [GitHub Actions workflow](#optional-langfuse-release-settings) provisions these settings on Cloud Run.
 
 Deploy the backend CORS update before the browser sends the new optional headers, even when tracing is disabled. Older backends may reject preflight. Existing clients can continue to omit both headers. Pages deploys automatically on pushes to `master`, while the service release runs manually from `master`. Land the backend changes first or hold the Pages release until the service accepts both headers on POST and status GET preflights.
 
@@ -231,9 +231,9 @@ Hosted gateway behavior is **UNVERIFIED**. Operator smoke tests must check `v1be
 
 ### Optional Langfuse release settings
 
-Configure these GitHub environment variables in `semantic-entry-production`. Store key material only in Secret Manager. Each `*_SECRET` variable holds a reference in the form `<secret-name>:<version>` with a positive numeric version, for example `synthetic-public-key:1`. Grant the Cloud Run runtime service account Secret Manager Secret Accessor on each referenced secret.
+Configure these GitHub environment variables in `semantic-entry-production`. Each `*_SECRET` variable holds a reference in the form `<secret-name>:<version>` with a positive numeric version, for example `synthetic-langfuse-secret:1`. Grant the Cloud Run runtime service account Secret Manager Secret Accessor on each referenced secret.
 
-1. Set `LANGFUSE_BASE_URL` to the regional HTTPS endpoint with a hostname and no credentials, whitespace or control characters. Set `LANGFUSE_PUBLIC_KEY_SECRET` and `LANGFUSE_SECRET_KEY_SECRET` to the references for the runtime secrets `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY`, respectively.
+1. Set `LANGFUSE_BASE_URL` to the regional HTTPS endpoint with a hostname and no credentials, whitespace or control characters. Set `LANGFUSE_PUBLIC_KEY` directly to the public key. It must be non-empty and contain no whitespace or control characters. The workflow writes `vars.LANGFUSE_PUBLIC_KEY` into the runtime environment file. The public key needs no Secret Manager access. Set `LANGFUSE_SECRET_KEY_SECRET` to the Secret Manager reference for `LANGFUSE_SECRET_KEY`.
 2. Optionally set `SEMANTIC_TRACE_KEY_SECRET` to bind `SEMANTIC_TRACE_KEY` for correlation. Omit it to leave traces unlinked. For cost estimates, set `SEMANTIC_TRACE_RATES` to a JSON object mapping exact model names to usage types and finite, non-negative USD rates per million tokens. The workflow preserves the original JSON string. Incomplete rates, such as a Gemini entry missing `output`, pass deployment validation, but the runtime omits explicit cost for affected generations. See the [rates example](#optional-langfuse-tracing).
 3. Set `LANGFUSE_TRACING_ENABLED=true` and redeploy. To disable tracing, set it to `false` or clear it and redeploy. Values are case-sensitive. Other values fail validation.
 

@@ -136,7 +136,7 @@ def test_release_validation_writes_runtime_without_logging_mapping(tmp_path, val
 TRACING = {
     "LANGFUSE_TRACING_ENABLED": "true",
     "LANGFUSE_BASE_URL": "https://traces.example.test",
-    "LANGFUSE_PUBLIC_KEY_SECRET": "public:1",
+    "LANGFUSE_PUBLIC_KEY": "pk-synthetic",
     "LANGFUSE_SECRET_KEY_SECRET": "private:2",
 }
 
@@ -144,7 +144,7 @@ TRACING = {
 @pytest.mark.parametrize("enabled", ["", "false"])
 def test_disabled_tracing_ignores_invalid_settings(tmp_path, enabled):
     raw = (FIXTURES / "valid.json").read_text()
-    settings = dict.fromkeys(TRACING, "invalid")
+    settings = dict.fromkeys(TRACING, "invalid setting")
     settings["LANGFUSE_TRACING_ENABLED"] = enabled
     settings["SEMANTIC_TRACE_KEY_SECRET"] = settings["SEMANTIC_TRACE_RATES"] = "bad"
     result = run_release(tmp_path, raw, **settings)
@@ -165,6 +165,7 @@ def test_release_tracing(tmp_path, optional):
     assert result.returncode == 0, result.stderr
     runtime = json.loads((tmp_path / "semantic-runtime.json").read_text())
     bindings = (tmp_path / "github-output").read_text().splitlines()
+    assert not any(line.startswith("LANGFUSE_PUBLIC_KEY=") for line in bindings)
     for name, value in settings.items():
         if name.endswith("_SECRET"):
             key = name.removesuffix("_SECRET")
@@ -229,11 +230,14 @@ def test_tracing_preserves_existing_bindings(tmp_path):
         ("LANGFUSE_BASE_URL", "https://good.test/%a"),
         ("LANGFUSE_BASE_URL", "https://good.test/<bad>"),
         *(("LANGFUSE_BASE_URL", f"https://good.test/{char}") for char in '<>"{}|^`\\'),
-        ("LANGFUSE_PUBLIC_KEY_SECRET", "public:1\nSEMANTIC_SECRET_BINDINGS"),
-        ("LANGFUSE_PUBLIC_KEY_SECRET", "public:1\n"),
-        ("LANGFUSE_PUBLIC_KEY_SECRET", ""),
+        ("LANGFUSE_PUBLIC_KEY", "public:1\nSEMANTIC_SECRET_BINDINGS"),
+        ("LANGFUSE_PUBLIC_KEY", "public:1\n"),
+        ("LANGFUSE_PUBLIC_KEY", ""),
         ("LANGFUSE_SECRET_KEY_SECRET", ""),
-        ("LANGFUSE_PUBLIC_KEY_SECRET", "public:latest"),
+        ("LANGFUSE_PUBLIC_KEY", "pk synthetic"),
+        ("LANGFUSE_PUBLIC_KEY", "pk\x7fsynthetic"),
+        ("LANGFUSE_PUBLIC_KEY", "pk\x9fsynthetic"),
+        ("LANGFUSE_SECRET_KEY_SECRET", "private:latest"),
         ("SEMANTIC_TRACE_KEY_SECRET", "bad:0"),
         ("SEMANTIC_TRACE_RATES", "bad"),
         ("SEMANTIC_TRACE_RATES", "[]"),
@@ -247,6 +251,10 @@ def test_invalid_tracing_settings(tmp_path, name, value):
     settings = {**TRACING, name: value}
     result = run_release(tmp_path, (FIXTURES / "valid.json").read_text(), **settings)
     assert result.returncode != 0
+    if name == "LANGFUSE_PUBLIC_KEY":
+        assert (
+            result.stderr == "Missing or invalid configuration: LANGFUSE_PUBLIC_KEY\n"
+        )
     assert name in result.stderr
     assert not value or value not in result.stdout + result.stderr
     assert not (tmp_path / "semantic-runtime.json").exists()
