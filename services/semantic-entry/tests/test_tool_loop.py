@@ -269,6 +269,7 @@ async def test_total_deadline_includes_final_call(kind):
     reader = AsyncMock(return_value=[row()])
     tool = session(reader)
     calls = 0
+    final_started = asyncio.Event()
 
     async def respond(*args, **kwargs):
         nonlocal calls
@@ -279,22 +280,30 @@ async def test_total_deadline_includes_final_call(kind):
                 if kind != "text"
                 else httpx.Response(200, json=function_response())
             )
+        final_started.set()
         await asyncio.Event().wait()
 
+    # Leave enough budget for the first call and tool turn on slow or loaded CI
+    # runners; the hanging final call still has to hit the shared deadline.
+    deadline = 0.5
     if kind == "text":
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-            provider = Provider(client, "synthetic-key", deadline=0.05)
+            provider = Provider(client, "synthetic-key", deadline=deadline)
             with pytest.raises(SemanticError, match="provider_timeout"):
                 await provider.with_tool(TEXT, CONTEXT, tool)
     else:
         client = fake_client()
         client.aio.models.generate_content.side_effect = respond
         provider = DraftProvider(
-            "synthetic-key", client=client, image_deadline=0.05, revise_deadline=0.05
+            "synthetic-key",
+            client=client,
+            image_deadline=deadline,
+            revise_deadline=deadline,
         )
         with pytest.raises(SemanticError, match="provider_timeout"):
             await provider.with_tool({**payload(kind), "text": TEXT}, CONTEXT, tool)
     assert calls == 2
+    assert final_started.is_set()
     reader.assert_awaited_once()
 
 

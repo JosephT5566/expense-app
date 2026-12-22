@@ -54,8 +54,22 @@ def test_deploy_uses_single_source_and_shared_parser():
     assert "derive_member_names(os.environ['PUBLIC_EMAIL_NAME_MAPPING'])" in workflow
 
 
-@pytest.mark.parametrize("valid", [True, False])
-def test_release_validation_writes_runtime_without_logging_mapping(tmp_path, valid):
+def test_deploy_tracing_configuration():
+    workflow = (
+        Path(__file__).parents[3] / ".github/workflows/semantic-entry-deploy.yml"
+    ).read_text()
+    deploy = workflow.split("\n    deploy:\n", 1)[1]
+    env, steps = deploy.split("\n        steps:\n", 1)
+    mappings = env.split("\n        env:\n", 1)[1].splitlines()
+    for name in (*TRACING, "SEMANTIC_TRACE_KEY_SECRET", "SEMANTIC_TRACE_RATES"):
+        assert f"            {name}: ${{{{ vars.{name} }}}}" in mappings
+    lines = {line.strip() for line in steps.splitlines()}
+    assert "secrets: ${{ env.SEMANTIC_SECRET_BINDINGS }}" in lines
+    assert "secrets_update_strategy: overwrite" in lines
+    assert "--env-vars-file=${{ runner.temp }}/semantic-runtime.json" in lines
+
+
+def run_release(tmp_path, raw, **settings):
     import subprocess
     import sys
 
@@ -67,8 +81,7 @@ def test_release_validation_writes_runtime_without_logging_mapping(tmp_path, val
     source = "\n".join(
         line.removeprefix("                  ") for line in source.splitlines()
     )
-    raw = (FIXTURES / ("valid.json" if valid else "missing-name.json")).read_text()
-    result = subprocess.run(
+    return subprocess.run(
         [sys.executable, "-c", source],
         cwd=root,
         env={
@@ -89,11 +102,18 @@ def test_release_validation_writes_runtime_without_logging_mapping(tmp_path, val
             "RUNNER_TEMP": str(tmp_path),
             "GITHUB_ENV": str(tmp_path / "github-output"),
             "GITHUB_SHA": "a" * 40,
+            **settings,
         },
         capture_output=True,
         text=True,
         check=False,
     )
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_release_validation_writes_runtime_without_logging_mapping(tmp_path, valid):
+    raw = (FIXTURES / ("valid.json" if valid else "missing-name.json")).read_text()
+    result = run_release(tmp_path, raw)
     assert "a@example.test" not in result.stdout + result.stderr
     assert "lionheart" not in result.stdout + result.stderr
     assert raw not in result.stdout + result.stderr
@@ -111,3 +131,130 @@ def test_release_validation_writes_runtime_without_logging_mapping(tmp_path, val
         assert result.returncode != 0
         assert "PUBLIC_EMAIL_NAME_MAPPING" in result.stderr
         assert not runtime_path.exists()
+
+
+TRACING = {
+    "LANGFUSE_TRACING_ENABLED": "true",
+    "LANGFUSE_BASE_URL": "https://traces.example.test",
+    "LANGFUSE_PUBLIC_KEY": "pk-synthetic",
+    "LANGFUSE_SECRET_KEY_SECRET": "private:2",
+}
+
+
+@pytest.mark.parametrize("enabled", ["", "false"])
+def test_disabled_tracing_ignores_invalid_settings(tmp_path, enabled):
+    raw = (FIXTURES / "valid.json").read_text()
+    settings = dict.fromkeys(TRACING, "invalid setting")
+    settings["LANGFUSE_TRACING_ENABLED"] = enabled
+    settings["SEMANTIC_TRACE_KEY_SECRET"] = settings["SEMANTIC_TRACE_RATES"] = "bad"
+    result = run_release(tmp_path, raw, **settings)
+    assert result.returncode == 0, result.stderr
+    for filename in ("semantic-runtime.json", "github-output"):
+        output = (tmp_path / filename).read_text()
+        assert "LANGFUSE" not in output and "SEMANTIC_TRACE" not in output
+
+
+@pytest.mark.parametrize("optional", [True, False])
+def test_release_tracing(tmp_path, optional):
+    settings = TRACING.copy()
+    if optional:
+        settings["LANGFUSE_BASE_URL"] = "https://good.test/langfuse%20proxy/"
+        settings["SEMANTIC_TRACE_KEY_SECRET"] = "correlation:3"
+        settings["SEMANTIC_TRACE_RATES"] = '{"model": {"input": 1, "output": 2}}'
+    result = run_release(tmp_path, (FIXTURES / "valid.json").read_text(), **settings)
+    assert result.returncode == 0, result.stderr
+    runtime = json.loads((tmp_path / "semantic-runtime.json").read_text())
+    bindings = (tmp_path / "github-output").read_text().splitlines()
+    assert not any(line.startswith("LANGFUSE_PUBLIC_KEY=") for line in bindings)
+    for name, value in settings.items():
+        if name.endswith("_SECRET"):
+            key = name.removesuffix("_SECRET")
+            assert f"{key}={value}" in bindings
+            assert key not in runtime and name not in runtime
+        else:
+            assert runtime[name] == value
+    if not optional:
+        assert "SEMANTIC_TRACE_RATES" not in runtime
+        assert not any(line.startswith("SEMANTIC_TRACE_KEY=") for line in bindings)
+
+
+def test_multiline_rates_leave_github_env_unchanged(tmp_path):
+    raw = (FIXTURES / "valid.json").read_text()
+    rates = json.dumps({"model": {"input": 1}}, indent=2)
+    output = tmp_path / "github-output"
+    result = run_release(tmp_path, raw, **TRACING)
+    assert result.returncode == 0, result.stderr
+    baseline = output.read_bytes()
+    output.unlink()
+    result = run_release(tmp_path, raw, **TRACING, SEMANTIC_TRACE_RATES=rates)
+    assert result.returncode == 0, result.stderr
+    runtime = json.loads((tmp_path / "semantic-runtime.json").read_text())
+    assert runtime["SEMANTIC_TRACE_RATES"] == rates
+    assert output.read_bytes() == baseline
+
+
+def test_tracing_preserves_existing_bindings(tmp_path):
+    result = run_release(
+        tmp_path,
+        (FIXTURES / "valid.json").read_text(),
+        **TRACING,
+        SEMANTIC_AI_GATEWAY_URL=f"https://gateway.ai.cloudflare.com/v1/{'a' * 32}/test/google-ai-studio",
+        SEMANTIC_AIG_TOKEN_SECRET="gateway:1",
+        SEMANTIC_SYSTEM_ONE_MODE="shadow",
+        SEMANTIC_WORKERS_AI_TOKEN_SECRET="workers:2",
+        SEMANTIC_RESUME_HMAC_SECRET="resume:3",
+    )
+    assert result.returncode == 0, result.stderr
+    assert {
+        "GEMINI_API_KEY=synthetic-model-key:1",
+        "CF_AIG_TOKEN=gateway:1",
+        "CF_WORKERS_AI_TOKEN=workers:2",
+        "SEMANTIC_RESUME_HMAC_KEY=resume:3",
+    } <= set((tmp_path / "github-output").read_text().splitlines())
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("LANGFUSE_TRACING_ENABLED", "TRUE"),
+        ("LANGFUSE_BASE_URL", ""),
+        ("LANGFUSE_BASE_URL", "http://example.test"),
+        ("LANGFUSE_BASE_URL", "https://user:pass@example.test"),
+        ("LANGFUSE_BASE_URL", "https://example.test/ a"),
+        ("LANGFUSE_BASE_URL", "https://example.test\n"),
+        ("LANGFUSE_BASE_URL", "https:///path"),
+        ("LANGFUSE_BASE_URL", "https://bad..host"),
+        ("LANGFUSE_BASE_URL", "https://[broken"),
+        ("LANGFUSE_BASE_URL", "https://example.test:99999"),
+        ("LANGFUSE_BASE_URL", "https://good.test/%zz"),
+        ("LANGFUSE_BASE_URL", "https://good.test/%a"),
+        ("LANGFUSE_BASE_URL", "https://good.test/<bad>"),
+        *(("LANGFUSE_BASE_URL", f"https://good.test/{char}") for char in '<>"{}|^`\\'),
+        ("LANGFUSE_PUBLIC_KEY", "public:1\nSEMANTIC_SECRET_BINDINGS"),
+        ("LANGFUSE_PUBLIC_KEY", "public:1\n"),
+        ("LANGFUSE_PUBLIC_KEY", ""),
+        ("LANGFUSE_SECRET_KEY_SECRET", ""),
+        ("LANGFUSE_PUBLIC_KEY", "pk synthetic"),
+        ("LANGFUSE_PUBLIC_KEY", "pk\x7fsynthetic"),
+        ("LANGFUSE_PUBLIC_KEY", "pk\x9fsynthetic"),
+        ("LANGFUSE_SECRET_KEY_SECRET", "private:latest"),
+        ("SEMANTIC_TRACE_KEY_SECRET", "bad:0"),
+        ("SEMANTIC_TRACE_RATES", "bad"),
+        ("SEMANTIC_TRACE_RATES", "[]"),
+        ("SEMANTIC_TRACE_RATES", '{"m":{"input":NaN}}'),
+        ("SEMANTIC_TRACE_RATES", '{"m":{"input":Infinity}}'),
+        ("SEMANTIC_TRACE_RATES", '{"m":{"input":true}}'),
+        ("SEMANTIC_TRACE_RATES", '{"m":{"input":-1}}'),
+    ],
+)
+def test_invalid_tracing_settings(tmp_path, name, value):
+    settings = {**TRACING, name: value}
+    result = run_release(tmp_path, (FIXTURES / "valid.json").read_text(), **settings)
+    assert result.returncode != 0
+    if name == "LANGFUSE_PUBLIC_KEY":
+        assert (
+            result.stderr == "Missing or invalid configuration: LANGFUSE_PUBLIC_KEY\n"
+        )
+    assert name in result.stderr
+    assert not value or value not in result.stdout + result.stderr
+    assert not (tmp_path / "semantic-runtime.json").exists()
