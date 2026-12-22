@@ -325,7 +325,9 @@ test('double click sends one in-flight request', async ({ page }) => {
 });
 test('uncertain retry keeps UUID and text; a new operation gets a new UUID', async ({ page }) => {
 	let count = 0;
+	const sessions: string[] = [];
 	const s = await setup(page, async (route, body) => {
+		sessions.push(route.request().headers()['x-semantic-conversation']);
 		if (++count === 1) {
 			await interrupted(route, body!.requestId);
 		} else {
@@ -348,10 +350,16 @@ test('uncertain retry keeps UUID and text; a new operation gets a new UUID', asy
 	await submit(page);
 	await expect.poll(() => s.posts.length).toBe(3);
 	expect(s.posts[2].requestId).not.toBe(s.posts[0].requestId);
+	expect(sessions[0]).toBeTruthy();
+	expect(sessions[1]).toBe(sessions[0]);
+	expect(sessions[2]).toBeTruthy();
+	expect(sessions[2]).not.toBe(sessions[0]);
 });
 test('not_found stays uncertain and a subsequent GET restores completion', async ({ page }) => {
 	let query = 0;
+	const sessions: string[] = [];
 	const s = await setup(page, async (route, body) => {
+		sessions.push(route.request().headers()['x-semantic-conversation']);
 		if (body) {
 			await interrupted(route, body!.requestId);
 		} else {
@@ -375,6 +383,8 @@ test('not_found stays uncertain and a subsequent GET restores completion', async
 	await expect(pendingBadge(page)).toHaveCount(0);
 	expect(await pending(page)).toBeNull();
 	expect(s.posts).toHaveLength(1);
+	expect(sessions[0]).toBeTruthy();
+	expect(sessions).toEqual([sessions[0], sessions[0], sessions[0]]);
 	expect(s.writes()).toBe(0);
 });
 test('replay refreshes edited data rather than applying its old snapshot', async ({ page }) => {
@@ -784,7 +794,9 @@ test('interrupted stream retains only allowed metadata and retry freezes the ful
 }) => {
 	let count = 0;
 	const question = '金額是多少？';
+	const sessions: string[] = [];
 	const s = await setup(page, async (route, body) => {
+		sessions.push(route.request().headers()['x-semantic-conversation']);
 		if (++count === 1) {
 			await route.fulfill({
 				json: {
@@ -816,6 +828,7 @@ test('interrupted stream retains only allowed metadata and retry freezes the ful
 		items: [
 			{
 				requestId: s.posts[1].requestId,
+				conversationId: sessions[0],
 				submittedAt: expect.any(Number),
 				kind: 'analyze',
 				snippet: '午餐100',
@@ -826,6 +839,8 @@ test('interrupted stream retains only allowed metadata and retry freezes the ful
 	await trayAction(page, '重試同一請求');
 	await expect(page.getByText('已新增', { exact: true })).toBeVisible();
 	expect(s.posts[2]).toEqual(s.posts[1]);
+	expect(sessions[0]).toBeTruthy();
+	expect(sessions).toEqual([sessions[0], sessions[0], sessions[0]]);
 });
 
 test('live chunked SSE shows analysis then announces writing and locks new conversation before returning the saved row', async ({
@@ -842,7 +857,10 @@ test('live chunked SSE shows analysis then announces writing and locks new conve
 	});
 	const server = createServer(async (request, response) => {
 		response.setHeader('Access-Control-Allow-Origin', '*');
-		response.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+		response.setHeader(
+			'Access-Control-Allow-Headers',
+			'Authorization, Content-Type, X-Semantic-Conversation, X-Semantic-Source'
+		);
 		if (request.method === 'OPTIONS') {
 			response.writeHead(204);
 			response.end();
@@ -1672,6 +1690,38 @@ test('automatic grouping renders the merged amount in one row', async ({ page })
 	await expect(draftBlock(page)).toContainText('已合併');
 	await expect(commitDrafts(page, 1)).toBeEnabled();
 	expect(s.writes()).toBe(0);
+});
+
+test('trace headers keep the latest draft source across reload and commit', async ({ page }) => {
+	const headers: Record<string, string>[] = [];
+	const state = await setup(page, async (route, body) => {
+		if (body) {
+			headers.push(route.request().headers());
+			await route.fulfill({
+				json:
+					body.action === 'commit'
+						? { ...created(body.requestId), expenses: batchRows }
+						: draftResponse(body.requestId, [1, 2, 3].map(makeDraft))
+			});
+		} else {
+			await route.fulfill({ status: 404, json: {} });
+		}
+	});
+	await startDrafts(page);
+	await page.getByLabel('補充草稿').fill('第三筆是午餐');
+	await page.getByRole('button', { name: '送出補充', exact: true }).click();
+	await expect(page.getByText('已更新草稿。', { exact: true })).toBeVisible();
+	await page.reload();
+	await commitDrafts(page).click();
+	await expect.poll(() => headers.length).toBe(3);
+	const id = headers[0]['x-semantic-conversation'];
+	expect(id).toBeTruthy();
+	expect(headers.map((h) => h['x-semantic-conversation'])).toEqual([id, id, id]);
+	expect(headers.map((h) => h['x-semantic-source'])).toEqual([
+		undefined,
+		state.posts[0].requestId,
+		state.posts[1].requestId
+	]);
 });
 
 test('revise updates the same block and appends the conversation without images or history', async ({
@@ -2770,6 +2820,8 @@ for (const kind of ['text', 'image', 'commit'] as const) {
 			Object.keys(item).every((key) =>
 				[
 					'requestId',
+					'conversationId',
+					'sourceRequestId',
 					'submittedAt',
 					'kind',
 					'snippet',

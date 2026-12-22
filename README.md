@@ -14,7 +14,7 @@ Use Node.js 22.12 or later within Node 22 to match CI, then install dependencies
 npm ci
 ```
 
-Create a local `.env` with these values from your existing Supabase project and semantic-entry service. Service deployment is an operator action; see [deployment](docs/semantic-entry-deployment.md).
+Create a local `.env` with these values from your existing Supabase project and semantic-entry service. Service deployment is an operator action. See [deployment](docs/semantic-entry-deployment.md) and [optional server-side Langfuse tracing](docs/semantic-entry-deployment.md#optional-langfuse-tracing) for the CORS rollout order, correlation secret and model rates.
 
 ```dotenv
 PUBLIC_SUPABASE_URL=https://your-project.supabase.co

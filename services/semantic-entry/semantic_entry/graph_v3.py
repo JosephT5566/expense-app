@@ -28,6 +28,7 @@ from .history_tool import HistoryTool, references_history
 from .images import ImageMetadata, download_verified, read_verified_metadata
 from .provider_stream import AnalysisCallback
 from .same_split import history_applies, prepare_history
+from .tracing import correlate, observe, record_node, record_result
 
 
 def text_extraction(raw: JSON) -> JSON:
@@ -149,7 +150,9 @@ async def invoke_v3(
         }
 
     async def authenticate(state: DraftState) -> JSON:
-        return {"user": await adapter.authenticate()}
+        user = await adapter.authenticate()
+        correlate(user, identifier, action)
+        return {"user": user}
 
     async def load_context(state: DraftState) -> JSON:
         ctx = await adapter.load_context(state["user"])
@@ -470,6 +473,7 @@ async def invoke_v3(
         }
 
     def emit(state: DraftState) -> JSON:
+        record_result(state["result"]["status"])
         log_truncation(state["result"], state["context"])
         return {}
 
@@ -489,9 +493,11 @@ async def invoke_v3(
         async def node(state: DraftState, fn: Any = fn, name: str = name) -> JSON:
             nonlocal active_node
             active_node = name
-            update = fn(state)
-            if hasattr(update, "__await__"):
-                update = await update
+            with observe(name):
+                update = fn(state)
+                if hasattr(update, "__await__"):
+                    update = await update
+                record_node(name, update)
             if deps.log:
                 try:
                     deps.log(

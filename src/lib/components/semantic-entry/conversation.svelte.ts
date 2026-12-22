@@ -159,7 +159,19 @@ const composerHint = $derived(
 					uncertain: '請先查詢結果或重試同一請求，避免重複記帳。'
 				}[phase]
 );
+function traceContext(requestId?: string) {
+	const pending = requestId && pendingItems.find((item) => item.requestId === requestId);
+	if (pending) {
+		return { conversationId: pending.conversationId, sourceRequestId: pending.sourceRequestId };
+	}
+	return {
+		conversationId: conversationId ?? undefined,
+		sourceRequestId: conversation.find((turn) => turn.drafts)?.requestId
+	};
+}
+
 export const chat = {
+	traceContext,
 	get readOnly() {
 		return readOnly;
 	},
@@ -863,7 +875,7 @@ async function lookupRestored() {
 	checking = true;
 	resendAvailable = false;
 	try {
-		const result = await getSemanticEntryStatus(id, requestController.signal);
+		const result = await getSemanticEntryStatus(id, requestController.signal, traceContext(id));
 		if (!current()) {
 			return;
 		}

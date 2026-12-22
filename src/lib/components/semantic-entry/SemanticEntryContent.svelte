@@ -159,7 +159,10 @@
 		}
 		chat.draftRejected = false;
 		chat.draftHeading = `找到 ${chat.drafts.length} 筆，${result.reason === 'multiple' ? '因為有多筆' : '有資料需要補齊'}，還沒記帳。`;
-		if (!chat.conversation.some((entry) => entry.drafts)) {
+		const draftTurn = chat.conversation.find((entry) => entry.drafts);
+		if (draftTurn) {
+			draftTurn.requestId = result.requestId;
+		} else {
 			chat.draftAnalysis = chat.analysis;
 			chat.conversation.push({
 				role: 'assistant',
@@ -615,7 +618,11 @@
 			chat.analysisCorrection = '';
 		}
 		try {
-			const completed = await getSemanticEntryStatus(id, lookupController.signal);
+			const completed = await getSemanticEntryStatus(
+				id,
+				lookupController.signal,
+				chat.pendingItems.find((item) => item.requestId === id)
+			);
 			if (!current()) {
 				return null;
 			}
@@ -1015,9 +1022,11 @@
 				});
 			}
 			if (action === 'commit' && !retry) {
+				chat.ensureStarted();
 				const items = pending.add(
 					owner,
 					{
+						...chat.traceContext(),
 						requestId: request.requestId,
 						submittedAt: Date.now(),
 						kind: 'commit',
@@ -1076,7 +1085,8 @@
 					if (stillCurrent(version, owner)) {
 						chat.analysisCorrection = correction.text;
 					}
-				}
+				},
+				chat.traceContext(request.requestId)
 			);
 			if (!stillCurrent(version, owner)) {
 				return;
@@ -1335,9 +1345,11 @@
 								? { history: nextHistory }
 								: {})
 						});
+				chat.ensureStarted();
 				const items = pending.add(
 					owner,
 					{
+						...chat.traceContext(),
 						requestId: identity.requestId,
 						submittedAt: Date.now(),
 						kind: 'analyze',
@@ -1496,7 +1508,8 @@
 						if (stillCurrent(version, owner)) {
 							chat.analysisCorrection = correction.text;
 						}
-					}
+					},
+					chat.traceContext(request.requestId)
 				);
 				if (!stillCurrent(version, owner)) {
 					return;

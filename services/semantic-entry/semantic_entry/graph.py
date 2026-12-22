@@ -27,7 +27,7 @@ from .prompt import PROMPT_VERSION
 from .provider_stream import AnalysisCallback
 from .router import ROUTER_MODEL, ROUTER_PROMPT_VERSION, Mode, RouteResult
 from .same_split import history_applies, prepare_history
-from .tracing import observe
+from .tracing import correlate, observe, record_node, record_result
 
 # Unknown or mixed issue sets fail closed; date/invalid additionally needs parser absence.
 RETRYABLE_ISSUES = {
@@ -365,6 +365,7 @@ async def invoke(
         nonlocal active_node
         active_node = "authenticate"
         user = await adapter.authenticate()
+        correlate(user, request["requestId"], "analyze", deps.router_mode)
         log("authenticate", "ok")
         return {"user": user}
 
@@ -820,6 +821,7 @@ async def invoke(
     def emit(state: State) -> JSON:
         nonlocal active_node
         active_node = "emit"
+        record_result(state["result"]["status"])
         log_truncation(state["result"], state["context"])
         log(
             "emit_result",
@@ -829,15 +831,35 @@ async def invoke(
         return {}
 
     graph = StateGraph(State)
-    graph.add_node("authenticate", authenticate)
-    graph.add_node("load_context", load_context)
-    graph.add_node("lookup", lookup)
-    graph.add_node("quota", quota)
-    graph.add_node("extract", extract)
-    graph.add_node("validate", validate)
-    graph.add_node("retry_validation", retry_validation)
-    graph.add_node("persist", persist)
-    graph.add_node("emit_result", emit)
+
+    def add(name: str, fn: Callable[[State], Awaitable[JSON]]) -> None:
+        async def node(state: State) -> JSON:
+            with observe(name):
+                update = await fn(state)
+                record_node(name, update)
+                return update
+
+        graph.add_node(name, node)
+
+    # Keep synchronous nodes on LangGraph's executor.
+    def add_sync(name: str, fn: Callable[[State], JSON]) -> None:
+        def node(state: State) -> JSON:
+            with observe(name):
+                update = fn(state)
+                record_node(name, update)
+                return update
+
+        graph.add_node(name, node)
+
+    add("authenticate", authenticate)
+    add("load_context", load_context)
+    add("lookup", lookup)
+    add("quota", quota)
+    add("extract", extract)
+    add_sync("validate", validate)
+    add("retry_validation", retry_validation)
+    add("persist", persist)
+    add_sync("emit_result", emit)
     for source, target in [
         (START, "authenticate"),
         ("authenticate", "load_context"),
@@ -851,7 +873,7 @@ async def invoke(
     if deps.router_mode == "off":
         graph.add_edge("quota", "extract")
     else:
-        graph.add_node("route", route)
+        add("route", route)
         graph.add_edge("quota", "route")
         graph.add_conditional_edges(
             "route",
@@ -864,7 +886,7 @@ async def invoke(
             ),
         )
     if deps.router_mode == "on":
-        graph.add_node("resume", resume)
+        add_sync("resume", resume)
         graph.add_conditional_edges(
             "resume", lambda state: "persist" if state.get("validation") else "quota"
         )

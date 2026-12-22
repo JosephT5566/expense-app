@@ -29,6 +29,7 @@ from .images import (
     parse_read_url_request,
     parse_upload_request,
 )
+from .tracing import correlate, observe, record_result
 
 CONVERSATION_TTL = timedelta(hours=24)
 CONVERSATION_CLOCK_SKEW = timedelta(minutes=5)
@@ -213,7 +214,7 @@ async def handle(request: Request, deps: Dependencies) -> Response:
             headers={
                 **cors,
                 "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-                "Access-Control-Allow-Headers": "Authorization, Content-Type",
+                "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Semantic-Conversation, X-Semantic-Source",
             },
         )
     path = request.url.path
@@ -290,15 +291,20 @@ async def handle(request: Request, deps: Dependencies) -> Response:
                     raise SemanticError(400, "invalid_request") from None
                 adapter = deps.create_adapter(bearer[1])
                 active_node = "authenticate"
-                user = await adapter.authenticate()
+                with observe("authenticate"):
+                    user = await adapter.authenticate()
+                    correlate(user, identifier, "status")
                 active_node = "load_context"
-                await adapter.load_context(user)
+                with observe("load_context"):
+                    await adapter.load_context(user)
                 active_node = "lookup"
-                saved = await (
-                    adapter.lookup_completed_v3(identifier)
-                    if json_v3
-                    else adapter.lookup_completed(identifier)
-                )
+                with observe("lookup"):
+                    saved = await (
+                        adapter.lookup_completed_v3(identifier)
+                        if json_v3
+                        else adapter.lookup_completed(identifier)
+                    )
+                    record_result("completed" if saved else "not_found")
                 return JSONResponse(
                     {"status": "completed", "requestId": identifier, **saved}
                     if saved
