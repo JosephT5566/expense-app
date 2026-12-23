@@ -167,7 +167,7 @@
 			chat.draftAnalysis = chat.analysis;
 			chat.conversation.push({
 				role: 'assistant',
-				text: '',
+				text: result.reply ?? '',
 				drafts: true,
 				requestId: result.requestId
 			});
@@ -852,7 +852,7 @@
 	}
 
 	async function accept(
-		result: { expenses: ExpenseRow[]; replayed: boolean },
+		result: { expenses: ExpenseRow[]; replayed: boolean; reply?: string },
 		version: number,
 		owner: string
 	) {
@@ -871,7 +871,7 @@
 		chat.failedAttempt = null;
 		chat.retainedCommit = null;
 		chat.focusedId = null;
-		chat.message = note;
+		chat.message = [note, result.reply].filter(Boolean).join('\n');
 		if (
 			chat.attempt?.images ||
 			chat.attempt?.action === 'commit' ||
@@ -1055,6 +1055,7 @@
 			});
 			return;
 		}
+		const showReply = chat.prepareReply();
 		chat.attempt = { ...request, accountId: owner };
 		if (action === 'commit') {
 			chat.retainedCommit = chat.attempt;
@@ -1124,13 +1125,17 @@
 					return;
 				}
 			}
-			if (result.status === 'drafts') {
+			if (result.status === 'reply') {
+				showReply(result.reply);
+			} else if (result.status === 'drafts') {
 				const responseAnalysis = chat.analysis;
 				receiveDrafts(result);
 				if (action === 'revise') {
 					chat.conversation.push({
 						role: 'assistant',
-						text: responseAnalysis ? '' : '已更新草稿。',
+						text: [responseAnalysis ? '' : '已更新草稿。', result.reply]
+							.filter(Boolean)
+							.join('\n'),
 						analysis: responseAnalysis
 					});
 				}
@@ -1159,7 +1164,9 @@
 				chat.conversation.push({
 					role: 'assistant',
 					text: [
-						...(result.status === 'needs_input' ? [result.question] : []),
+						...(result.status === 'needs_input'
+							? [result.question, ...(result.reply ? [result.reply] : [])]
+							: []),
 						...result.issues.map(generalIssueText)
 					].join('、'),
 					analysis: chat.analysis,
@@ -1292,6 +1299,7 @@
 		const hadUncertainty = !!retryId;
 		const submittedText = chat.text || chat.attempt?.text || '';
 		const owner = $user.id;
+		const showReply = chat.prepareReply();
 		const outgoingText = hadUncertainty
 			? '重試同一請求'
 			: chat.phase === 'needs_input'
@@ -1404,7 +1412,7 @@
 				role: 'assistant',
 				text:
 					chat.phase === 'needs_input'
-						? chat.question
+						? [chat.question, chat.clarification?.reply].filter(Boolean).join('\n')
 						: chat.message || '先前請求結果待確認。',
 				...(chat.phase === 'needs_input'
 					? {
@@ -1530,7 +1538,9 @@
 				} else {
 					clearPending(owner);
 					chat.focusedId = null;
-					if (result.status === 'needs_input') {
+					if (result.status === 'reply') {
+						showReply(result.reply);
+					} else if (result.status === 'needs_input') {
 						chat.question = result.question;
 						chat.clarification = result;
 						chat.selectedOption = '';
@@ -1743,6 +1753,7 @@
 						</p>
 						<p class="whitespace-pre-wrap break-words">{chat.draftAnalysis}</p>{/if}
 					<p class:text-destructive={chat.draftRejected}>{chat.draftHeading}</p>
+					{#if entry.text}<p class="whitespace-pre-wrap break-words">{entry.text}</p>{/if}
 					{#if chat.draftRejected}<p class="text-destructive">
 							{chat.draftAnalysis}
 						</p>{/if}
@@ -1857,6 +1868,9 @@
 					{/if}
 					{#if chat.phase === 'needs_input'}
 						<p role="status" class="whitespace-pre-wrap font-medium">{chat.question}</p>
+						{#if chat.clarification?.reply}<p class="whitespace-pre-wrap break-words">
+								{chat.clarification.reply}
+							</p>{/if}
 						{#if chat.optionQuestion && chat.clarification?.options}
 							{#if chat.clarification.options.length > 4}
 								<Select.Root

@@ -937,3 +937,71 @@ it('serializes delayed feedback and retains draft signals and the latest queued 
 	});
 	expect(send.mock.calls[2][1]).toMatchObject({ rating: 'down' });
 });
+
+it('persists a plain assistant reply and returns to input', () => {
+	const showReply = chat.prepareReply();
+	chat.attempt = { ...saved().payload!, accountId: first.id };
+	chat.phase = 'processing';
+	chat.analysis = '分析中';
+	showReply('<b>可以</b>');
+	chat.flush();
+	expect(chat.attempt).toBeNull();
+	expect(chat.analysis).toBe('');
+	expect(loadConversation(first.id, Date.now(), storage)).toMatchObject({
+		phase: 'input',
+		conversation: [{ role: 'assistant', text: '<b>可以</b>' }]
+	});
+	const raw = storage.getItem(conversationKey(first.id))!;
+	user.set(null);
+	storage.setItem(conversationKey(first.id), raw);
+	user.set(first);
+	expect(chat.conversation).toEqual([{ role: 'assistant', text: '<b>可以</b>' }]);
+	expect(chat.attempt).toBeNull();
+	expect(chat.canCompose).toBe(true);
+});
+
+it('rolls back only the provisional clarification answer across reload', () => {
+	const history = [{ question: '金額？', answer: '100元' }];
+	const clarification = {
+		status: 'needs_input' as const,
+		requestId,
+		question: '日期？',
+		issues: [{ field: 'date' as const, code: 'missing' as const }],
+		reply: '可輸入完整日期。',
+		resumeToken: 'v1.test.A_-0.sig',
+		allowFreeText: true,
+		options: []
+	};
+	chat.phase = 'needs_input';
+	chat.clarification = clarification;
+	chat.question = clarification.question;
+	chat.history = history;
+	chat.attempt = {
+		action: 'analyze',
+		requestId,
+		text: '午餐100',
+		referenceDate: '2026-10-01',
+		history,
+		accountId: first.id
+	};
+	const showReply = chat.prepareReply();
+	chat.history = [...history, { question: '日期？', answer: '可以改嗎？' }];
+	chat.attempt = { ...chat.attempt, history: chat.history };
+	delete chat.clarification.resumeToken;
+	chat.conversation.push(
+		{ role: 'assistant', text: '日期？', answer: '可以改嗎？' },
+		{ role: 'user', text: '可以改嗎？' }
+	);
+	showReply('可以。');
+	chat.flush();
+	expect(loadConversation(first.id, Date.now(), storage)).toMatchObject({
+		phase: 'needs_input',
+		history,
+		clarification: { ...clarification, resumeToken: 'v1.test.A_-0.sig' },
+		payload: { history, referenceDate: '2026-10-01' },
+		conversation: [
+			{ role: 'user', text: '可以改嗎？' },
+			{ role: 'assistant', text: '可以。' }
+		]
+	});
+});

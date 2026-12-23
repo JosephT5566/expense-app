@@ -237,6 +237,39 @@ async function queueFeedback(target: string, feedback: Feedback) {
 }
 
 export const chat = {
+	// A free-text submission is provisional until the service classifies it.
+	prepareReply() {
+		const previousPhase = phase;
+		const previousAttempt = attempt;
+		const previousPayload = lastPayload;
+		const previousHistory = history;
+		const previousClarification = clarification && { ...clarification };
+		const previousRevised = revised;
+		const previousAnalysis = analysis;
+		const previousCorrection = analysisCorrection;
+		const questionIndex = conversation.length;
+		return (reply: string) => {
+			if (previousPhase === 'needs_input' || previousPhase === 'drafts') {
+				attempt = previousAttempt;
+				lastPayload = previousPayload;
+				lastRequestId = previousPayload?.requestId ?? null;
+				history = previousHistory;
+				clarification = previousClarification;
+				revised = previousRevised;
+				phase = previousPhase;
+				if (previousPhase === 'needs_input') {
+					// Remove the provisional answered card, keeping the user's message.
+					conversation.splice(questionIndex, 1);
+				}
+			} else {
+				attempt = null;
+				phase = 'input';
+			}
+			analysis = previousPhase === 'needs_input' ? previousAnalysis : '';
+			analysisCorrection = previousPhase === 'needs_input' ? previousCorrection : '';
+			conversation.push({ role: 'assistant', text: reply });
+		};
+	},
 	completionFeedback,
 	get directFeedback() {
 		return directFeedback;
@@ -943,7 +976,8 @@ function restoreConversation(owner: string, id?: string | PersistedConversation)
 		return;
 	}
 	// A stored completion flag is a hint to query, never authority to mark completion.
-	if (saved.payload) {
+	// Input retains the last payload for persistence, but has no active submission.
+	if (saved.payload && (saved.phase !== 'input' || saved.completed)) {
 		attempt = { ...saved.payload, accountId: owner };
 		attempts.set(saved.payload.requestId, attempt);
 	}

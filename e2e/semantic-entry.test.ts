@@ -5307,3 +5307,123 @@ for (const viewport of [
 		});
 	}
 }
+
+const guidance = (requestId: string) => ({
+	status: 'reply',
+	requestId,
+	reply: '可使用 <b>草稿</b> 編輯。',
+	metadata: created(requestId).metadata
+});
+
+for (const image of [false, true]) {
+	test(`guidance from ${image ? 'image and text' : 'text'} stays plain and survives reload`, async ({
+		page
+	}) => {
+		const state = await setup(page, async (route, body) =>
+			route.fulfill({ json: guidance(body!.requestId) })
+		);
+		if (image) {
+			await mockUploads(page);
+			await attach(page);
+		}
+		await page.getByLabel('記帳內容').fill('可以怎麼修改？');
+		await submit(page);
+		const bubble = page.getByLabel('助手訊息').filter({ hasText: guidance('').reply });
+		await expect(bubble).toBeVisible();
+		expect(state.posts[0].text).toBe('可以怎麼修改？');
+		expect(!!state.posts[0].images).toBe(image);
+		await page.reload();
+		await expect(bubble).toBeVisible();
+		await expect(page.getByLabel('記帳內容')).toBeEditable();
+		expect(state.posts).toHaveLength(1);
+	});
+}
+
+test('guidance preserves the clarification token and options without spending a turn', async ({
+	page
+}) => {
+	const question = '這筆支出屬於哪個既有分類？';
+	const questionId = '11111111-1111-4111-8111-111111111111';
+	const resumeToken = 'v1.test.A_-0.sig';
+	const state = await setup(page, async (route, body) => {
+		const id = body!.requestId;
+		await route.fulfill({
+			json: !body!.history
+				? {
+						status: 'needs_input',
+						requestId: id,
+						question,
+						questionId,
+						resumeToken,
+						purpose: 'category',
+						allowFreeText: true,
+						options: [
+							{ id: '0', label: '餐飲' },
+							{ id: '1', label: '交通' }
+						],
+						issues: [{ field: 'categoryId', code: 'missing' }],
+						reply: '可直接選分類。'
+					}
+				: body!.history[0].optionId
+					? { ...created(id), reply: '可以回首頁查看。' }
+					: guidance(id)
+		});
+	});
+	await submit(page);
+	await expect(page.getByText('可直接選分類。')).toBeVisible();
+	for (let i = 1; i <= 3; i++) {
+		await page.getByRole('textbox', { name: '補充資訊', exact: true }).fill('怎麼選？');
+		await page.getByRole('button', { name: '送出補充', exact: true }).click();
+		await expect(
+			page.getByLabel('助手訊息').filter({ hasText: guidance('').reply })
+		).toHaveCount(i);
+		await expect(page.getByText(question, { exact: true })).toHaveCount(1);
+	}
+	await page.reload();
+	await expect(page.getByText('怎麼選？', { exact: true })).toHaveCount(3);
+	await page.getByRole('radio', { name: '餐飲', exact: true }).check();
+	await page.getByRole('button', { name: '確認', exact: true }).click();
+	await expect(page.getByText('可以回首頁查看。')).toBeVisible();
+	expect(state.posts[4]).toEqual({
+		...state.posts[0],
+		resumeToken,
+		history: [{ question, questionId, answer: '餐飲', optionId: '0' }]
+	});
+});
+
+test('draft guidance keeps manual exclusions and original feedback source after reload', async ({
+	page
+}) => {
+	const headers: Record<string, string>[] = [];
+	const state = await setup(page, async (route, body) => {
+		headers.push(route.request().headers());
+		const id = body!.requestId;
+		await route.fulfill({
+			json:
+				body!.action === 'commit'
+					? created(id)
+					: body!.action === 'revise'
+						? guidance(id)
+						: {
+								...draftResponse(id, [1, 2, 3].map(makeDraft)),
+								reply: '可繼續補充草稿。'
+							}
+		});
+	});
+	await startDrafts(page);
+	await expect(page.getByText('可繼續補充草稿。')).toBeVisible();
+	await openDraftEditor(page);
+	await draftCards(page).first().getByRole('button', { name: '排除', exact: true }).click();
+	await page.keyboard.press('Escape');
+	await page.getByLabel('補充草稿').fill('可以再修改嗎？');
+	await page.getByRole('button', { name: '送出補充', exact: true }).click();
+	await expect(page.getByText(guidance('').reply)).toBeVisible();
+	await page.reload();
+	await expect(draftBlock(page).getByRole('listitem')).toHaveCount(2);
+	const [record]: PersistedConversation[] = JSON.parse((await savedConversation(page))!);
+	expect(record.session?.items.map((item) => item.baseline)).toEqual([1, 2, 3].map(makeDraft));
+	await commitDrafts(page, 2).click();
+	await expect.poll(() => headers.length).toBe(3);
+	expect(headers[2]['x-semantic-source']).toBe(state.posts[0].requestId);
+	expect(state.posts[2].drafts).toEqual(state.posts[1].drafts);
+});
