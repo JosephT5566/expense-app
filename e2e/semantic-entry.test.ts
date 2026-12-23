@@ -106,6 +106,7 @@ async function setup(
 	);
 	let rows = initialRows;
 	let writes = 0;
+	const feedback: { url: string; body: unknown }[] = [];
 	const posts: SemanticRequestV3[] = [];
 	await page.route(`${env.PUBLIC_SUPABASE_URL}/**`, async (route) => {
 		const path = new URL(route.request().url()).pathname;
@@ -157,6 +158,12 @@ async function setup(
 	});
 	await page.route(`${endpoint}/**`, async (route) => {
 		expect(route.request().headers().authorization).toBe('Bearer synthetic-jwt');
+		if (route.request().url().endsWith('/feedback')) {
+			expect(route.request().method()).toBe('POST');
+			expect(route.request().headers()['content-type']).toBe('application/json');
+			feedback.push({ url: route.request().url(), body: route.request().postDataJSON() });
+			return route.fulfill({ status: 503 });
+		}
 		if (new URL(route.request().url()).pathname.endsWith('/uploads/urls')) {
 			expect(route.request().headers().accept).toBe('application/json');
 			const body = route.request().postDataJSON();
@@ -190,6 +197,7 @@ async function setup(
 		await page.getByLabel('記帳內容', { exact: true }).fill('午餐100');
 	}
 	return {
+		feedback,
 		posts,
 		setRows: (next: (typeof row)[]) => {
 			rows = next;
@@ -2408,6 +2416,14 @@ test('Taipei date edit commits the exact calendar day and excluded editors omit 
 		.click();
 	await commitDrafts(page, 1).click();
 	await expect.poll(() => state.posts.filter((post) => post.action === 'commit').length).toBe(1);
+	await expect
+		.poll(() => state.feedback)
+		.toEqual([
+			{
+				url: endpoint + '/semantic-entry/' + state.posts[0].requestId + '/feedback',
+				body: { drafts: [{ draftIndex: 0, edited: true, editedFields: ['date'] }] }
+			}
+		]);
 	expect(state.posts.find((post) => post.action === 'commit')!.drafts![0].date).toEqual({
 		value: '2026-09-29',
 		state: 'recognized',
@@ -2827,6 +2843,7 @@ for (const kind of ['text', 'image', 'commit'] as const) {
 					'snippet',
 					'imageCount',
 					'draftCount',
+					'changes',
 					'expiredAt'
 				].includes(key)
 			)
@@ -2846,6 +2863,7 @@ for (const kind of ['text', 'image', 'commit'] as const) {
 		}
 		if (kind === 'commit') {
 			expect(item.draftCount).toBe(3);
+			expect(item.changes).toEqual([[], [], []]);
 			expect(item.imageCount).toBeUndefined();
 		}
 		await expect.poll(() => s.posts.length).toBeGreaterThan(kind === 'commit' ? 1 : 0);
@@ -5165,3 +5183,124 @@ test('conversation history fits a narrow screen and keeps all status icons offli
 	await close.click();
 	await expect(opener).toBeFocused();
 });
+
+for (const viewport of [
+	{ width: 390, height: 844 },
+	{ width: 1440, height: 900 }
+]) {
+	for (const path of ['direct', 'draft'] as const) {
+		test(`Option 3 feedback ${path} at ${viewport.width}px`, async ({ page }, testInfo) => {
+			await page.setViewportSize(viewport);
+			const s = await setup(page, async (route, body) => {
+				if (!body) {
+					return route.fulfill({
+						json: {
+							status: 'completed',
+							requestId: route.request().url().split('/').at(-1),
+							expenses: path === 'direct' ? [row] : batchRows,
+							replayed: true
+						}
+					});
+				}
+				if (path === 'direct') {
+					return route.fulfill({ json: created(body.requestId) });
+				}
+				if (body.action === 'commit') {
+					return route.fulfill({
+						json: { ...created(body.requestId), expenses: batchRows }
+					});
+				}
+				const drafts = [1, 2, 3].map(makeDraft);
+				if (body.action === 'revise') {
+					drafts[0].note.value = '午餐';
+				}
+				await route.fulfill({ json: draftResponse(body.requestId, drafts) });
+			});
+			const up = page.getByRole('button', { name: '讚，這次 AI 記帳結果正確', exact: true });
+			const down = page.getByRole('button', {
+				name: '倒讚，這次 AI 記帳結果有誤',
+				exact: true
+			});
+			const another = page.getByRole('button', { name: '新增另一筆', exact: true });
+			if (path === 'direct') {
+				await submit(page);
+				await expect(another).toBeVisible();
+			} else {
+				await startDrafts(page);
+				await expect(up).toHaveCount(0);
+				await page.getByLabel('補充草稿').fill('第一筆是午餐');
+				await page.getByRole('button', { name: '送出補充', exact: true }).click();
+				await expect(draftBlock(page)).toContainText('午餐');
+				await commitDrafts(page).click();
+				await expect(createdSummary(page)).toBeVisible();
+			}
+			await expect(up).toHaveAttribute('aria-pressed', 'false');
+			await expect(down).toHaveAttribute('aria-pressed', 'false');
+			const url =
+				endpoint +
+				'/semantic-entry/' +
+				s.posts[path === 'direct' ? 0 : 1].requestId +
+				'/feedback';
+			const metadata = path === 'direct' ? { path, input: 'text' } : { path, draftCount: 3 };
+			const edits =
+				path === 'direct'
+					? []
+					: [
+							{
+								url,
+								body: {
+									drafts: [0, 1, 2].map((draftIndex) => ({
+										draftIndex,
+										edited: false,
+										editedFields: []
+									}))
+								}
+							}
+						];
+			await expect.poll(() => s.feedback).toEqual(edits);
+			await up.click();
+			await expect(up).toHaveAttribute('aria-pressed', 'true');
+			await expect(page.getByText('已收到回饋', { exact: true })).toBeVisible();
+			await expect
+				.poll(() => s.feedback)
+				.toEqual([...edits, { url, body: { rating: 'up', ...metadata } }]);
+			await up.click();
+			await expect(up).toHaveAttribute('aria-pressed', 'true');
+			await down.click();
+			await expect(down).toHaveAttribute('aria-pressed', 'true');
+			await expect(up).toHaveAttribute('aria-pressed', 'false');
+			await expect
+				.poll(() => s.feedback)
+				.toEqual([
+					...edits,
+					{ url, body: { rating: 'up', ...metadata } },
+					{ url, body: { rating: 'down', ...metadata } }
+				]);
+			for (const button of [up, down]) {
+				await expect(button).toBeInViewport({ ratio: 1 });
+				const box = (await button.boundingBox())!;
+				expect(box.width).toBeGreaterThanOrEqual(44);
+				expect(box.height).toBeGreaterThanOrEqual(44);
+			}
+			const left = (await up.boundingBox())!,
+				right = (await down.boundingBox())!;
+			expect(left.x + left.width).toBeLessThanOrEqual(right.x);
+			if (path === 'direct') {
+				const action = (await another.boundingBox())!;
+				expect(action.x + action.width).toBeLessThanOrEqual(left.x);
+				expect(
+					Math.abs(action.y + action.height / 2 - left.y - left.height / 2)
+				).toBeLessThan(2);
+			} else {
+				const summary = (await createdSummary(page).boundingBox())!;
+				expect(left.y).toBeGreaterThanOrEqual(summary.y + summary.height);
+				expect(Math.abs(right.x + right.width - summary.x - summary.width)).toBeLessThan(2);
+			}
+			await page.screenshot({ path: testInfo.outputPath('rated.png') });
+			await page.reload();
+			await expect(createdSummary(page)).toBeVisible();
+			await expect(down).toHaveAttribute('aria-pressed', 'true');
+			await expect(page.getByText('已收到回饋', { exact: true })).toBeVisible();
+		});
+	}
+}

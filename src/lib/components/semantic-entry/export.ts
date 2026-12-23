@@ -174,6 +174,9 @@ export function buildConversationExport(record: PersistedConversation, input: Ex
 							v !== undefined &&
 							![
 								'confidence',
+								'baseline',
+								'feedbackRating',
+								'feedbackTargetRequestId',
 								'updated',
 								'imagePaths',
 								'images',

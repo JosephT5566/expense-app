@@ -7,6 +7,7 @@ import type {
 } from '@jopie/semantic-entry-contract';
 
 export interface DraftItem {
+	baseline?: Draft;
 	id: string;
 	draft: Draft;
 	hidden: boolean;
@@ -147,6 +148,7 @@ export const isComplete = (draft: Draft) => draft.issues.length === 0;
 export function fromServerDrafts(drafts: Draft[]): DraftSession {
 	const items: DraftItem[] = drafts.map((draft) => ({
 		id: draft.draftId,
+		baseline: structuredClone(draft),
 		draft,
 		hidden: false,
 		edited: false
@@ -319,4 +321,60 @@ export function draftSummary(drafts: Draft[]): string {
 	return incomplete.length
 		? `第 ${incomplete.join('、')} 筆需要補齊。`
 		: `${drafts.length} 筆都完整，合計 NT$ ${formatAmount(drafts.reduce((sum, draft) => sum + (draft.amount.value ?? 0), 0))}。`;
+}
+
+// Keep original indices even when filtering or merging changes the submitted order.
+export const feedbackFields = Object.keys(labels) as DraftFieldName[];
+const emailKey = (email: string) => email.trim().toLowerCase();
+function comparable(draft: ClientDraft, field: DraftFieldName) {
+	switch (field) {
+		case 'payerEmail':
+			return emailKey(draft.payerEmail.value ?? '');
+		case 'splitMemberEmails':
+			return JSON.stringify(draft.splitMemberEmails.value?.map(emailKey).sort());
+		case 'shares': {
+			// The editor materializes implicit equal shares even when only the date was edited.
+			const members = draft.splitMemberEmails.value?.map(emailKey).sort() ?? [];
+			const amount = draft.amount.value;
+			if (!draft.shares) {
+				return null;
+			}
+			const shares = Object.fromEntries(
+				Object.entries(draft.shares).map(([email, value]) => [emailKey(email), value])
+			);
+			if (
+				amount !== null &&
+				members.length === Object.keys(shares).length &&
+				members.every(
+					(email, index) =>
+						shares[email] ===
+						Math.floor(amount / members.length) +
+							(index === 0 ? amount % members.length : 0)
+				)
+			) {
+				return null;
+			}
+			return JSON.stringify(Object.entries(shares).sort());
+		}
+		default:
+			return draft[field].value;
+	}
+}
+export function draftChanges(session: DraftSession, submitted: ClientDraft[]) {
+	return session.items.slice(0, 20).map(({ id, baseline, hidden }) => {
+		const final = submitted.find((d) => d.draftId === id);
+		if (!baseline || hidden || !final) {
+			return null;
+		}
+		// A local merge synthesizes totals and has no single AI counterpart.
+		if (
+			final.mergedFrom?.length &&
+			JSON.stringify(final.mergedFrom) !== JSON.stringify(baseline.mergedFrom)
+		) {
+			return [];
+		}
+		return feedbackFields.filter(
+			(field) => comparable(final, field) !== comparable(baseline, field)
+		);
+	});
 }

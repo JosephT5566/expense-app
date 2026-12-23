@@ -6,11 +6,12 @@ import {
 	loadConversation,
 	saveConversation,
 	removeConversation,
+	type FeedbackState,
 	type ConversationPhase,
 	type ConversationTurn,
 	type PersistedConversation
 } from './persisted';
-import { getSemanticEntryStatus } from '$lib/data/semantic-entry.fetcher';
+import { getSemanticEntryStatus, sendFeedback } from '$lib/data/semantic-entry.fetcher';
 import * as pending from './pending';
 import { forceRefetchMonthlyExpenses } from '$lib/data/expenses.fetcher';
 import { getTaiwanMonthKey } from '$lib/utils/dates';
@@ -20,7 +21,7 @@ import { fromStore } from 'svelte/store';
 import { user } from '$lib/stores/session.store';
 import { expenseOptions } from '$lib/stores/categories.store';
 import { allowedUsers } from '$lib/stores/appSetting.store';
-import { effectiveDrafts, isComplete, type DraftSession } from './drafts';
+import { draftChanges, effectiveDrafts, isComplete, type DraftSession } from './drafts';
 import { toISODateOnly } from '$lib/utils/dates';
 import type { ExpenseRow } from '$lib/types/expense';
 import type { PendingItem } from './pending';
@@ -88,6 +89,7 @@ const lookingUp = new SvelteMap<string, 'query' | 'delete' | 'auto'>();
 const lookupErrors = new SvelteMap<string, string>();
 let lookupControllers: AbortController[] = [];
 let lookupEpoch = 0;
+let directFeedback = $state<FeedbackState>({});
 let savedExpense = $state<ExpenseRow | null>(null);
 const processing = $derived(phase === 'processing' || phase === 'persisting');
 let issues = $state<IssueV3[]>([]);
@@ -170,7 +172,64 @@ function traceContext(requestId?: string) {
 	};
 }
 
+function completionFeedback(id: string): FeedbackState {
+	const previous = conversation.find((turn) => turn.expenses && turn.requestId === id);
+	if (previous?.feedbackTargetRequestId) {
+		return {
+			feedbackTargetRequestId: previous.feedbackTargetRequestId,
+			feedbackRating: previous.feedbackRating ?? null
+		};
+	}
+	const item = pendingItems.find((item) => item.requestId === id);
+	const payload = lastPayload?.requestId === id ? lastPayload : undefined;
+	const kind = item?.kind ?? payload?.action;
+	if (kind === 'analyze') {
+		return { feedbackTargetRequestId: id, feedbackRating: null };
+	}
+	if (kind !== 'commit') {
+		return {};
+	}
+	const target =
+		item?.sourceRequestId ?? (payload && conversation.find((turn) => turn.drafts)?.requestId);
+	if (!target || target === id) {
+		return {};
+	}
+	// A tray retry may outlive its draft session. Prefer the value-free comparison saved at submission.
+	const changes =
+		item?.changes ??
+		(session && payload?.drafts ? draftChanges(session, payload.drafts) : undefined);
+	const drafts = changes?.flatMap((editedFields, draftIndex) =>
+		editedFields ? [{ draftIndex, edited: editedFields.length > 0, editedFields }] : []
+	);
+	if (drafts?.length) {
+		void sendFeedback(target, { drafts });
+	}
+	return { feedbackTargetRequestId: target, feedbackRating: null };
+}
+
 export const chat = {
+	completionFeedback,
+	get directFeedback() {
+		return directFeedback;
+	},
+	rate(state: FeedbackState, requestId: string | undefined, rating: 'up' | 'down') {
+		const target = state.feedbackTargetRequestId;
+		if (!target || state.feedbackRating === rating) {
+			return;
+		}
+		state.feedbackRating = rating;
+		const payload = lastPayload?.requestId === requestId ? lastPayload : null;
+		void sendFeedback(target, {
+			rating,
+			path: target === requestId ? 'direct' : 'draft',
+			...(payload?.action === 'analyze'
+				? { input: payload.images?.length ? 'image' : 'text' }
+				: {}),
+			...(payload?.action === 'commit' && payload.drafts
+				? { draftCount: payload.drafts.length }
+				: {})
+		});
+	},
 	traceContext,
 	get readOnly() {
 		return readOnly;
@@ -445,6 +504,10 @@ export const chat = {
 	},
 	set savedExpense(value: typeof savedExpense) {
 		savedExpense = value;
+		directFeedback =
+			value && lastRequestId
+				? { feedbackTargetRequestId: lastRequestId, feedbackRating: null }
+				: {};
 	},
 	get processing() {
 		return processing;
@@ -623,6 +686,7 @@ function resetConversation(next: string | undefined, removePrevious: boolean) {
 	retainedCommit = null;
 	seenPersisting = false;
 	recovering = false;
+	directFeedback = {};
 	savedExpense = null;
 	issues = [];
 	message = '';
@@ -730,6 +794,7 @@ function snapshotConversation(): PersistedConversation | null {
 							analysis,
 							...(analysisCorrection ? { analysisCorrection } : {}),
 							requestId: lastRequestId ?? undefined,
+							...directFeedback,
 							expenses: [savedExpense]
 						}
 					]
@@ -857,6 +922,11 @@ function restoreConversation(owner: string, id?: string | PersistedConversation)
 		saved.completed ||
 		['processing', 'persisting', 'uncertain', 'created'].includes(saved.phase)
 	) {
+		try {
+			pendingItems = pending.load(owner, now);
+		} catch {
+			/* Conversation can still recover independently. */
+		}
 		focusedId = saved.requestId;
 		phase = 'uncertain';
 		void lookupRestored();
@@ -886,6 +956,7 @@ async function lookupRestored() {
 			selectedImages.forEach((image) => URL.revokeObjectURL(image.url));
 			selectedImages = [];
 			phase = 'created';
+			const feedback = completionFeedback(id);
 			session = null;
 			clarification = null;
 			conversation = conversation.filter(
@@ -897,9 +968,11 @@ async function lookupRestored() {
 				analysis,
 				...(analysisCorrection ? { analysisCorrection } : {}),
 				requestId: id,
+				...feedback,
 				expenses: result.expenses
 			});
 			message = '';
+			directFeedback = {};
 			savedExpense = null;
 			attempt = null;
 			focusedId = null;

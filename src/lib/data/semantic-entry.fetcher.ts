@@ -20,6 +20,7 @@ import {
 	type ReadImageTarget,
 	type UploadRequest,
 	type UploadTarget,
+	type DraftFieldName,
 	type ExpenseRow,
 	type SemanticRequestV3,
 	type SemanticResponseV3
@@ -48,10 +49,29 @@ function traceHeaders(trace?: TraceContext): Record<string, string> {
 	};
 }
 
+type Feedback =
+	| {
+			rating: 'up' | 'down';
+			path: 'direct' | 'draft';
+			input?: 'text' | 'image';
+			draftCount?: number;
+	  }
+	| { drafts: { draftIndex: number; edited: boolean; editedFields: DraftFieldName[] }[] };
+export async function sendFeedback(id: string, feedback: Feedback) {
+	if (!traceUuid.test(id)) {
+		return;
+	}
+	try {
+		await call('/' + id + '/feedback', 'POST', feedback);
+	} catch {
+		// Best effort only. Never change the bookkeeping outcome.
+	}
+}
+
 async function call(
 	path: string,
 	method: 'GET' | 'POST',
-	body?: SemanticRequestV3 | UploadRequest | { paths: string[] },
+	body?: Feedback | SemanticRequestV3 | UploadRequest | { paths: string[] },
 	signal?: AbortSignal,
 	trace?: TraceContext,
 	onPersisting?: () => void,
@@ -91,9 +111,10 @@ async function call(
 				...(body
 					? {
 							'Content-Type': 'application/json',
-							Accept: path.startsWith('/uploads')
-								? 'application/json'
-								: 'text/event-stream; semantic-version=3'
+							Accept:
+								path.startsWith('/uploads') || path.endsWith('/feedback')
+									? 'application/json'
+									: 'text/event-stream; semantic-version=3'
 						}
 					: { Accept: 'application/json; semantic-version=3' })
 			},
@@ -109,6 +130,9 @@ async function call(
 				)
 			])
 		});
+		if (path.endsWith('/feedback')) {
+			return;
+		}
 		if (
 			body &&
 			'requestId' in body &&

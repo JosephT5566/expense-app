@@ -167,6 +167,12 @@ it('round trips editable drafts, merged groups, and recognized/null/missing dist
 	const s = storage();
 	saveConversation(id, r, s);
 	expect(loadConversation(id, now, s)).toEqual({ ...r, revision: 1 });
+	const baseline = { ...draft, amount: { ...draft.amount, value: 100 } };
+	const current = {
+		...r,
+		session: { ...r.session, items: [{ ...r.session.items[0], baseline }] }
+	};
+	expect(parseConversation(current, now)?.session?.items[0].baseline).toEqual(baseline);
 });
 
 it.each(['processing', 'persisting', 'uncertain', 'error'] as const)(
