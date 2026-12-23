@@ -11,8 +11,8 @@
 </script>
 
 {#if feedback.feedbackTargetRequestId}
-	<div class="flex items-center justify-end">
-		<span role="status" class="whitespace-nowrap text-xs text-muted-foreground"
+	<div class="flex items-center justify-end gap-0.5">
+		<span role="status" class="mr-1 whitespace-nowrap text-xs text-muted-foreground"
 			>{feedback.feedbackRating ? '已收到回饋' : ''}</span
 		>
 		{#each choices as { rating, label, Icon } (rating)}
@@ -20,10 +20,10 @@
 				type="button"
 				aria-label={label}
 				aria-pressed={feedback.feedbackRating === rating}
-				class="flex size-11 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-muted aria-pressed:bg-primary/15 aria-pressed:text-primary"
+				class="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none aria-pressed:bg-primary/10 aria-pressed:text-primary aria-pressed:hover:bg-primary/15"
 				onclick={() => chat.rate(feedback, requestId, rating)}
 			>
-				<Icon class="size-5" aria-hidden="true" />
+				<Icon class="size-3.5" strokeWidth={1.75} aria-hidden="true" />
 			</button>
 		{/each}
 	</div>

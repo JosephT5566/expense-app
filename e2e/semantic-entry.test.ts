@@ -5279,8 +5279,11 @@ for (const viewport of [
 			for (const button of [up, down]) {
 				await expect(button).toBeInViewport({ ratio: 1 });
 				const box = (await button.boundingBox())!;
-				expect(box.width).toBeGreaterThanOrEqual(44);
-				expect(box.height).toBeGreaterThanOrEqual(44);
+				// Compact action-bar size, like mainstream AI chat message actions.
+				for (const side of [box.width, box.height]) {
+					expect(side).toBeGreaterThanOrEqual(28);
+					expect(side).toBeLessThanOrEqual(34);
+				}
 			}
 			const left = (await up.boundingBox())!,
 				right = (await down.boundingBox())!;
