@@ -6,7 +6,7 @@ import json
 import math
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -85,10 +85,32 @@ def mask_metadata(values: dict[str, Any]) -> dict[str, str]:
 
 @dataclass
 class Trace:
+    start_root: Callable[[str | None], Any] | None = None
     conversation: str | None = None
     source: str | None = None
     session: str | None = None
     tags: dict[str, str] = field(default_factory=dict)
+
+
+def correlation_key(
+    secret: str, domain: str, user_id: str, identifier: str, *parts: str | int
+) -> str:
+    if (
+        not user_id
+        or len(identifier) != 36
+        or str(UUID(identifier)) != identifier.lower()
+    ):
+        raise ValueError
+    data = json.dumps([domain, user_id, identifier.lower(), *parts]).encode()
+    return hmac.digest(secret.encode(), data, "sha256").hex()
+
+
+def trace_id(secret: str, user_id: str, identifier: str) -> str:
+    from langfuse import Langfuse
+
+    return Langfuse.create_trace_id(
+        seed=correlation_key(secret, "trace", user_id, identifier)
+    )
 
 
 def correlate(
@@ -101,25 +123,20 @@ def correlate(
     with suppress(Exception):
         trace.tags.update(mask_metadata({"action": action, "mode": mode}))
         secret = os.environ.get("SEMANTIC_TRACE_KEY")
-        if (
-            not secret
-            or not secret.strip()
-            or not trace.conversation
-            or not isinstance(user.get("id"), str)
-            or not user["id"]
-        ):
+        if not secret or not secret.strip() or not isinstance(user.get("id"), str):
             return
-
-        def key(domain: str, value: str) -> str:
-            if len(value) != 36 or str(UUID(value)) != value.lower():
-                raise ValueError
-            data = json.dumps([domain, user["id"], value.lower()]).encode()
-            return hmac.digest(secret.encode(), data, "sha256").hex()
-
-        session = key("session", trace.conversation)
-        tags = {"requestKey": key("request", identifier)}
+        uid = user["id"]
+        if trace.start_root:
+            root = trace.start_root(trace_id(secret, uid, identifier))
+            active.span = root.start_observation(name="authenticate", as_type="span")
+        if not trace.conversation:
+            return
+        session = correlation_key(secret, "session", uid, trace.conversation)
+        tags = {"requestKey": correlation_key(secret, "request", uid, identifier)}
         if trace.source is not None:
-            tags["sourceRequestKey"] = key("request", trace.source)
+            tags["sourceRequestKey"] = correlation_key(
+                secret, "request", uid, trace.source
+            )
         trace.session = session
         trace.tags.update(tags)
 
@@ -173,14 +190,34 @@ _current = ContextVar[Observation | None]("semantic_observation", default=None)
 
 @contextmanager
 def observe(
-    name: str, *, model: str | None = None, kind: str = "span", client: Any = None
+    name: str,
+    *,
+    model: str | None = None,
+    kind: str = "span",
+    client: Any = None,
+    defer_root: bool = False,
 ) -> Iterator[Observation]:
     parent = _current.get()
     source = client if client is not None else parent.span if parent else None
     item = Observation(
         trace=Trace() if client is not None else parent.trace if parent else None
     )
-    if source is not None and name in STEPS:
+    # Only the HTTP POST root waits for verified identity. The shared trace
+    # survives task context copies in StreamingResponse and the graph.
+    if defer_root and os.getenv("SEMANTIC_TRACE_KEY", "").strip() and item.trace:
+        trace = item.trace
+
+        def start_root(identifier: str | None) -> Any:
+            trace.start_root = None
+            item.span = client.start_observation(
+                name=name,
+                as_type="span",
+                **({"trace_context": {"trace_id": identifier}} if identifier else {}),
+            )
+            return item.span
+
+        trace.start_root = start_root
+    elif source is not None and name in STEPS:
         with suppress(Exception):
             if model is not None:
                 from .provider import MODEL
@@ -208,6 +245,12 @@ def observe(
         raise
     finally:
         _current.reset(token)
+        # Rejected requests have no verified identity. Keep random error traces.
+        if item.trace and item.trace.start_root:
+            with suppress(Exception):
+                root = item.trace.start_root(None)
+                if name == "authenticate":
+                    item.span = root.start_observation(name=name, as_type="span")
         if item.span is not None:
             with suppress(Exception):
                 tags = mask_metadata(item.trace.tags) if item.trace else {}
@@ -280,7 +323,9 @@ class TraceRequests:
         if client is None:
             return await self.app(scope, receive, send)
         with observe(
-            "semantic-status" if status else "semantic-entry", client=client
+            "semantic-status" if status else "semantic-entry",
+            client=client,
+            defer_root=not status,
         ) as root:
             if root.trace:
                 headers = Headers(raw=scope.get("headers", []))

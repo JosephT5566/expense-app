@@ -26,7 +26,11 @@ export type ConversationPhase =
 	| 'rejected'
 	| 'uncertain'
 	| 'error';
-export type ConversationTurn = {
+export type FeedbackState = {
+	feedbackTargetRequestId?: string;
+	feedbackRating?: 'up' | 'down' | null;
+};
+export type ConversationTurn = FeedbackState & {
 	role: 'user' | 'assistant';
 	requestId?: string;
 	text: string;
@@ -309,6 +313,7 @@ export function parseConversation(raw: unknown, now: number): PersistedConversat
 						return {
 							id,
 							draft: draft(i.draft),
+							...('baseline' in i ? { baseline: draft(i.baseline) } : {}),
 							hidden: bool(i.hidden),
 							edited: bool(i.edited),
 							...('groupId' in i ? { groupId: count(i.groupId) } : {})
@@ -354,6 +359,16 @@ export function parseConversation(raw: unknown, now: number): PersistedConversat
 				}
 				return {
 					...('requestId' in t ? { requestId: str(t.requestId) } : {}),
+					...(typeof t.feedbackTargetRequestId === 'string' &&
+					uuid.test(t.feedbackTargetRequestId)
+						? {
+								feedbackTargetRequestId: t.feedbackTargetRequestId,
+								feedbackRating:
+									t.feedbackRating === 'up' || t.feedbackRating === 'down'
+										? t.feedbackRating
+										: null
+							}
+						: {}),
 					role: t.role,
 					text: str(t.text),
 					...('analysis' in t ? { analysis: analysisText(t.analysis) } : {}),

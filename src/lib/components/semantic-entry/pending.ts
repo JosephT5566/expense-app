@@ -1,3 +1,6 @@
+import { MAX_DRAFTS } from '@jopie/semantic-entry-contract';
+import { feedbackFields } from './drafts';
+import type { DraftFieldName } from '@jopie/semantic-entry-contract';
 export const PENDING_EXPIRY_MS = 600_000;
 export const PENDING_LIMIT = 3;
 export const SNIPPET_LENGTH = 12;
@@ -12,6 +15,7 @@ export type PendingItem = {
 	snippet?: string;
 	imageCount?: number;
 	draftCount?: number;
+	changes?: (DraftFieldName[] | null)[];
 	expiredAt: number | null;
 };
 export type PendingStore = { v: 2; items: PendingItem[] };
@@ -54,6 +58,19 @@ function parseItem(raw: unknown): PendingItem | null {
 			: {}),
 		...(typeof raw.sourceRequestId === 'string' && uuid.test(raw.sourceRequestId)
 			? { sourceRequestId: raw.sourceRequestId }
+			: {}),
+		...(raw.kind === 'commit' &&
+		Array.isArray(raw.changes) &&
+		raw.changes.length <= MAX_DRAFTS &&
+		raw.changes.every(
+			(fields) =>
+				fields === null ||
+				(Array.isArray(fields) &&
+					fields.length <= feedbackFields.length &&
+					new Set(fields).size === fields.length &&
+					fields.every((field) => feedbackFields.includes(field)))
+		)
+			? { changes: raw.changes }
 			: {}),
 		submittedAt: finite(raw.submittedAt) ? raw.submittedAt : null,
 		kind: raw.kind,

@@ -15,11 +15,14 @@ const storage = vi.hoisted(() => {
 	vi.stubGlobal('window', new EventTarget());
 	return storage;
 });
-vi.mock('$lib/data/semantic-entry.fetcher', () => ({ getSemanticEntryStatus: vi.fn() }));
+vi.mock('$lib/data/semantic-entry.fetcher', () => ({
+	getSemanticEntryStatus: vi.fn(),
+	sendFeedback: vi.fn()
+}));
 vi.mock('$lib/data/expenses.fetcher', () => ({
 	forceRefetchMonthlyExpenses: vi.fn().mockResolvedValue(true)
 }));
-import { getSemanticEntryStatus } from '$lib/data/semantic-entry.fetcher';
+import { getSemanticEntryStatus, sendFeedback } from '$lib/data/semantic-entry.fetcher';
 import {
 	saveConversation,
 	loadConversation,
@@ -331,7 +334,17 @@ it('keeps earlier completed results when the last request is verified after relo
 		first.id,
 		{
 			...saved('created'),
-			conversation: [earlier, { role: 'assistant', text: '第二筆', requestId, expenses: [] }]
+			conversation: [
+				earlier,
+				{
+					role: 'assistant',
+					text: '第二筆',
+					requestId,
+					expenses: [],
+					feedbackTargetRequestId: earlierId,
+					feedbackRating: 'down'
+				}
+			]
 		},
 		storage
 	);
@@ -340,7 +353,11 @@ it('keeps earlier completed results when the last request is verified after relo
 	await vi.waitFor(() => expect(chat.completed).toBe(true));
 	expect(chat.conversation).toHaveLength(2);
 	expect(chat.conversation[0]).toEqual(earlier);
-	expect(chat.conversation[1].requestId).toBe(requestId);
+	expect(chat.conversation[1]).toMatchObject({
+		requestId,
+		feedbackTargetRequestId: earlierId,
+		feedbackRating: 'down'
+	});
 	expect(JSON.parse(storage.getItem(conversationKey(first.id))!)[0].conversation).toHaveLength(2);
 });
 
@@ -642,6 +659,7 @@ it('persists a live single-text result for completed history selection', () => {
 	chat.analysis = '原分析';
 	chat.analysisCorrection = '更正分類';
 	chat.phase = 'created';
+	chat.rate(chat.directFeedback, requestId, 'up');
 	expect(chat.flush()).toBe(true);
 	expect(chat.flush()).toBe(true);
 	const record = loadConversation(first.id, Date.now(), storage)!;
@@ -649,6 +667,10 @@ it('persists a live single-text result for completed history selection', () => {
 	expect(chat.selectConversation(first.id, record)).toBe(true);
 	expect(chat.completed).toBe(true);
 	expect(chat.conversation.at(-1)?.expenses).toEqual([expense]);
+	expect(chat.conversation.at(-1)).toMatchObject({
+		feedbackTargetRequestId: requestId,
+		feedbackRating: 'up'
+	});
 	expect(chat.conversation.at(-1)?.analysis).toBe('原分析');
 	expect(chat.conversation.at(-1)?.analysisCorrection).toBe('更正分類');
 	expect(getSemanticEntryStatus).not.toHaveBeenCalled();
@@ -839,4 +861,79 @@ it('times unsent input from the last image or text change and releases stale pre
 	expect(chat.text).toBe('');
 	expect(chat.selectedImages).toEqual([]);
 	expect(revoke).toHaveBeenCalledWith(url);
+});
+
+it('targets the latest drafts and reports only committed indices after tray recovery', async () => {
+	vi.mocked(sendFeedback).mockClear();
+	const sourceRequestId = crypto.randomUUID();
+	chat.pendingItems = [
+		{
+			requestId,
+			sourceRequestId,
+			kind: 'commit',
+			submittedAt: Date.now(),
+			expiredAt: null,
+			changes: [null, [], ['amount']]
+		}
+	];
+	const result = chat.completionFeedback(requestId);
+	expect(result).toEqual({ feedbackTargetRequestId: sourceRequestId, feedbackRating: null });
+	expect(sendFeedback).toHaveBeenCalledWith(sourceRequestId, {
+		drafts: [
+			{ draftIndex: 1, edited: false, editedFields: [] },
+			{ draftIndex: 2, edited: true, editedFields: ['amount'] }
+		]
+	});
+	await Promise.resolve();
+	chat.rate(result, requestId, 'down');
+	chat.rate(result, requestId, 'down');
+	expect(result.feedbackRating).toBe('down');
+	chat.rate(result, requestId, 'up');
+	expect(result.feedbackRating).toBe('up');
+	await Promise.resolve();
+	expect(sendFeedback).toHaveBeenCalledTimes(3);
+	expect(sendFeedback).toHaveBeenLastCalledWith(sourceRequestId, { rating: 'up', path: 'draft' });
+});
+
+it('uses the latest analyze or revise draft turn and never falls back to a commit id', () => {
+	chat.attempt = { action: 'commit', requestId, accountId: first.id, drafts: [] };
+	expect(chat.completionFeedback(requestId)).toEqual({});
+	chat.conversation = [
+		{ role: 'assistant', text: '', drafts: true, requestId: crypto.randomUUID() }
+	];
+	for (const source of [crypto.randomUUID(), crypto.randomUUID()]) {
+		chat.conversation[0].requestId = source;
+		expect(chat.completionFeedback(requestId).feedbackTargetRequestId).toBe(source);
+	}
+});
+
+it('serializes delayed feedback and retains draft signals and the latest queued vote', async () => {
+	const send = vi.mocked(sendFeedback).mockClear();
+	let finish!: () => void;
+	send.mockReturnValueOnce(new Promise<void>((resolve) => (finish = resolve)));
+	const sourceRequestId = crypto.randomUUID();
+	const result = { feedbackTargetRequestId: sourceRequestId, feedbackRating: null };
+	chat.rate(result, requestId, 'up');
+	chat.pendingItems = [
+		{
+			requestId,
+			sourceRequestId,
+			kind: 'commit',
+			submittedAt: Date.now(),
+			expiredAt: null,
+			changes: [['amount']]
+		}
+	];
+	chat.completionFeedback(requestId);
+	for (const rating of ['down', 'up', 'down'] as const) {
+		chat.rate(result, requestId, rating);
+	}
+	expect(result.feedbackRating).toBe('down');
+	expect(send).toHaveBeenCalledTimes(1);
+	finish();
+	await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(3));
+	expect(send.mock.calls[1][1]).toEqual({
+		drafts: [{ draftIndex: 0, edited: true, editedFields: ['amount'] }]
+	});
+	expect(send.mock.calls[2][1]).toMatchObject({ rating: 'down' });
 });

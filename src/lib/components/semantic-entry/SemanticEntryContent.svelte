@@ -22,11 +22,12 @@
 	import { Label } from '$lib/components/shadcn/label';
 	import * as pending from './pending';
 	import PendingTray from './PendingTray.svelte';
+	import FeedbackButtons from './FeedbackButtons.svelte';
 	import CreatedSummary from './CreatedSummary.svelte';
 	import RestoredImages from './RestoredImages.svelte';
 	import DraftBlock from './DraftBlock.svelte';
 	import DraftEditDialog from './DraftEditDialog.svelte';
-	import { fromServerDrafts, isComplete, toClientDraft, issueText } from './drafts';
+	import { draftChanges, fromServerDrafts, isComplete, toClientDraft, issueText } from './drafts';
 	import type { SemanticResponseV3 } from '@jopie/semantic-entry-contract';
 	import type { ExpenseRow } from '$lib/types/expense';
 	import Send from 'lucide-svelte/icons/send';
@@ -631,6 +632,7 @@
 				if (note === null) {
 					return null;
 				}
+				const feedback = chat.completionFeedback(id);
 				clearPending(owner, id);
 				forgetPending(owner, id);
 				followLatest = true;
@@ -638,6 +640,7 @@
 					role: 'assistant',
 					text: note,
 					requestId: id,
+					...feedback,
 					expenses: completed.expenses
 				});
 				return 'completed';
@@ -860,6 +863,7 @@
 		if (note === null) {
 			return;
 		}
+		const feedback = chat.lastRequestId ? chat.completionFeedback(chat.lastRequestId) : {};
 		clearPending(owner);
 		if (chat.focusedId) {
 			attempts.delete(chat.focusedId);
@@ -884,6 +888,7 @@
 				analysis: chat.analysis,
 				...(chat.analysisCorrection ? { analysisCorrection: chat.analysisCorrection } : {}),
 				requestId: chat.lastRequestId ?? undefined,
+				...feedback,
 				expenses: result.expenses
 			});
 			clearImages();
@@ -1030,6 +1035,9 @@
 						requestId: request.requestId,
 						submittedAt: Date.now(),
 						kind: 'commit',
+						changes: chat.session
+							? draftChanges(chat.session, request.drafts ?? [])
+							: undefined,
 						draftCount: request.drafts?.length ?? 0,
 						expiredAt: null
 					},
@@ -1816,6 +1824,10 @@
 						>
 							{entry.optionId ? entry.text.split('\n1. ')[0] : entry.text}
 						</p>
+						{#if entry.expenses}<FeedbackButtons
+								feedback={entry}
+								requestId={entry.requestId}
+							/>{/if}
 					</div>
 				</div>
 			{/if}
@@ -1948,7 +1960,7 @@
 						{/if}
 						{#if chat.message}<p class="text-sm">{chat.message}</p>{/if}
 					</div>
-					<div class="flex flex-wrap gap-2">
+					<div class="flex flex-wrap items-center gap-2">
 						{#if chat.phase === 'uncertain' && chat.restoredRequestId}
 							<Button
 								size="sm"
@@ -1967,6 +1979,10 @@
 								>{/if}
 						{:else if chat.phase === 'created' && !chat.completed && chat.savedExpense}
 							<Button size="sm" onclick={() => newOperation()}>新增另一筆</Button>
+							<FeedbackButtons
+								feedback={chat.directFeedback}
+								requestId={chat.lastRequestId ?? undefined}
+							/>
 						{:else if chat.phase === 'rejected' || chat.phase === 'error'}
 							<Button size="sm" onclick={() => newOperation(false)}
 								>修改後重新送出</Button

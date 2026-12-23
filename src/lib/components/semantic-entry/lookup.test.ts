@@ -21,6 +21,7 @@ it.each(['completed', 'failed', 'not_found', 'unrelated'])(
 			phase: 'uncertain',
 			focusedId: 'request',
 			pendingItems: [],
+			completionFeedback: () => ({}),
 			analysis: '原分析',
 			analysisCorrection: '更正分類',
 			conversation: []
