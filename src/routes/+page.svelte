@@ -215,8 +215,10 @@
 			(event.target instanceof HTMLElement &&
 				(event.target.isContentEditable ||
 					event.target.closest('input, textarea, select'))) ||
+			(CSS.supports('selector(:popover-open)') &&
+				document.querySelector('[popover]:popover-open')) ||
 			document.querySelector(
-				'dialog[open], [popover]:popover-open, [data-popover-content][data-state="open"], :is([role="dialog"], [role="alertdialog"], [role="listbox"], [role="menu"]):not([data-state="closed"], [hidden], [aria-hidden="true"])'
+				'dialog[open], [data-popover-content][data-state="open"], :is([role="dialog"], [role="alertdialog"], [role="listbox"], [role="menu"]):not([data-state="closed"], [hidden], [aria-hidden="true"])'
 			)
 		) {
 			return;

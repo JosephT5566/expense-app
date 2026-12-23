@@ -40,6 +40,10 @@ let revision = 0;
 let inFlight: number | undefined;
 
 export async function loadPending({ force = false } = {}) {
+	return loadAttempt(force, 1);
+}
+
+async function loadAttempt(force: boolean, attempt: number): Promise<void> {
 	if (inFlight === revision || (!force && get(loaded))) {
 		return;
 	}
@@ -61,7 +65,12 @@ export async function loadPending({ force = false } = {}) {
 	}
 
 	function finish() {
+		// clearAll and newer loads relinquish this request's ownership. Only local
+		// mutations change the revision while leaving this request in flight.
 		if (inFlight === start) {
+			if (!isCurrent() && attempt < 3) {
+				return loadAttempt(true, attempt + 1);
+			}
 			inFlight = undefined;
 			loading.set(false);
 		}
@@ -70,8 +79,7 @@ export async function loadPending({ force = false } = {}) {
 	try {
 		const result = await getPendingScheduledFromCacheFirst(force, isCurrent);
 		if (!result) {
-			finish();
-			return;
+			return finish();
 		}
 		const { cached, fresh } = result;
 		if (cached && isCurrent()) {
@@ -93,7 +101,7 @@ export async function loadPending({ force = false } = {}) {
 		}
 	} catch (e) {
 		failed(e);
-		finish();
+		return finish();
 	}
 }
 

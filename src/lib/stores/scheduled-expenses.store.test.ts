@@ -8,7 +8,12 @@ import {
 } from '$lib/cache/scheduledExpenses';
 import Logger from '$lib/utils/logger';
 
-const api = vi.hoisted(() => ({ listScheduledExpenses: vi.fn(), cancelScheduledExpense: vi.fn() }));
+const api = vi.hoisted(() => ({
+	listScheduledExpenses: vi.fn(),
+	cancelScheduledExpense: vi.fn(),
+	deleteScheduledExpense: vi.fn(),
+	upsertScheduledExpense: vi.fn()
+}));
 const idb = vi.hoisted(() => ({ get: vi.fn(), set: vi.fn(), del: vi.fn() }));
 vi.mock('$lib/data/scheduled-expenses.fetcher', () => api);
 vi.mock('$lib/stores/expenses.store', () => ({}));
@@ -50,14 +55,42 @@ it('immediately shows a fresh cache hit and removes remotely completed rows on r
 	expect(idb.set).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ data: [] }));
 });
 
-it('discards a revalidation after local cancellation in both store and cache', async () => {
-	const resolve = await startCachedLoad();
-	api.cancelScheduledExpense.mockResolvedValueOnce({ ...row, status: 'cancelled' });
-	await store.cancel(row.id);
-	expect(idb.set).toHaveBeenCalledTimes(1);
+it.each(['cancel', 'remove'] as const)(
+	'does not restore a row after local %s during revalidation',
+	async (action) => {
+		const resolve = await startCachedLoad();
+		api.cancelScheduledExpense.mockResolvedValueOnce({ ...row, status: 'cancelled' });
+		api.deleteScheduledExpense.mockResolvedValueOnce({ status: 204 });
+		await store[action](row.id);
+		expect(idb.set).toHaveBeenCalledTimes(1);
+		api.listScheduledExpenses.mockRejectedValueOnce(new Error('offline'));
+		resolve({ items: [row] });
+		await vi.waitFor(() => expect(Logger.error).toHaveBeenCalled());
+		expect(api.listScheduledExpenses).toHaveBeenCalledTimes(2);
+		expect(get(store.items)).toEqual([]);
+		expect(idb.set).toHaveBeenCalledTimes(1);
+	}
+);
+
+it('refetches existing and saved rows after a save invalidates a cold load', async () => {
+	const saved = { ...row, id: 'two', scheduled_for: '2026-10-01T00:00:00Z' };
+	let resolve!: (result: { items: ScheduledExpenseRow[] }) => void;
+	api.listScheduledExpenses
+		.mockReturnValueOnce(
+			new Promise((done) => {
+				resolve = done;
+			})
+		)
+		.mockResolvedValueOnce({ items: [row, saved] });
+	const load = store.loadPending();
+	await vi.waitFor(() => expect(api.listScheduledExpenses).toHaveBeenCalledTimes(1));
+	api.upsertScheduledExpense.mockResolvedValueOnce(saved);
+	await store.save(saved);
 	resolve({ items: [row] });
-	await new Promise((done) => setTimeout(done, 0));
-	expect(get(store.items)).toEqual([]);
+	await load;
+	expect(api.listScheduledExpenses).toHaveBeenCalledTimes(2);
+	expect(idb.get).toHaveBeenCalledTimes(2);
+	expect(get(store.items)).toEqual([row, saved]);
 	expect(idb.set).toHaveBeenCalledTimes(1);
 });
 
@@ -72,6 +105,7 @@ it('ignores a foreground response after sign-out', async () => {
 	store.clearAll();
 	resolve({ items: [row] });
 	await load;
+	expect(api.listScheduledExpenses).toHaveBeenCalledTimes(1);
 	expect(get(store.loaded)).toBe(false);
 	expect(get(store.items)).toEqual([]);
 	expect(idb.set).not.toHaveBeenCalled();
