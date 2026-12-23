@@ -1,3 +1,4 @@
+import { MAX_DRAFTS } from '@jopie/semantic-entry-contract';
 import type {
 	Draft,
 	ClientDraft,
@@ -361,17 +362,26 @@ function comparable(draft: ClientDraft, field: DraftFieldName) {
 	}
 }
 export function draftChanges(session: DraftSession, submitted: ClientDraft[]) {
-	return session.items.slice(0, 20).map(({ id, baseline, hidden }) => {
+	// Replay the same visible groups without local field edits or summary overrides.
+	const originals = effectiveDrafts({
+		items: session.items.map((item) => ({ ...item, draft: item.baseline ?? item.draft })),
+		groupSummaries: {}
+	});
+	return session.items.slice(0, MAX_DRAFTS).map(({ id, hidden, groupId }) => {
 		const final = submitted.find((d) => d.draftId === id);
-		if (!baseline || hidden || !final) {
-			return null;
-		}
-		// A local merge synthesizes totals and has no single AI counterpart.
+		const baseline = originals.find((d) => d.draftId === id);
 		if (
-			final.mergedFrom?.length &&
-			JSON.stringify(final.mergedFrom) !== JSON.stringify(baseline.mergedFrom)
+			hidden ||
+			!final ||
+			!baseline ||
+			session.items.some(
+				(item) =>
+					!item.hidden &&
+					!item.baseline &&
+					(item.id === id || (groupId !== undefined && item.groupId === groupId))
+			)
 		) {
-			return [];
+			return null;
 		}
 		return feedbackFields.filter(
 			(field) => comparable(final, field) !== comparable(baseline, field)

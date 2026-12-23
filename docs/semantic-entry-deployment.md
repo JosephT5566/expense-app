@@ -70,7 +70,7 @@ Send one JSON object per `POST /semantic-entry/{requestId}/feedback` (8,192 byte
 
 Mixed shapes, extra keys, comments, raw values and personal data are rejected. Score IDs use a separate HMAC over user, normalized request UUID, score name and applicable draft index and field name. All scores use 2026-01-01 UTC as a fixed deduplication date for cross-day retries. Do not interpret it as event time. Verify overwrites in the hosted project before rollout.
 
-Valid requests return 204 even when tracing is disabled, the key is blank or export fails. The service logs a sanitized skip or detected failure and waits up to two seconds for a worker-thread flush before responding. A timeout cannot stop a running thread. A 204 does not confirm remote delivery. Authentication, origin, method and validation errors retain their normal HTTP errors.
+Valid requests return 204 even when tracing is disabled, the key is blank or export fails. The service logs a sanitized skip or detected failure and waits up to two seconds for a worker-thread flush before responding. A timeout cannot stop a running thread. While a flush remains outstanding, the process still queues scores but skips additional flushes and logs `flush_busy`. With tracing enabled, the service replaces Langfuse warning and error details with a fixed failure event. A 204 does not confirm remote delivery. Authentication, origin, method and validation errors retain their normal HTTP errors.
 
 ## Rollout order
 

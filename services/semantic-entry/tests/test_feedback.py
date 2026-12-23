@@ -1,5 +1,6 @@
 import hmac
 import json
+import logging
 import threading
 from datetime import UTC, datetime
 from unittest.mock import Mock, call
@@ -9,6 +10,7 @@ import pytest
 from conftest import REQUEST_ID
 from fakes_v3 import make_setup
 from langfuse import Langfuse
+from langfuse._task_manager.score_consumer import ScoreConsumer
 
 from semantic_entry import feedback
 from semantic_entry.errors import SemanticError
@@ -173,3 +175,51 @@ async def test_fail_open(setup, monkeypatch, failure):
     log.assert_called_once_with(
         {"node": "feedback", "status": "disabled" if disabled else "export_failed"}
     )
+
+
+@pytest.mark.parametrize("stage", ["create", "upload"])
+async def test_sdk_failure_is_sanitized(setup, monkeypatch, caplog, stage):
+    http, client, _, _ = setup
+    monkeypatch.setattr("semantic_entry.server.create_client", lambda: client)
+    error = RuntimeError("private-canary")
+    if stage == "create":
+        client._tracing_enabled = True
+        client._environment = None
+        client._resources.add_score_task.side_effect = error
+        client.create_score.side_effect = lambda **kw: Langfuse.create_score(
+            client, **kw
+        )
+    else:
+        consumer = Mock()
+        consumer._next.return_value = [{}]
+        consumer._upload_batch.side_effect = error
+        client.flush.side_effect = lambda: ScoreConsumer.upload(consumer)
+    app = http._transport.app
+    logger = logging.getLogger("langfuse")
+    monkeypatch.setattr(logger, "filters", [])
+    async with app.router.lifespan_context(app):
+        assert (await http.post(PATH, json={"rating": "up"})).status_code == 204
+    assert "private-canary" not in caplog.text
+    assert '{"node":"feedback","status":"export_failed"}' in caplog.messages
+    assert all(
+        not r.exc_info and not r.args for r in caplog.records if r.name == "langfuse"
+    )
+
+
+async def test_stalled_flush_does_not_accumulate_workers(setup, monkeypatch):
+    http, client, _, log = setup
+    monkeypatch.setattr(feedback, "FLUSH_TIMEOUT", 0.02)
+    release = threading.Event()
+    client.flush.side_effect = lambda: release.wait(2)
+    try:
+        for _ in range(4):
+            assert (await http.post(PATH, json={"rating": "up"})).status_code == 204
+        assert client.flush.call_count == 1
+        assert client.create_score.call_count == 4
+        assert (
+            log.call_args_list
+            == [call({"node": "feedback", "status": "export_failed"})]
+            + [call({"node": "feedback", "status": "flush_busy"})] * 3
+        )
+    finally:
+        release.set()

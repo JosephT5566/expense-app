@@ -5,6 +5,7 @@ import os
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
+from threading import Lock
 from typing import Any
 
 from starlette.requests import Request
@@ -19,6 +20,19 @@ FIELDS = frozenset(
 # Langfuse deduplicates within a UTC date. This is not the interaction time.
 SCORE_TIMESTAMP = datetime(2026, 1, 1, tzinfo=UTC)
 FLUSH_TIMEOUT = 2.0
+_flush_lock = Lock()
+
+
+def _flush(client: Any) -> bool:
+    # A timed-out await cannot cancel a running SDK queue join.
+    try:
+        client.flush()
+        return True
+    except Exception:
+        # Never leave a raw exception on a future after the caller times out.
+        return False
+    finally:
+        _flush_lock.release()
 
 
 async def parse_feedback(request: Request) -> JSON:
@@ -109,9 +123,20 @@ async def send_feedback(
                     score("draft_edited", int(draft["edited"]), index)
                     for field in draft["editedFields"]:
                         score("edited_fields", field, index, field)
-            async with asyncio.timeout(FLUSH_TIMEOUT):
-                await asyncio.to_thread(client.flush)
-            return
+            if _flush_lock.acquire(blocking=False):
+                try:
+                    worker = asyncio.get_running_loop().run_in_executor(
+                        None, _flush, client
+                    )
+                except Exception:
+                    _flush_lock.release()
+                    raise
+                async with asyncio.timeout(FLUSH_TIMEOUT):
+                    if await asyncio.shield(worker):
+                        return
+                outcome = "export_failed"
+            else:
+                outcome = "flush_busy"
         except Exception:
             outcome = "export_failed"
     if log:

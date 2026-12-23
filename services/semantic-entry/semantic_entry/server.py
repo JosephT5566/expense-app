@@ -27,6 +27,15 @@ os.environ["LANGCHAIN_TRACING_V2"] = "false"
 os.environ["LANGSMITH_TRACING"] = "false"
 
 
+def sanitize_langfuse_log(record: logging.LogRecord) -> bool:
+    # The SDK catches score failures internally, including in its consumer thread.
+    if record.levelno >= logging.WARNING or record.exc_info:
+        record.msg = '{"node":"feedback","status":"export_failed"}'
+        record.args = ()
+        record.exc_info = record.exc_text = record.stack_info = None
+    return True
+
+
 def allow_httpx_log(record: logging.LogRecord) -> bool:
     # HTTPX's INFO request log includes the Workers AI account ID in the URL.
     return not (
@@ -115,6 +124,11 @@ def create_app(deps: Dependencies | None = None) -> FastAPI:
         ) as client:
             app.state.deps = deps or environment_dependencies(client)
             app.state.tracing = create_client()
+            if app.state.tracing is not None:
+                logger = logging.getLogger("langfuse")
+                logger.addFilter(sanitize_langfuse_log)
+                for child in logger.getChildren():
+                    child.addFilter(sanitize_langfuse_log)
             try:
                 yield
             finally:

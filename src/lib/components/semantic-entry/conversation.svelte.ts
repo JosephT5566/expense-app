@@ -202,9 +202,38 @@ function completionFeedback(id: string): FeedbackState {
 		editedFields ? [{ draftIndex, edited: editedFields.length > 0, editedFields }] : []
 	);
 	if (drafts?.length) {
-		void sendFeedback(target, { drafts });
+		void queueFeedback(target, { drafts });
 	}
 	return { feedbackTargetRequestId: target, feedbackRating: null };
+}
+
+type Feedback = Parameters<typeof sendFeedback>[1];
+const feedbackQueues = new SvelteMap<string, Feedback[]>();
+
+async function queueFeedback(target: string, feedback: Feedback) {
+	const owner = accountId;
+	const key = owner + ':' + target;
+	const pending = feedbackQueues.get(key);
+	if (pending) {
+		if ('rating' in feedback) {
+			const index = pending.findIndex((item) => 'rating' in item);
+			if (index !== -1) {
+				pending[index] = feedback;
+				return;
+			}
+		}
+		pending.push(feedback);
+		return;
+	}
+	const queue = [feedback];
+	feedbackQueues.set(key, queue);
+	try {
+		while (queue.length && accountId === owner) {
+			await sendFeedback(target, queue.shift()!);
+		}
+	} finally {
+		feedbackQueues.delete(key);
+	}
 }
 
 export const chat = {
@@ -219,7 +248,7 @@ export const chat = {
 		}
 		state.feedbackRating = rating;
 		const payload = lastPayload?.requestId === requestId ? lastPayload : null;
-		void sendFeedback(target, {
+		void queueFeedback(target, {
 			rating,
 			path: target === requestId ? 'direct' : 'draft',
 			...(payload?.action === 'analyze'

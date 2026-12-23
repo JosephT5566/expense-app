@@ -1,3 +1,4 @@
+import { MAX_DRAFTS } from '@jopie/semantic-entry-contract';
 import { feedbackFields } from './drafts';
 import type { DraftFieldName } from '@jopie/semantic-entry-contract';
 export const PENDING_EXPIRY_MS = 600_000;
@@ -60,7 +61,7 @@ function parseItem(raw: unknown): PendingItem | null {
 			: {}),
 		...(raw.kind === 'commit' &&
 		Array.isArray(raw.changes) &&
-		raw.changes.length <= 20 &&
+		raw.changes.length <= MAX_DRAFTS &&
 		raw.changes.every(
 			(fields) =>
 				fields === null ||

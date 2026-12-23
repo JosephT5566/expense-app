@@ -92,3 +92,23 @@ it('does not count implicit equal shares materialized by applying a date edit', 
 	d.date.value = '2026-09-30';
 	expect(draftChanges(session, [d])).toEqual([['date']]);
 });
+
+it('compares summary edits and reversions to the visible unedited merge', () => {
+	const session = fromServerDrafts(['A', 'A', 'A'].map(sample));
+	session.items[0].hidden = true;
+	const summary = effectiveDrafts(session)[0];
+	session.groupSummaries[session.items[1].groupId!] = summary;
+	summary.note = { ...summary.note, value: 'changed' };
+	expect(draftChanges(session, effectiveDrafts(session))).toEqual([null, ['note'], null]);
+	summary.note.value = 'A';
+	expect(draftChanges(session, effectiveDrafts(session))).toEqual([null, [], null]);
+});
+
+it('counts constituent corrections that survive a merge', () => {
+	const session = fromServerDrafts(['A', 'B'].map(sample));
+	session.items[1].draft.amount.value = 60;
+	session.items.forEach((item) => {
+		item.groupId = 1;
+	});
+	expect(draftChanges(session, effectiveDrafts(session))).toEqual([['amount'], null]);
+});

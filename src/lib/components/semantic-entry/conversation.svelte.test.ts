@@ -863,7 +863,7 @@ it('times unsent input from the last image or text change and releases stale pre
 	expect(revoke).toHaveBeenCalledWith(url);
 });
 
-it('targets the latest drafts and reports only committed indices after tray recovery', () => {
+it('targets the latest drafts and reports only committed indices after tray recovery', async () => {
 	vi.mocked(sendFeedback).mockClear();
 	const sourceRequestId = crypto.randomUUID();
 	chat.pendingItems = [
@@ -884,11 +884,13 @@ it('targets the latest drafts and reports only committed indices after tray reco
 			{ draftIndex: 2, edited: true, editedFields: ['amount'] }
 		]
 	});
+	await Promise.resolve();
 	chat.rate(result, requestId, 'down');
 	chat.rate(result, requestId, 'down');
 	expect(result.feedbackRating).toBe('down');
 	chat.rate(result, requestId, 'up');
 	expect(result.feedbackRating).toBe('up');
+	await Promise.resolve();
 	expect(sendFeedback).toHaveBeenCalledTimes(3);
 	expect(sendFeedback).toHaveBeenLastCalledWith(sourceRequestId, { rating: 'up', path: 'draft' });
 });
@@ -903,4 +905,35 @@ it('uses the latest analyze or revise draft turn and never falls back to a commi
 		chat.conversation[0].requestId = source;
 		expect(chat.completionFeedback(requestId).feedbackTargetRequestId).toBe(source);
 	}
+});
+
+it('serializes delayed feedback and retains draft signals and the latest queued vote', async () => {
+	const send = vi.mocked(sendFeedback).mockClear();
+	let finish!: () => void;
+	send.mockReturnValueOnce(new Promise<void>((resolve) => (finish = resolve)));
+	const sourceRequestId = crypto.randomUUID();
+	const result = { feedbackTargetRequestId: sourceRequestId, feedbackRating: null };
+	chat.rate(result, requestId, 'up');
+	chat.pendingItems = [
+		{
+			requestId,
+			sourceRequestId,
+			kind: 'commit',
+			submittedAt: Date.now(),
+			expiredAt: null,
+			changes: [['amount']]
+		}
+	];
+	chat.completionFeedback(requestId);
+	for (const rating of ['down', 'up', 'down'] as const) {
+		chat.rate(result, requestId, rating);
+	}
+	expect(result.feedbackRating).toBe('down');
+	expect(send).toHaveBeenCalledTimes(1);
+	finish();
+	await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(3));
+	expect(send.mock.calls[1][1]).toEqual({
+		drafts: [{ draftIndex: 0, edited: true, editedFields: ['amount'] }]
+	});
+	expect(send.mock.calls[2][1]).toMatchObject({ rating: 'down' });
 });
