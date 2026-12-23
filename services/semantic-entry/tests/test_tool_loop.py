@@ -892,13 +892,10 @@ async def test_receipt_changed_relation_requires_fresh_structured_choice(answer_
         "t",
         deps,
     )
-    if answer_kind == "structured":
-        assert result["status"] == "rejected"
-        assert {"field": "history", "code": "invalid"} in result["issues"]
-    else:
-        assert result["status"] == "needs_input"
-        fresh = next(o for o in result["options"] if o["id"].startswith("history:"))
-        assert fresh["id"] != option["id"]
+    # Historical allocations cannot be confirmed by number or label, and
+    # the original structured choice is stale after the relation changes.
+    assert result["status"] == "rejected"
+    assert {"field": "history", "code": "invalid"} in result["issues"]
     adapter.persist_expense.assert_not_awaited()
     adapter.persist_expenses.assert_not_awaited()
 

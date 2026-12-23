@@ -129,7 +129,7 @@ it('updates composer calculations as a background clarification response arrives
 	};
 	chat.phase = 'needs_input';
 	expect(chat.optionQuestion).toBe(true);
-	expect(chat.canCompose).toBe(false);
+	expect(chat.canCompose).toBe(true);
 	chat.reply = '我付款';
 	expect(chat.composerCount).toBe(3);
 });
@@ -338,7 +338,7 @@ it('keeps earlier completed results when the last request is verified after relo
 				earlier,
 				{
 					role: 'assistant',
-					text: '第二筆',
+					text: '可以回首頁查看。',
 					requestId,
 					expenses: [],
 					feedbackTargetRequestId: earlierId,
@@ -354,6 +354,7 @@ it('keeps earlier completed results when the last request is verified after relo
 	expect(chat.conversation).toHaveLength(2);
 	expect(chat.conversation[0]).toEqual(earlier);
 	expect(chat.conversation[1]).toMatchObject({
+		text: '已完成，請開新對話\n可以回首頁查看。',
 		requestId,
 		feedbackTargetRequestId: earlierId,
 		feedbackRating: 'down'
@@ -936,4 +937,153 @@ it('serializes delayed feedback and retains draft signals and the latest queued 
 		drafts: [{ draftIndex: 0, edited: true, editedFields: ['amount'] }]
 	});
 	expect(send.mock.calls[2][1]).toMatchObject({ rating: 'down' });
+});
+
+it('persists a plain assistant reply and returns to input', () => {
+	const showReply = chat.prepareReply();
+	chat.attempt = { ...saved().payload!, accountId: first.id };
+	chat.phase = 'processing';
+	chat.analysis = '分析中';
+	showReply('<b>可以</b>');
+	chat.flush();
+	expect(chat.attempt).toBeNull();
+	expect(chat.analysis).toBe('');
+	expect(loadConversation(first.id, Date.now(), storage)).toMatchObject({
+		phase: 'input',
+		conversation: [{ role: 'assistant', text: '<b>可以</b>' }]
+	});
+	const raw = storage.getItem(conversationKey(first.id))!;
+	user.set(null);
+	storage.setItem(conversationKey(first.id), raw);
+	user.set(first);
+	expect(chat.conversation).toEqual([{ role: 'assistant', text: '<b>可以</b>' }]);
+	expect(chat.attempt).toBeNull();
+	expect(chat.canCompose).toBe(true);
+});
+
+it('rolls back only the provisional clarification answer across reload', () => {
+	const history = [{ question: '金額？', answer: '100元' }];
+	const clarification = {
+		status: 'needs_input' as const,
+		requestId,
+		question: '日期？',
+		issues: [{ field: 'date' as const, code: 'missing' as const }],
+		reply: '可輸入完整日期。',
+		resumeToken: 'v1.test.A_-0.sig',
+		allowFreeText: true,
+		options: []
+	};
+	chat.phase = 'needs_input';
+	chat.clarification = clarification;
+	chat.question = clarification.question;
+	chat.history = history;
+	chat.attempt = {
+		action: 'analyze',
+		requestId,
+		text: '午餐100',
+		referenceDate: '2026-10-01',
+		history,
+		accountId: first.id
+	};
+	const showReply = chat.prepareReply();
+	chat.history = [...history, { question: '日期？', answer: '可以改嗎？' }];
+	chat.attempt = { ...chat.attempt, history: chat.history };
+	delete chat.clarification.resumeToken;
+	chat.conversation.push(
+		{ role: 'assistant', text: '日期？', answer: '可以改嗎？' },
+		{ role: 'user', text: '可以改嗎？' }
+	);
+	showReply('可以。');
+	chat.flush();
+	expect(loadConversation(first.id, Date.now(), storage)).toMatchObject({
+		phase: 'needs_input',
+		history,
+		clarification: { ...clarification, resumeToken: 'v1.test.A_-0.sig' },
+		payload: { history, referenceDate: '2026-10-01' },
+		conversation: [
+			{ role: 'user', text: '可以改嗎？' },
+			{ role: 'assistant', text: '可以。' }
+		]
+	});
+});
+
+it('restores an option question after a negative lookup and a guidance resend', async () => {
+	const question = '分類？';
+	const turn = {
+		question,
+		questionId: requestId,
+		answer: '怎麼選？'
+	};
+	const record = saved();
+	record.history = [turn];
+	record.payload = {
+		action: 'analyze',
+		requestId,
+		text: '午餐100',
+		history: [turn],
+		conversationStartedAt: new Date().toISOString()
+	};
+	record.question = question;
+	record.clarification = {
+		status: 'needs_input',
+		requestId,
+		question,
+		questionId: requestId,
+		options: [{ id: 'food', label: '餐飲' }],
+		allowFreeText: false,
+		resumeToken: 'v1.test.A_-0.sig',
+		issues: [{ field: 'categoryId', code: 'missing' }]
+	};
+	record.conversation.push(
+		{ role: 'assistant', text: question, answer: turn.answer, analysis: '原分析' },
+		{ role: 'user', text: turn.answer }
+	);
+	user.set(null);
+	saveConversation(first.id, record, storage);
+	vi.mocked(getSemanticEntryStatus).mockResolvedValue(null);
+	user.set(first);
+	await vi.waitFor(() => expect(chat.resendAvailable).toBe(true));
+	expect(chat.attempt?.history).toEqual([turn]);
+	expect(chat.optionFreeText).toBe(true);
+	chat.prepareReply()('請選分類。');
+	expect(chat.optionFreeText).toBe(false);
+	expect(chat.phase).toBe('needs_input');
+	expect(chat.analysis).toBe('原分析');
+	expect(chat.history).toEqual([]);
+	expect(chat.attempt?.history).toEqual([]);
+	expect(chat.clarification).toEqual(record.clarification);
+	expect(chat.conversation.map((t) => t.text)).toEqual(['午餐100', turn.answer, '請選分類。']);
+	expect(chat.flush()).toBe(true);
+	expect(loadConversation(first.id, Date.now(), storage)?.phase).toBe('needs_input');
+});
+
+it('returns a resent revision reply to the same draft session', () => {
+	chat.phase = 'uncertain';
+	chat.session = { items: [], groupSummaries: {} };
+	const original = chat.session;
+	chat.attempt = {
+		action: 'revise',
+		requestId,
+		text: '可以編輯嗎？',
+		drafts: [],
+		accountId: first.id
+	};
+	chat.prepareReply()('可以。');
+	expect(chat.phase).toBe('drafts');
+	expect(chat.session).toBe(original);
+	expect(chat.attempt).toBeNull();
+	expect(chat.revised).toBe(false);
+	expect(chat.conversation.at(-1)?.text).toBe('可以。');
+});
+
+it('keeps draft reminders when removing committed cards', () => {
+	chat.conversation = [
+		{ role: 'assistant', text: '可繼續補充草稿。', drafts: true, requestId },
+		{ role: 'user', text: '補充' }
+	];
+	chat.removeDraftCards();
+	expect(chat.conversation).toEqual([
+		{ role: 'assistant', text: '可繼續補充草稿。' },
+		{ role: 'user', text: '補充' }
+	]);
 });

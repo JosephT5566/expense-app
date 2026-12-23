@@ -44,15 +44,37 @@ def load_provider_json(text: str) -> JSON:
     return object_(json.loads(text, object_pairs_hook=pairs, parse_constant=invalid))
 
 
+MAX_REPLY = 500
+
+
+def parse_reply(raw: object) -> str:
+    value = string(raw)
+    if len(value) > MAX_REPLY or any(0xD800 <= ord(c) <= 0xDFFF for c in value):
+        raise ValueError("Invalid reply")
+    return value
+
+
+def model_guidance(value: JSON) -> JSON:
+    intent = value.get("intent", "expense")
+    if intent not in ("expense", "reply"):
+        raise ValueError("Invalid intent")
+    if intent == "reply":
+        return {"intent": intent, "reply": parse_reply(value.get("reply"))}
+    return {} if value.get("reply") is None else {"reply": parse_reply(value["reply"])}
+
+
 def parse_provider_envelope(raw: object) -> JSON:
     # normalize imports the portable validators above; defer this import.
     from .normalize import parse_extraction
 
     value = object_(raw)
-    exact_keys(value, ["analysis", "extraction"], ["items"])
+    exact_keys(value, ["analysis", "extraction"], ["items", "intent", "reply"])
     analysis = string(value["analysis"])
     if len(analysis) > 200 or any(0xD800 <= ord(c) <= 0xDFFF for c in analysis):
         raise ValueError("Invalid analysis")
+    guidance = model_guidance(value)
+    if guidance.get("intent") == "reply":
+        return {**guidance, "analysis": analysis, "extraction": None}
     items = value.get("items")
     if items is not None or ("items" in value and value["extraction"] is None):
         try:
@@ -69,7 +91,7 @@ def parse_provider_envelope(raw: object) -> JSON:
                 "extraction": None,
                 "extractionSchemaInvalid": True,
             }
-        return {"analysis": analysis, "extraction": parsed_items}
+        return {**guidance, "analysis": analysis, "extraction": parsed_items}
     extraction = object_(value["extraction"])
     try:
         parsed = parse_extraction(extraction)
@@ -79,7 +101,7 @@ def parse_provider_envelope(raw: object) -> JSON:
             "extraction": extraction,
             "extractionSchemaInvalid": True,
         }
-    return {"analysis": analysis, "extraction": parsed}
+    return {**guidance, "analysis": analysis, "extraction": parsed}
 
 
 def trim(value: str) -> str:
@@ -577,8 +599,15 @@ def parse_response_v3(raw: Any) -> JSON:
         "status": r.get("status"),
         "requestId": request_id(r.get("requestId")),
     }
-    if r.get("status") == "created":
-        exact_keys(r, ["status", "requestId", "expenses", "replayed", "metadata"])
+    if "reply" in r:
+        result["reply"] = parse_reply(r["reply"])
+    if r.get("status") == "reply":
+        exact_keys(r, ["status", "requestId", "reply", "metadata"])
+        result["metadata"] = metadata_v3(r["metadata"])
+    elif r.get("status") == "created":
+        exact_keys(
+            r, ["status", "requestId", "expenses", "replayed", "metadata"], ["reply"]
+        )
         if type(r["replayed"]) is not bool:
             raise ValueError("Invalid replay")
         result.update(
@@ -587,7 +616,9 @@ def parse_response_v3(raw: Any) -> JSON:
             metadata=None if r["metadata"] is None else metadata_v3(r["metadata"]),
         )
     elif r.get("status") == "drafts":
-        exact_keys(r, ["status", "requestId", "drafts", "reason", "metadata"])
+        exact_keys(
+            r, ["status", "requestId", "drafts", "reason", "metadata"], ["reply"]
+        )
         if r["reason"] not in ("multiple", "incomplete"):
             raise ValueError("Invalid reason")
         result.update(
@@ -599,7 +630,14 @@ def parse_response_v3(raw: Any) -> JSON:
         exact_keys(
             r,
             ["status", "requestId", "question", "issues"],
-            ["questionId", "options", "allowFreeText", "purpose", "resumeToken"],
+            [
+                "questionId",
+                "options",
+                "allowFreeText",
+                "purpose",
+                "resumeToken",
+                "reply",
+            ],
         )
         if "resumeToken" in r:
             result["resumeToken"] = parse_resume_token(r["resumeToken"])

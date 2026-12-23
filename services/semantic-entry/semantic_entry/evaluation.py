@@ -96,7 +96,10 @@ def summarize(scores: list[JSON]) -> JSON:
             ),
         }
 
-    rejected = [s for s in quality if not s["expectedEligible"]]
+    replies = [s for s in quality if "replyCorrect" in s]
+    rejected = [
+        s for s in quality if not s["expectedEligible"] and "replyCorrect" not in s
+    ]
     invalid = [s for s in rejected if s["baselineEligible"]]
 
     def usage(key: str) -> int | None:
@@ -120,6 +123,15 @@ def summarize(scores: list[JSON]) -> JSON:
         "derivedFieldAccuracy": metric(
             sum(s["derivedFields"] for s in quality),
             sum(s["derivedTotal"] for s in quality),
+        ),
+        **(
+            {
+                "replyCorrect": metric(
+                    sum(s["replyCorrect"] for s in replies), len(replies)
+                )
+            }
+            if replies
+            else {}
         ),
         "rejectionCorrect": metric(
             sum(s["rejectionCorrect"] for s in rejected), len(rejected)
@@ -194,7 +206,7 @@ async def run_evaluation(
         not c.get("id")
         or not c.get("text")
         or not c.get("context")
-        or c.get("expected", {}).get("status") not in ("valid", "rejected")
+        or c.get("expected", {}).get("status") not in ("valid", "rejected", "reply")
         for c in cases
     ):
         raise ValueError("Invalid evaluation cases")
@@ -239,7 +251,11 @@ async def run_evaluation(
                     if isinstance(raw, dict)
                     else raw
                 )
-                result = normalize_extraction(enriched, case["context"])
+                result = (
+                    {"status": "reply"}
+                    if extracted.get("intent") == "reply"
+                    else normalize_extraction(enriched, case["context"])
+                )
             except Exception:
                 error = "provider_error"
                 raw = None
@@ -252,6 +268,11 @@ async def run_evaluation(
                 "outputTokens": extracted.get("outputTokens"),
                 "elapsedMs": (time.monotonic() - start) * 1000,
             }
+            if case["expected"]["status"] == "reply":
+                score["replyCorrect"] = result["status"] == "reply" and all(
+                    any(term in extracted["reply"] for term in group)
+                    for group in case["expected"]["replyContainsAnyPerGroup"]
+                )
             if error:
                 score["error"] = error
             observations.append(
@@ -507,7 +528,7 @@ async def main() -> None:
         "pricing": pricing,
         "estimatedCostUsd": estimate_cost(result["summary"]["usage"], pricing),
         "costNote": "Recorded pricing assumptions only; unknown usage or price stays null. Estimates are not bills.",
-        "methodology": "Both projections share the same raw output and five common fields. Baseline requires nonempty note and positive finite amount. Derived fields are harness-only. Provider failures excluded from quality denominators. Fixture runs only test synthetic normalizer outputs and do not measure model quality. Live runs use separate natural-language model cases, runtime-bounded conversation payloads, and required semantic issue subsets for rejected cases; additional missing fields are allowed. Valid cases require the listed exact normalized fields, except notes use all listed noteContains substrings to allow harmless wording differences; note substring checks do not establish semantic note quality.",
+        "methodology": "Both projections share the same raw output and five common fields. Baseline requires nonempty note and positive finite amount. Derived fields are harness-only. Provider failures excluded from quality denominators. Fixture runs only test synthetic normalizer outputs and do not measure model quality. Live runs use separate natural-language model cases, runtime-bounded conversation payloads, and required semantic issue subsets for rejected cases; additional missing fields are allowed. Valid cases require the listed exact normalized fields, except notes use all listed noteContains substrings to allow harmless wording differences; reply cases require reply intent and one substring from each expected group. Substring checks do not establish semantic quality.",
     }
     out = args.out or root / "evals/runs" / now.replace(":", "-")
     out.mkdir(parents=True, exist_ok=True)

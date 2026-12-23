@@ -547,7 +547,8 @@ async def test_base_history_exact_number_or_label_resolves_trusted_option(
     }
     result = await run({**request, "history": [turn]}, "synthetic", deps)
     if answer == "plain free text":
-        assert result["status"] == "needs_input"
+        assert result["status"] == "rejected"
+        assert result["issues"] == [{"field": "history", "code": "invalid"}]
         adapter.persist_expense.assert_not_awaited()
     else:
         assert result["status"] == "created"

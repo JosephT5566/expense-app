@@ -59,6 +59,7 @@ ENUMS = {
         "created",
         "drafts",
         "needs_input",
+        "reply",
         "rejected",
         "completed",
         "not_found",

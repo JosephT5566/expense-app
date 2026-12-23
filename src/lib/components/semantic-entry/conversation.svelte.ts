@@ -123,10 +123,7 @@ const replyCount = $derived([...reply.trim()].length);
 const composingReply = $derived(phase === 'needs_input');
 const canCompose = $derived(
 	!readOnly &&
-		(phase === 'input' ||
-			phase === 'drafts' ||
-			phase === 'uncertain' ||
-			(composingReply && clarification?.allowFreeText !== false))
+		(phase === 'input' || phase === 'drafts' || phase === 'uncertain' || composingReply)
 );
 const attachmentsDisabled = $derived(
 	!canCompose || !!session || composingReply || converting || selectedImages.length >= 4
@@ -236,7 +233,69 @@ async function queueFeedback(target: string, feedback: Feedback) {
 	}
 }
 
+function removeDraftCards() {
+	conversation = conversation.flatMap((turn) => {
+		if (!turn.drafts) {
+			return [turn];
+		}
+		return turn.text ? [{ role: 'assistant' as const, text: turn.text }] : [];
+	});
+}
+
 export const chat = {
+	removeDraftCards,
+	// A free-text submission is provisional until the service classifies it.
+	prepareReply() {
+		// A resend already has the submitted turn in its saved payload and transcript.
+		const retry = phase === 'uncertain' ? attempt : null;
+		const restoringAnswer =
+			retry?.action === 'analyze' && clarification && retry.history?.length;
+		const previousPhase = restoringAnswer
+			? 'needs_input'
+			: retry?.action === 'revise' && session
+				? 'drafts'
+				: phase;
+		const previousHistory = restoringAnswer ? history.slice(0, -1) : history;
+		const previousAttempt =
+			restoringAnswer && retry
+				? { ...retry, history: previousHistory }
+				: previousPhase === 'drafts'
+					? null
+					: attempt;
+		const previousPayload = restoringAnswer ? previousAttempt : lastPayload;
+		const previousClarification = clarification && { ...clarification };
+		const previousRevised = revised;
+		const questionIndex = restoringAnswer
+			? conversation.findLastIndex((turn) => turn.answer !== undefined)
+			: conversation.length;
+		const previousAnalysis = restoringAnswer
+			? (conversation[questionIndex]?.analysis ?? '')
+			: analysis;
+		const previousCorrection = restoringAnswer
+			? (conversation[questionIndex]?.analysisCorrection ?? '')
+			: analysisCorrection;
+		return (reply: string) => {
+			if (previousPhase === 'needs_input' || previousPhase === 'drafts') {
+				attempt = previousAttempt;
+				lastPayload = previousPayload;
+				lastRequestId = previousPayload?.requestId ?? null;
+				history = previousHistory;
+				clarification = previousClarification;
+				revised = previousRevised;
+				phase = previousPhase;
+				if (previousPhase === 'needs_input' && questionIndex >= 0) {
+					// Remove the provisional answered card, keeping the user's message.
+					conversation.splice(questionIndex, 1);
+				}
+			} else {
+				attempt = null;
+				phase = 'input';
+			}
+			analysis = previousPhase === 'needs_input' ? previousAnalysis : '';
+			analysisCorrection = previousPhase === 'needs_input' ? previousCorrection : '';
+			conversation.push({ role: 'assistant', text: reply });
+		};
+	},
 	completionFeedback,
 	get directFeedback() {
 		return directFeedback;
@@ -459,6 +518,18 @@ export const chat = {
 	},
 	set selectedOption(value: typeof selectedOption) {
 		selectedOption = value;
+	},
+	// Derive this from saved state so a resend after reload follows the same rules.
+	get optionFreeText() {
+		const turn = attempt?.history?.at(-1);
+		return !!(
+			turn &&
+			!turn.optionId &&
+			clarification?.options?.length &&
+			clarification.allowFreeText === false &&
+			turn.question === clarification.question &&
+			turn.questionId === clarification.questionId
+		);
 	},
 	get optionQuestion() {
 		return optionQuestion;
@@ -943,7 +1014,8 @@ function restoreConversation(owner: string, id?: string | PersistedConversation)
 		return;
 	}
 	// A stored completion flag is a hint to query, never authority to mark completion.
-	if (saved.payload) {
+	// Input retains the last payload for persistence, but has no active submission.
+	if (saved.payload && (saved.phase !== 'input' || saved.completed)) {
 		attempt = { ...saved.payload, accountId: owner };
 		attempts.set(saved.payload.requestId, attempt);
 	}
@@ -986,14 +1058,19 @@ async function lookupRestored() {
 			selectedImages = [];
 			phase = 'created';
 			const feedback = completionFeedback(id);
+			const priorText = conversation.find(
+				(turn) => turn.expenses && turn.requestId === id
+			)?.text;
+			const completion = '已完成，請開新對話';
 			session = null;
 			clarification = null;
-			conversation = conversation.filter(
-				(turn) => !turn.drafts && !(turn.expenses && turn.requestId === id)
-			);
+			removeDraftCards();
+			conversation = conversation.filter((turn) => !(turn.expenses && turn.requestId === id));
 			conversation.push({
 				role: 'assistant',
-				text: '已完成，請開新對話',
+				text: priorText?.startsWith(completion)
+					? priorText
+					: [completion, priorText].filter(Boolean).join('\n'),
 				analysis,
 				...(analysisCorrection ? { analysisCorrection } : {}),
 				requestId: id,

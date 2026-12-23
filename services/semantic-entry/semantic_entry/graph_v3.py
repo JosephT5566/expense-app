@@ -104,7 +104,7 @@ async def invoke_v3(
             on_persisting,
             on_analysis,
             on_correction,
-            allow_multiple=True,
+            version3=True,
         )
         if result["status"] == "created":
             result = {k: v for k, v in result.items() if k != "expense"} | {
@@ -272,6 +272,17 @@ async def invoke_v3(
                 return result
             return {"expenses": [expense_from_draft(d, ctx) for d in request["drafts"]]}
         raw = state["raw"]
+        if raw.get("intent") == "reply":
+            if not (request.get("text") or request.get("history")):
+                return reject("not_a_receipt", "images")
+            return {
+                "result": {
+                    "status": "reply",
+                    "requestId": identifier,
+                    "reply": raw["reply"],
+                    "metadata": metadata(state["extraction"]),
+                }
+            }
         if not raw["drafts"]:
             return (
                 reject("not_a_receipt", "images")
@@ -475,6 +486,13 @@ async def invoke_v3(
     def emit(state: DraftState) -> JSON:
         record_result(state["result"]["status"])
         log_truncation(state["result"], state["context"])
+        reminder = state.get("raw", {}).get("reply")
+        if reminder and state["result"]["status"] in (
+            "created",
+            "drafts",
+            "needs_input",
+        ):
+            return {"result": {**state["result"], "reply": reminder}}
         return {}
 
     graph = StateGraph(DraftState)

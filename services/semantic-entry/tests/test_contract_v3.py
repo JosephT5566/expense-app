@@ -504,6 +504,16 @@ def vectors():
         {"extra": True},
     ):
         add("invalid-option-question", "response", {**option_needs, **patch}, True)
+    reply = dict(status="reply", requestId=REQUEST_ID, metadata=METADATA)
+    add("missing-reply", "response", reply, True)
+    add("reply-extra", "response", {**reply, "reply": "文字", "drafts": []}, True)
+    add("reply-rejected", "response", {**rejected, "reply": "文字"}, True)
+    for body in (reply, created, drafts, needs):
+        for invalid in ("", "  ", None, 3, "🍜" * 501):
+            add("invalid-reply", "response", {**body, "reply": invalid}, True)
+        valid = {**body, "reply": "🍜" * 500}
+        add("reply", "response", valid)
+        add("reply-event", "stream", valid, event="result")
     for response in (
         created,
         {**created, "metadata": None},

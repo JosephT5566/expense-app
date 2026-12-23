@@ -567,7 +567,9 @@ export interface IssueV3 {
 	code: IssueCode | 'not_a_receipt' | 'too_many_drafts';
 }
 export type SemanticResponseV3 =
+	| { status: 'reply'; requestId: string; reply: string; metadata: Metadata }
 	| {
+			reply?: string;
 			status: 'created';
 			requestId: string;
 			expenses: ExpenseRow[];
@@ -575,6 +577,7 @@ export type SemanticResponseV3 =
 			metadata: Metadata | null;
 	  }
 	| {
+			reply?: string;
 			status: 'drafts';
 			requestId: string;
 			drafts: Draft[];
@@ -587,7 +590,7 @@ export type SemanticResponseV3 =
 			issues: IssueV3[];
 			draftIssues?: { draftId: string; issues: DraftIssue[] }[];
 	  }
-	| Extract<SemanticResponse, { status: 'needs_input' }>;
+	| (Extract<SemanticResponse, { status: 'needs_input' }> & { reply?: string });
 export type StatusResponseV3 =
 	| { status: 'completed'; requestId: string; expenses: ExpenseRow[]; replayed: true }
 	| Extract<StatusResponse, { status: 'not_found' }>;
@@ -865,33 +868,57 @@ function metadataV3(raw: unknown): Metadata {
 	}
 	return m as unknown as Metadata;
 }
+function parseReply(raw: unknown): string {
+	const value = string(raw);
+	if (Array.from(value).length > 500 || /[\uD800-\uDFFF]/u.test(value)) {
+		throw new Error('Invalid reply');
+	}
+	return value;
+}
 export function parseResponseV3(raw: unknown): SemanticResponseV3 {
 	const r = object(raw);
 	const id = requestId(r.requestId);
+	if (r.status === 'reply') {
+		exactKeys(r, ['status', 'requestId', 'reply', 'metadata']);
+		return {
+			status: 'reply',
+			requestId: id,
+			reply: parseReply(r.reply),
+			metadata: metadataV3(r.metadata)
+		};
+	}
+	const reminder = 'reply' in r ? { reply: parseReply(r.reply) } : {};
 	if (r.status === 'needs_input') {
-		return parseResponse(r) as Extract<SemanticResponse, { status: 'needs_input' }>;
+		const base = { ...r };
+		delete base.reply;
+		return {
+			...(parseResponse(base) as Extract<SemanticResponse, { status: 'needs_input' }>),
+			...reminder
+		};
 	}
 	if (r.status === 'created') {
-		exactKeys(r, ['status', 'requestId', 'expenses', 'replayed', 'metadata']);
+		exactKeys(r, ['status', 'requestId', 'expenses', 'replayed', 'metadata'], ['reply']);
 		if (typeof r.replayed !== 'boolean') {
 			throw new Error('Invalid replay');
 		}
 		return {
 			status: 'created',
 			requestId: id,
+			...reminder,
 			expenses: listV3(r.expenses, MAX_DRAFTS, parseExpenseRow),
 			replayed: r.replayed,
 			metadata: r.metadata === null ? null : metadataV3(r.metadata)
 		};
 	}
 	if (r.status === 'drafts') {
-		exactKeys(r, ['status', 'requestId', 'drafts', 'reason', 'metadata']);
+		exactKeys(r, ['status', 'requestId', 'drafts', 'reason', 'metadata'], ['reply']);
 		if (r.reason !== 'multiple' && r.reason !== 'incomplete') {
 			throw new Error('Invalid reason');
 		}
 		return {
 			status: 'drafts',
 			requestId: id,
+			...reminder,
 			drafts: listV3(r.drafts, MAX_DRAFTS, parseDraftV3),
 			reason: r.reason,
 			metadata: metadataV3(r.metadata)

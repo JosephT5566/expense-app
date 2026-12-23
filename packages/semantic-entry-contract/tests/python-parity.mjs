@@ -271,6 +271,12 @@ const legacy = { requestId: id, text: '午餐', history: [answer], resumeToken }
 const analyze = { ...legacy, action: 'analyze', conversationStartedAt: '2026-11-26T03:00:00Z' };
 const options = Array.from({ length: 101 }, (_, i) => ({ id: String(i), label: '成員' + i }));
 const vectors = [
+	['parse_response_v3', { ...optionsQuestion, resumeToken, reply: '可繼續補充資料。' }, true],
+	...['', '  ', null, false, '字'.repeat(501)].map((reply) => [
+		'parse_response_v3',
+		{ ...optionsQuestion, reply },
+		false
+	]),
 	['parse_response_v3', { ...optionsQuestion, options: options.slice(0, 100) }, true],
 	['parse_response_v3', { ...optionsQuestion, options }, false],
 	[
