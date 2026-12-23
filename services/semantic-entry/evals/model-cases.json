@@ -1656,5 +1656,108 @@
 				}
 			]
 		}
+	},
+	{
+		"id": "feature-drafts",
+		"suite": "model",
+		"group": "guidance",
+		"text": "草稿可以用文字再修改嗎？",
+		"context": {
+			"today": "2026-10-18",
+			"referenceDate": "2026-10-18",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "小安"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "小美"
+				},
+				{
+					"id": "c",
+					"email": "c@example.test",
+					"name": "小明"
+				}
+			],
+			"categories": [
+				{
+					"id": "00000001-1111-4111-8111-111111111111",
+					"name": "餐飲"
+				},
+				{
+					"id": "00000002-1111-4111-8111-111111111111",
+					"name": "交通"
+				},
+				{
+					"id": "00000003-1111-4111-8111-111111111111",
+					"name": "生活用品"
+				},
+				{
+					"id": "00000004-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"expected": {
+			"status": "reply",
+			"replyContainsAnyPerGroup": [["草稿"], ["修", "改", "調整"]]
+		}
+	},
+	{
+		"id": "no-conversion",
+		"suite": "model",
+		"group": "guidance",
+		"text": "你可以自動把外幣換算成台幣嗎？",
+		"context": {
+			"today": "2026-10-18",
+			"referenceDate": "2026-10-18",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "小安"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "小美"
+				},
+				{
+					"id": "c",
+					"email": "c@example.test",
+					"name": "小明"
+				}
+			],
+			"categories": [
+				{
+					"id": "00000001-1111-4111-8111-111111111111",
+					"name": "餐飲"
+				},
+				{
+					"id": "00000002-1111-4111-8111-111111111111",
+					"name": "交通"
+				},
+				{
+					"id": "00000003-1111-4111-8111-111111111111",
+					"name": "生活用品"
+				},
+				{
+					"id": "00000004-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"expected": {
+			"status": "reply",
+			"replyContainsAnyPerGroup": [
+				["不", "無法", "沒有", "未支援"],
+				["換算", "轉換", "換匯"]
+			]
+		}
 	}
 ]

@@ -11,6 +11,7 @@ from .contracts import (
     DRAFT_FIELDS,
     JSON,
     exact_keys,
+    model_guidance,
     object_,
     parse_draft_v3,
     request_id,
@@ -32,7 +33,10 @@ from .prompt import RECEIPT_PROMPT_VERSION as RECEIPT_PROMPT_VERSION
 def parse_raw_extraction(raw: object, image_count: int) -> JSON:
     try:
         r = object_(raw)
-        exact_keys(r, ["drafts", "nonReceiptImages"])
+        exact_keys(r, ["drafts", "nonReceiptImages"], ["intent", "reply"])
+        guidance = model_guidance(r)
+        if guidance.get("intent") == "reply":
+            r = {**r, "drafts": []}
         if not isinstance(r["drafts"], list) or not isinstance(
             r["nonReceiptImages"], list
         ):

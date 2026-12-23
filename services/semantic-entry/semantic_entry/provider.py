@@ -124,6 +124,7 @@ class Provider:
         thoughts = usage.get("thoughtsTokenCount", 0)
         result: JSON = {
             "raw": envelope["extraction"],
+            **{k: envelope[k] for k in ("intent", "reply") if k in envelope},
             "analysis": envelope["analysis"],
             "model": self.model,
             "inputTokens": usage.get("promptTokenCount")

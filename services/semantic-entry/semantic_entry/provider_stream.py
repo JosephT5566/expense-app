@@ -107,7 +107,10 @@ class AnalysisDecoder:
                     key, end = json.JSONDecoder().raw_decode(self.buffer, self.pos)
                 except json.JSONDecodeError:
                     break
-                if key not in ("analysis", "extraction", "items") or key in self.keys:
+                if (
+                    key not in ("analysis", "extraction", "items", "intent", "reply")
+                    or key in self.keys
+                ):
                     raise ValueError("Invalid envelope key")
                 self.key = key
                 self.keys.add(key)

@@ -74,6 +74,8 @@ Valid requests return 204 even when tracing is disabled, the key is blank or exp
 
 ## Rollout order
 
+For #132, wait for the GitHub Pages frontend with support for `status: "reply"` and optional `reply` on `drafts`, `created` and `needs_input` to finish deploying. Refresh older cached tabs before manually dispatching `semantic-entry-deploy.yml` for Cloud Run. Older clients reject the new status and extra keys during strict response validation.
+
 For the clarification-options release, merge first, wait for the GitHub Pages frontend deployment to complete, then dispatch the semantic-entry deployment. The new frontend accepts both old and new response shapes; older cached bundles reject the added option fields. Reload stale open tabs before using the updated service.
 
 ## Hosted setup (operator action, not performed)

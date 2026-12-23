@@ -41,8 +41,8 @@ def test_receipt_prompt_trust_boundaries_and_rules(mode):
         assert "draftId 沿用輸入 id" in prompt
     # Old per-receipt split wording is replaced by the image-only per-item rule.
     assert "多筆收據逐筆輸出" not in prompt
-    assert DRAFT_VERSION == RECEIPT_PROMPT_VERSION == "semantic-receipt-v4-note-concise"
-    assert PROMPT_VERSION == "semantic-entry-v13-multi-text"
+    assert DRAFT_VERSION == RECEIPT_PROMPT_VERSION == "semantic-receipt-v5-guidance"
+    assert PROMPT_VERSION == "semantic-entry-v14-guidance"
     assert "nonReceiptImages" not in system_prompt(CONTEXT)
 
 

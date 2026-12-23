@@ -302,7 +302,7 @@ async def invoke(
     on_analysis: AnalysisCallback | None = None,
     on_correction: AnalysisCallback | None = None,
     *,
-    allow_multiple: bool = False,
+    version3: bool = False,
 ) -> JSON:
     request = parse_request(request)
     start = deps.clock()
@@ -441,7 +441,27 @@ async def invoke(
 
     def validate_extraction(state: State) -> JSON:
         try:
-            output = state["extraction"]["raw"]
+            extraction = state["extraction"]
+            if extraction.get("intent") == "reply":
+                if not version3:
+                    rejected = {
+                        "status": "rejected",
+                        "issues": [{"field": "intent", "code": "unsupported"}],
+                    }
+                    return {
+                        "validation": rejected,
+                        "result": {**rejected, "requestId": request["requestId"]},
+                    }
+                return {
+                    "validation": {"status": "reply"},
+                    "result": {
+                        "status": "reply",
+                        "requestId": request["requestId"],
+                        "reply": extraction["reply"],
+                        "metadata": metadata(extraction),
+                    },
+                }
+            output = extraction["raw"]
             items = (
                 [parse_extraction(item) for item in output]
                 if isinstance(output, list)
@@ -475,10 +495,10 @@ async def invoke(
                 },
             }
         if len(items) > 1:
-            if not allow_multiple or len(items) > MAX_DRAFTS:
+            if not version3 or len(items) > MAX_DRAFTS:
                 issue = (
                     {"field": "drafts", "code": "too_many_drafts"}
-                    if allow_multiple
+                    if version3
                     else {"field": "intent", "code": "unsupported"}
                 )
                 rejected = {"status": "rejected", "issues": [issue]}
@@ -828,6 +848,18 @@ async def invoke(
             state["result"]["status"],
             {"retried": True} if retried else None,
         )
+        reminder = state.get("extraction", {}).get("reply")
+        if (
+            version3
+            and reminder
+            and state["result"]["status"]
+            in (
+                "created",
+                "drafts",
+                "needs_input",
+            )
+        ):
+            return {"result": {**state["result"], "reply": reminder}}
         return {}
 
     graph = StateGraph(State)

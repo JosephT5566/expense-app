@@ -596,3 +596,22 @@ async def test_post_identity_without_conversation(capture, monkeypatch):
         monkeypatch.delenv("SEMANTIC_TRACE_KEY")
         assert await post(REQUEST_ID) != await post(REQUEST_ID)
         assert adapter.authenticate.await_count == 8
+
+
+async def test_private_reply_preserves_pending_category(capture, routed):
+    client, collect = capture
+    deps, adapter = routed
+    question, pending = await ask(deps)
+    deps.extract_entry.return_value.update(intent="reply", reply="private-reply")
+    turn = {"question": question["question"], "answer": "private-question"}
+    with observe("semantic-entry", client=client):
+        result = await invoke_v3({**pending, "history": [turn]}, "auth", deps)
+    assert result["status"] == "reply"
+    adapter.persist_expense.assert_not_awaited()
+    spans = collect()
+    assert tag(spans[0], "result") == "reply"
+    for private in ("private-question", "private-reply", pending["resumeToken"]):
+        assert all(private not in span.to_json() for span in spans)
+    assert (await invoke_v3(pending, "auth", deps))["status"] == "created"
+    assert adapter.consume_quota.await_count == 2
+    deps.extract_entry.assert_awaited_once()
