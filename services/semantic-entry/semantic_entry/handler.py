@@ -21,6 +21,7 @@ from .contracts import (
     request_id,
 )
 from .errors import SemanticError, log_failure
+from .feedback import parse_feedback, send_feedback
 from .graph import Dependencies, invoke
 from .graph_v3 import invoke_v3
 from .images import (
@@ -264,13 +265,12 @@ async def handle(request: Request, deps: Dependencies) -> Response:
             return error(e)
         except Exception:
             return error(SemanticError(502, "image_error"))
-    match = re.fullmatch(r"/semantic-entry/([^/]+)", path)
-    status_id = match[1] if match else None
-    if path != "/semantic-entry" and not status_id:
+    match = re.fullmatch(r"/semantic-entry/([^/]+)(/feedback)?", path)
+    path_id = match[1] if match else None
+    if path != "/semantic-entry" and not path_id:
         return error(SemanticError(404, "not_found"))
-    if (status_id and request.method != "GET") or (
-        not status_id and request.method != "POST"
-    ):
+    feedback = bool(match and match[2])
+    if request.method != ("GET" if path_id and not feedback else "POST"):
         return error(SemanticError(405, "method_not_allowed"))
     bearer = re.fullmatch(
         r"Bearer (\S+)", request.headers.get("authorization", ""), re.I
@@ -284,19 +284,33 @@ async def handle(request: Request, deps: Dependencies) -> Response:
     version3 = stream_v3 or json_v3
     try:
         async with asyncio.timeout(deps.http_deadline) as timeout_scope:
-            if status_id:
+            if path_id:
                 try:
-                    identifier = request_id(status_id)
+                    identifier = request_id(path_id)
                 except ValueError:
                     raise SemanticError(400, "invalid_request") from None
                 adapter = deps.create_adapter(bearer[1])
                 active_node = "authenticate"
                 with observe("authenticate"):
                     user = await adapter.authenticate()
-                    correlate(user, identifier, "status")
+                    if not feedback:
+                        correlate(user, identifier, "status")
                 active_node = "load_context"
                 with observe("load_context"):
                     await adapter.load_context(user)
+                if feedback:
+                    active_node = "feedback"
+                    payload = await parse_feedback(request)
+                    # Export has its own fail-open deadline after auth and validation.
+                    timeout_scope.reschedule(None)
+                    await send_feedback(
+                        getattr(request.app.state, "tracing", None),
+                        user["id"],
+                        identifier,
+                        payload,
+                        deps.log,
+                    )
+                    return Response(status_code=204, headers=cors)
                 active_node = "lookup"
                 with observe("lookup"):
                     saved = await (

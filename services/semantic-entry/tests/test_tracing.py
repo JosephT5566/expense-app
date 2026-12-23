@@ -182,9 +182,10 @@ def tag(span, key):
 
 def tree(spans, expected):
     root, *nodes = spans
-    assert root.parent is None
+    assert root.parent is None or root.parent.trace_id == root.context.trace_id
     assert [n.name for n in nodes] == expected.split()
     for n in nodes:
+        assert n.context.trace_id == root.context.trace_id
         assert n.parent.span_id == root.context.span_id
         assert root.start_time <= n.start_time <= n.end_time <= root.end_time
         assert n.attributes["langfuse.observation.status_message"] == "ok"
@@ -278,7 +279,9 @@ async def test_http_graph_traces(capture):
             == tag(retry, "requestKey")
             == tag(root, "requestKey")
         )
-        assert len({r.context.trace_id for r in (lookup, retry, root)}) == 3
+        assert (
+            lookup.context.trace_id != retry.context.trace_id == root.context.trace_id
+        )
         spans = text + images + revised + committed + replay + status
         session = first.attributes["session.id"]
         assert all(s.attributes["session.id"] == session for s in spans)
@@ -553,3 +556,43 @@ def test_strict_export_schema(capture):
         "input": 4,
         "output": 3,
     }
+
+
+async def test_post_identity_without_conversation(capture, monkeypatch):
+    client, collect = capture
+    deps, adapter, _ = make_setup()
+    app = create_app(deps)
+    app.state.tracing = client
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://localhost",
+        headers={"Authorization": "Bearer synthetic"},
+    ) as http:
+
+        async def post(identifier):
+            response = await http.post(
+                "/semantic-entry",
+                json={**REQUEST, "requestId": identifier},
+                headers={"Accept": "text/event-stream"},
+            )
+            assert "event: result" in response.text
+            root, *children = collect()
+            assert children[0].name == "authenticate"
+            assert all(
+                s.context.trace_id == root.context.trace_id
+                and s.end_time <= root.end_time
+                for s in children
+            )
+            return format(root.context.trace_id, "032x")
+
+        first = await post(REQUEST_ID)
+        assert first == tracing.trace_id("private-canary-key", "a", REQUEST_ID)
+        assert first == await post(REQUEST_ID.upper())
+        assert first != await post(str(uuid4()))
+        adapter.authenticate.return_value = {"id": "another", "email": "a@example.test"}
+        assert first != await post(REQUEST_ID)
+        monkeypatch.setenv("SEMANTIC_TRACE_KEY", " ")
+        assert await post(REQUEST_ID) != await post(REQUEST_ID)
+        monkeypatch.delenv("SEMANTIC_TRACE_KEY")
+        assert await post(REQUEST_ID) != await post(REQUEST_ID)
+        assert adapter.authenticate.await_count == 8
