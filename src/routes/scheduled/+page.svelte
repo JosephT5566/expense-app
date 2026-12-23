@@ -51,7 +51,6 @@
 	let errorMessage = $state('');
 	let initialExpense = $state<Partial<ExpenseRow>>({});
 	let deletingId = $state<string | null>(null);
-	let loadedForEmail = $state<string | null>(null);
 	const rows = scheduledExpensesStore.items;
 	const loading = scheduledExpensesStore.loading;
 
@@ -69,23 +68,6 @@
 	const dialogTitle = $derived(
 		editingId ? '編輯預定支出' : activeTab === 'one_time' ? '新增單次預定支出' : '新增定期支出'
 	);
-
-	$effect(() => {
-		const userEmail = $currentUser?.email ?? '';
-
-		if (!userEmail) {
-			scheduledExpensesStore.clearAll();
-			loadedForEmail = null;
-			return;
-		}
-
-		if (loadedForEmail === userEmail) {
-			return;
-		}
-
-		loadedForEmail = userEmail;
-		void scheduledExpensesStore.loadPending();
-	});
 
 	function openCreate() {
 		resetForm(activeTab);

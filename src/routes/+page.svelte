@@ -11,6 +11,8 @@
 	import * as Dialog from '$lib/components/shadcn/dialog';
 	import * as Carousel from '$lib/components/shadcn/carousel';
 	import type { CarouselAPI } from '$lib/components/shadcn/carousel/context';
+	import ChevronLeft from '@lucide/svelte/icons/chevron-left';
+	import ChevronRight from '@lucide/svelte/icons/chevron-right';
 	import { Button } from '$lib/components/shadcn/button';
 	import ExpenseDrawerContent from '$lib/components/ExpenseDrawerContent.svelte';
 
@@ -186,6 +188,44 @@
 		navigationRevision += 1;
 	}
 
+	function stepDay(direction: -1 | 1) {
+		const target = offsetDate(selectedDate, direction);
+		if (target > toDateOnlyStr(today)) {
+			return;
+		}
+
+		const index = dateList.indexOf(target);
+		if (carouselApi && !recentering && index >= 0) {
+			carouselApi.scrollTo(index);
+		} else {
+			navigateDate(target);
+		}
+	}
+
+	function handleDayKey(event: KeyboardEvent) {
+		if (
+			(event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') ||
+			event.defaultPrevented ||
+			event.isComposing ||
+			event.ctrlKey ||
+			event.metaKey ||
+			event.altKey ||
+			event.shiftKey ||
+			drawerOpen ||
+			(event.target instanceof HTMLElement &&
+				(event.target.isContentEditable ||
+					event.target.closest('input, textarea, select'))) ||
+			document.querySelector(
+				'dialog[open], [popover]:popover-open, [data-popover-content][data-state="open"], :is([role="dialog"], [role="alertdialog"], [role="listbox"], [role="menu"]):not([data-state="closed"], [hidden], [aria-hidden="true"])'
+			)
+		) {
+			return;
+		}
+
+		event.preventDefault();
+		stepDay(event.key === 'ArrowLeft' ? -1 : 1);
+	}
+
 	// Group once when store rows change, rather than scanning every row in each card.
 	const expensesByDate = $derived.by(() => {
 		const grouped = new SvelteMap<string, ExpenseRow[]>();
@@ -263,6 +303,8 @@
 		};
 	});
 </script>
+
+<svelte:window onkeydown={handleDayKey} />
 
 <div class="py-2">
 	<div
@@ -349,6 +391,25 @@
 				</Carousel.Item>
 			{/each}
 		</Carousel.Content>
+		<Button
+			variant="outline"
+			size="icon-lg"
+			aria-label="前一天"
+			class="absolute left-1 top-1/2 hidden -translate-y-1/2 rounded-full shadow-md md:inline-flex"
+			onclick={() => stepDay(-1)}
+		>
+			<ChevronLeft />
+		</Button>
+		<Button
+			variant="outline"
+			size="icon-lg"
+			aria-label="後一天"
+			class="absolute right-1 top-1/2 hidden -translate-y-1/2 rounded-full shadow-md md:inline-flex"
+			disabled={isToday(selectedDate)}
+			onclick={() => stepDay(1)}
+		>
+			<ChevronRight />
+		</Button>
 	</Carousel.Root>
 </div>
 

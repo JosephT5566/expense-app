@@ -272,3 +272,59 @@ test('swipes reuse buffered DOM and data, edge shifts retain shared cards, and d
 	await expectWindow(page, initialDates);
 	await retainedCard.dispose();
 });
+
+test('daily arrow buttons are hidden on mobile', async ({ page }) => {
+	await openHome(page);
+	for (const name of ['前一天', '後一天']) {
+		const button = page.getByRole('button', { name, includeHidden: true });
+		await expect(button).toHaveCount(1);
+		await expect(button).toBeHidden();
+	}
+});
+
+test.describe('desktop daily navigation', () => {
+	test.use({ viewport: { width: 1440, height: 900 } });
+
+	test('buttons move one day and stop at today', async ({ page }) => {
+		await openHome(page);
+		const older = page.getByRole('button', { name: '前一天' });
+		const newer = page.getByRole('button', { name: '後一天' });
+		await expect(older).toBeVisible();
+		await expect(newer).toBeVisible();
+		await expect(newer).toBeDisabled();
+		await older.click();
+		await expect(page.getByLabel('Expense date')).toHaveValue('2026-09-30');
+		await newer.click();
+		await expect(page.getByLabel('Expense date')).toHaveValue('2026-10-01');
+		await expect(newer).toBeDisabled();
+	});
+
+	test('rapid key presses cross the buffer and cannot pass today', async ({ page }) => {
+		await openHome(page);
+		const date = page.getByLabel('Expense date');
+		for (let i = 0; i < 5; i++) {
+			await page.keyboard.press('ArrowLeft');
+		}
+		await expect(date).toHaveValue('2026-09-26');
+		for (let i = 0; i < 6; i++) {
+			await page.keyboard.press('ArrowRight');
+		}
+		await expect(date).toHaveValue('2026-10-01');
+		await expectWindow(page, ['2026-09-28', '2026-09-29', '2026-09-30', '2026-10-01']);
+	});
+
+	test('date input and open editor keep arrow keys', async ({ page }) => {
+		await openHome(page);
+		const date = page.getByLabel('Expense date');
+		await date.press('ArrowLeft');
+		await expect(date).toHaveValue('2026-10-01');
+		await page
+			.locator('[data-date="2026-10-01"]')
+			.getByRole('button', { name: '今日第一筆記帳' })
+			.click();
+		const dialog = page.getByRole('dialog');
+		await expect(dialog).toBeVisible();
+		await dialog.press('ArrowLeft');
+		await expect(date).toHaveValue('2026-10-01');
+	});
+});

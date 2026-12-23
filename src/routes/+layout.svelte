@@ -37,7 +37,14 @@
 
 	let mainEl: HTMLElement | undefined;
 
-	afterNavigate(({ type }) => {
+	afterNavigate(({ type, to }) => {
+		if (
+			type !== 'enter' &&
+			$currentUser?.email &&
+			(to?.route.id === '/' || to?.route.id === '/scheduled')
+		) {
+			void loadPendingScheduledExpenses({ force: true });
+		}
 		if (type !== 'popstate') {
 			mainEl?.scrollTo({ top: 0 });
 		}
@@ -70,7 +77,6 @@
 		ensureMonthLoaded(month).then(() => {
 			Logger.log('User signed in, the first time we fetch month data for:', month);
 		});
-		loadPendingScheduledExpenses();
 	}
 
 	onMount(() => {
@@ -89,15 +95,40 @@
 
 		const unsubAuthListener = startAuthListener();
 
-		const unsubUser = currentUser.subscribe(async ($user) => {
+		let activeEmail: string | undefined;
+		let lastRefresh = 0;
+		function refreshOnReturn() {
+			if (
+				!activeEmail ||
+				document.visibilityState !== 'visible' ||
+				Date.now() - lastRefresh < 1000
+			) {
+				return;
+			}
+			lastRefresh = Date.now();
+			void loadPendingScheduledExpenses({ force: true });
+		}
+		document.addEventListener('visibilitychange', refreshOnReturn);
+		window.addEventListener('focus', refreshOnReturn);
+
+		const unsubUser = currentUser.subscribe(($user) => {
+			if (!$user || activeEmail !== $user.email) {
+				if (!$user || activeEmail) {
+					clearAllScheduledExpenses();
+					void clearAllScheduledExpensesCache();
+				}
+				activeEmail = $user?.email;
+				lastRefresh = Date.now();
+				if (activeEmail) {
+					void loadPendingScheduledExpenses();
+				}
+			}
 			Logger.log('User changed:', $user?.email);
 			if (!$user) {
 				// callback logout handler
 				clearAllExpenses();
 				clearAllExpensesCache();
 				void clearMonthlyBalancesCache();
-				clearAllScheduledExpenses();
-				clearAllScheduledExpensesCache();
 				goto(resolve('/'));
 			} else {
 				// User sign in. Trigger load in the layout.ts to refetch data
@@ -106,6 +137,8 @@
 		});
 
 		return () => {
+			document.removeEventListener('visibilitychange', refreshOnReturn);
+			window.removeEventListener('focus', refreshOnReturn);
 			unsubExpenseStore?.();
 			unsubAuthListener?.();
 			unsubUser?.();

@@ -6,11 +6,9 @@ import {
 	type UpsertScheduledExpenseInput,
 	upsertScheduledExpense
 } from '$lib/data/scheduled-expenses.fetcher';
+import { getPendingScheduledFromCacheFirst } from '$lib/data/scheduled-cache-first';
 import {
-	getPendingScheduledFromCacheFirst,
-	revalidatePendingScheduledInBackground
-} from '$lib/data/scheduled-cache-first';
-import {
+	setScheduledExpensesCache,
 	persistScheduledExpenseDelete,
 	persistScheduledExpensePatch
 } from '$lib/cache/scheduledExpenses';
@@ -38,24 +36,64 @@ export function setPendingItems(rows: ScheduledExpenseRow[]) {
 	loaded.set(true);
 }
 
-export async function loadPending(params: { force?: boolean } = {}) {
-	if (!params.force && get(loaded)) {
+let revision = 0;
+let inFlight: number | undefined;
+
+export async function loadPending({ force = false } = {}) {
+	if (inFlight === revision || (!force && get(loaded))) {
 		return;
 	}
 
-	loading.set(true);
+	const start = revision;
+	const isCurrent = () => start === revision;
+	inFlight = start;
+	loading.set(!get(loaded));
 	error.set(null);
 
+	function failed(errorValue: unknown) {
+		if (!isCurrent()) {
+			return;
+		}
+		if (!get(loaded)) {
+			error.set(errorValue);
+		}
+		Logger.error('Load scheduled expenses failed:', errorValue);
+	}
+
+	function finish() {
+		if (inFlight === start) {
+			inFlight = undefined;
+			loading.set(false);
+		}
+	}
+
 	try {
-		const rows = params.force
-			? await revalidatePendingScheduledInBackground()
-			: await getPendingScheduledFromCacheFirst();
-		setPendingItems(rows);
+		const result = await getPendingScheduledFromCacheFirst(force, isCurrent);
+		if (!result) {
+			finish();
+			return;
+		}
+		const { cached, fresh } = result;
+		if (cached && isCurrent()) {
+			setPendingItems(cached);
+			loading.set(false);
+		}
+		const refresh = fresh
+			.then(({ items }) => {
+				if (!isCurrent()) {
+					return;
+				}
+				setPendingItems(items);
+				return setScheduledExpensesCache(items);
+			})
+			.catch(failed)
+			.finally(finish);
+		if (!cached) {
+			await refresh;
+		}
 	} catch (e) {
-		error.set(e);
-		Logger.error('Load scheduled expenses failed:', e);
-	} finally {
-		loading.set(false);
+		failed(e);
+		finish();
 	}
 }
 
@@ -105,16 +143,21 @@ export async function approve(id: string) {
 }
 
 export function clearAll() {
+	revision++;
+	inFlight = undefined;
+	loading.set(false);
 	items.set([]);
 	error.set(null);
 	loaded.set(false);
 }
 
 function upsertLocal(row: ScheduledExpenseRow) {
+	revision++;
 	items.update((prev) => sortPending([row, ...prev.filter((item) => item.id !== row.id)]));
 }
 
 function removeLocal(id: string) {
+	revision++;
 	items.update((prev) => prev.filter((row) => row.id !== id));
 }
 

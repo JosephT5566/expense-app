@@ -1,12 +1,12 @@
 import { writable, get } from 'svelte/store';
-import { get as idbGet, set as idbSet, keys, del } from 'idb-keyval';
+import { get as idbGet, set as idbSet, del } from 'idb-keyval';
 import type { ScheduledExpenseRow } from '$lib/types/expense';
 import { SCHEDULED_EXPENSE_CACHE_KEY } from '$lib/utils/cache';
 
 type CacheEntry = { data: ScheduledExpenseRow[]; ts: number };
 
 const mem = writable<CacheEntry | null>(null);
-const STALE_MS = 24 * 60 * 60 * 1000;
+let generation = 0;
 
 export async function getScheduledExpensesFromCache(): Promise<ScheduledExpenseRow[] | null> {
 	const hit = get(mem);
@@ -14,8 +14,9 @@ export async function getScheduledExpensesFromCache(): Promise<ScheduledExpenseR
 		return hit.data;
 	}
 
+	const start = generation;
 	const idbHit = (await idbGet<CacheEntry>(SCHEDULED_EXPENSE_CACHE_KEY)) ?? null;
-	if (idbHit) {
+	if (idbHit && start === generation) {
 		mem.set(idbHit);
 		return idbHit.data;
 	}
@@ -24,23 +25,16 @@ export async function getScheduledExpensesFromCache(): Promise<ScheduledExpenseR
 }
 
 export async function setScheduledExpensesCache(data: ScheduledExpenseRow[]) {
+	generation++;
 	const entry = { data, ts: Date.now() };
 	mem.set(entry);
 	await idbSet(SCHEDULED_EXPENSE_CACHE_KEY, entry);
 }
 
-export function isScheduledExpensesCacheStale() {
-	const hit = get(mem);
-	if (!hit) {
-		return true;
-	}
-	return Date.now() - hit.ts > STALE_MS;
-}
-
 export async function clearAllScheduledExpensesCache() {
-	const all = (await keys()).map(String).filter((k) => k === SCHEDULED_EXPENSE_CACHE_KEY);
-	await Promise.all(all.map((k) => del(k)));
+	generation++;
 	mem.set(null);
+	await del(SCHEDULED_EXPENSE_CACHE_KEY);
 }
 
 export async function persistScheduledExpensePatch(row: ScheduledExpenseRow) {
