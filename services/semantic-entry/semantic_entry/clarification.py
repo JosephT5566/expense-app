@@ -353,9 +353,14 @@ def apply_answers(
     """
     result = deepcopy(raw)
     custom = False
-    for index, turn in enumerate(request.get("history", [])):
+    history = request.get("history", [])
+    for index, turn in enumerate(history):
         structured = "optionId" in turn
         matched = False
+        # make_question embeds numbered options only for small, complete lists.
+        # Keep those protected even if a new extraction changes the payer,
+        # amount or split and we can no longer reproduce the original labels.
+        option_only = "\n1. " in turn["question"]
         candidates: list[tuple[str, JSON | None]] = [
             (field, None) for field in (*ENTITY_FIELDS, "sharedIntent", "amountBasis")
         ]
@@ -394,6 +399,7 @@ def apply_answers(
             )
             if expected["question"] != turn["question"]:
                 continue
+            option_only = bool(expected["options"]) and not expected["allowFreeText"]
             if structured:
                 if expected["questionId"] != turn.get("questionId"):
                     continue
@@ -558,7 +564,7 @@ def apply_answers(
                 ):
                     result["unsupportedReason"] = None
             break
-        if structured and not matched:
+        if not matched and (structured or (index == len(history) - 1 and option_only)):
             return result, False, False
     # A sole category is unambiguous. An explicit unresolved payer must never
     # silently become the caller, even when that is the only allowed member.

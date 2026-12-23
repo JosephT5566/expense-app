@@ -180,6 +180,7 @@
 		if (chat.clarification?.purpose === 'split' && chat.selectedOption === 'custom') {
 			chat.draftEditorRequested = true;
 		}
+		chat.clarification = null;
 	}
 
 	async function confirmOption() {
@@ -836,8 +837,8 @@
 		}
 		chat.phase = 'input';
 		if (failedReply?.history?.length) {
-			chat.attempt = failedReply;
 			chat.history = failedReply.history.slice(0, -1);
+			chat.attempt = { ...failedReply, history: chat.history };
 			chat.question = failedReply.history[failedReply.history.length - 1].question;
 			chat.clarification = failedClarification;
 			chat.selectedOption = failedOption;
@@ -877,7 +878,7 @@
 			chat.attempt?.action === 'commit' ||
 			result.expenses.length > 1
 		) {
-			chat.conversation = chat.conversation.filter((entry) => !entry.drafts);
+			chat.removeDraftCards();
 			chat.session = null;
 			editingDrafts = false;
 			chat.revised = false;
@@ -1064,7 +1065,6 @@
 		if (action === 'revise') {
 			chat.conversation.push({ role: 'user', text: chat.text.trim() });
 			chat.text = '';
-			chat.revised = true;
 		}
 		const version = ++chat.revision;
 		chat.controller = new AbortController();
@@ -1128,6 +1128,9 @@
 			if (result.status === 'reply') {
 				showReply(result.reply);
 			} else if (result.status === 'drafts') {
+				if (action === 'revise') {
+					chat.revised = true;
+				}
 				const responseAnalysis = chat.analysis;
 				receiveDrafts(result);
 				if (action === 'revise') {
@@ -1217,7 +1220,7 @@
 				chat.attempt = null;
 				chat.focusedId = null;
 				chat.phase = 'input';
-				chat.conversation = chat.conversation.filter((entry) => !entry.drafts);
+				chat.removeDraftCards();
 				chat.session = null;
 				editingDrafts = false;
 				chat.revised = false;
@@ -1267,13 +1270,7 @@
 			await executeDraft('revise');
 			return;
 		}
-		if (
-			chat.readOnly ||
-			chat.processing ||
-			chat.converting ||
-			!$user ||
-			(chat.optionQuestion && !optionId && chat.clarification?.allowFreeText === false)
-		) {
+		if (chat.readOnly || chat.processing || chat.converting || !$user) {
 			return;
 		}
 		if (!retryId && atLimit()) {
@@ -1354,12 +1351,7 @@
 											: {})
 									}
 								: { text: previous?.text ?? chat.text }),
-							...(nextHistory.length &&
-							(!previous?.images ||
-								chat.optionQuestion ||
-								chat.history.some((turn) => turn.optionId))
-								? { history: nextHistory }
-								: {})
+							...(nextHistory.length ? { history: nextHistory } : {})
 						});
 				chat.ensureStarted();
 				const items = pending.add(
@@ -1402,17 +1394,22 @@
 		if (!id) {
 			return;
 		}
+		const optionFreeText = chat.optionFreeText;
 		const resumeToken =
-			optionId && !operation?.images ? chat.clarification?.resumeToken : undefined;
-		if (chat.clarification) {
-			delete chat.clarification.resumeToken;
-		}
+			(optionId || optionFreeText) && !operation?.images
+				? chat.clarification?.resumeToken
+				: undefined;
 		if (chat.phase === 'needs_input' || chat.phase === 'uncertain') {
 			chat.conversation.push({
 				role: 'assistant',
 				text:
 					chat.phase === 'needs_input'
-						? [chat.question, chat.clarification?.reply].filter(Boolean).join('\n')
+						? [
+								optionId ? chat.question.split('\n1. ')[0] : chat.question,
+								chat.clarification?.reply
+							]
+								.filter(Boolean)
+								.join('\n')
 						: chat.message || '先前請求結果待確認。',
 				...(chat.phase === 'needs_input'
 					? {
@@ -1506,7 +1503,7 @@
 							}
 						: {})
 				});
-				const result = await submitSemanticEntry(
+				const response = await submitSemanticEntry(
 					request,
 					chat.controller.signal,
 					() => {
@@ -1530,10 +1527,17 @@
 				if (!stillCurrent(version, owner)) {
 					return;
 				}
+				const result =
+					optionFreeText && response.status !== 'reply'
+						? { status: 'reply' as const, reply: '請從選項中選擇。' }
+						: response;
 				if (result.status === 'created') {
 					await accept(result, version, owner);
 				} else if (hadUncertainty && !restoredResend) {
 					chat.phase = 'uncertain';
+					if (result.status === 'reply') {
+						chat.conversation.push({ role: 'assistant', text: result.reply });
+					}
 					chat.message = '本次解析未完成寫入，但先前請求結果仍待確認。';
 				} else {
 					clearPending(owner);
@@ -1833,7 +1837,7 @@
 							aria-label={entry.role === 'user' ? '你的訊息' : '助手訊息'}
 							class="whitespace-pre-wrap break-words"
 						>
-							{entry.optionId ? entry.text.split('\n1. ')[0] : entry.text}
+							{entry.text}
 						</p>
 						{#if entry.expenses}<FeedbackButtons
 								feedback={entry}
@@ -2038,66 +2042,64 @@
 			class="hidden"
 			onchange={selectImages}
 		/>
-		{#if !chat.optionQuestion || chat.clarification?.allowFreeText !== false}
-			<div
-				class="bg-background flex touch-manipulation items-end gap-2 rounded-2xl border p-2 focus-within:ring-2 focus-within:ring-ring"
+		<div
+			class="bg-background flex touch-manipulation items-end gap-2 rounded-2xl border p-2 focus-within:ring-2 focus-within:ring-ring"
+		>
+			<Button
+				size="icon"
+				variant="ghost"
+				class="shrink-0"
+				aria-label="附加圖片"
+				disabled={chat.attachmentsDisabled}
+				onclick={() => fileInput.click()}><Paperclip class="h-4 w-4" /></Button
 			>
-				<Button
-					size="icon"
-					variant="ghost"
-					class="shrink-0"
-					aria-label="附加圖片"
-					disabled={chat.attachmentsDisabled}
-					onclick={() => fileInput.click()}><Paperclip class="h-4 w-4" /></Button
-				>
-				<textarea
-					bind:this={composerElement}
-					id="semantic-entry-text"
-					aria-label={chat.phase === 'drafts'
-						? '補充草稿'
-						: chat.composingReply
-							? '補充資訊'
-							: '記帳內容'}
-					aria-describedby="semantic-entry-hint"
-					bind:value={
-						() => (chat.composingReply ? chat.reply : chat.text),
-						(value) => {
-							if (chat.composingReply) {
-								chat.reply = value;
-							} else {
-								chat.text = value;
-							}
+			<textarea
+				bind:this={composerElement}
+				id="semantic-entry-text"
+				aria-label={chat.phase === 'drafts'
+					? '補充草稿'
+					: chat.composingReply
+						? '補充資訊'
+						: '記帳內容'}
+				aria-describedby="semantic-entry-hint"
+				bind:value={
+					() => (chat.composingReply ? chat.reply : chat.text),
+					(value) => {
+						if (chat.composingReply) {
+							chat.reply = value;
+						} else {
+							chat.text = value;
 						}
 					}
-					disabled={chat.converting ||
-						!chat.canCompose ||
-						(chat.phase === 'input' && chat.attempt !== null)}
-					rows="1"
-					class="min-w-0 flex-1 touch-manipulation resize-none overflow-y-hidden bg-transparent px-2 py-1 text-base focus-visible:outline-none md:text-sm"
-					placeholder={chat.phase === 'drafts'
-						? '例如：第三筆是午餐'
-						: chat.composingReply
-							? '輸入你的回答…'
-							: '例如：今天午餐100元'}
-				></textarea>
-				<Button
-					size="icon"
-					class="shrink-0 rounded-xl"
-					aria-label={chat.composingReply || chat.phase === 'drafts'
-						? '送出補充'
-						: '送出記帳'}
-					title={chat.composingReply || chat.phase === 'drafts' ? '送出補充' : '送出記帳'}
-					disabled={!$user ||
-						chat.converting ||
-						!chat.canCompose ||
-						(chat.composerCount === 0 && chat.selectedImages.length === 0) ||
-						chat.composerCount > 500}
-					onclick={() => execute()}
-				>
-					<Send class="h-4 w-4" aria-hidden="true" />
-				</Button>
-			</div>
-		{/if}
+				}
+				disabled={chat.converting ||
+					!chat.canCompose ||
+					(chat.phase === 'input' && chat.attempt !== null)}
+				rows="1"
+				class="min-w-0 flex-1 touch-manipulation resize-none overflow-y-hidden bg-transparent px-2 py-1 text-base focus-visible:outline-none md:text-sm"
+				placeholder={chat.phase === 'drafts'
+					? '例如：第三筆是午餐'
+					: chat.composingReply
+						? '輸入你的回答…'
+						: '例如：今天午餐100元'}
+			></textarea>
+			<Button
+				size="icon"
+				class="shrink-0 rounded-xl"
+				aria-label={chat.composingReply || chat.phase === 'drafts'
+					? '送出補充'
+					: '送出記帳'}
+				title={chat.composingReply || chat.phase === 'drafts' ? '送出補充' : '送出記帳'}
+				disabled={!$user ||
+					chat.converting ||
+					!chat.canCompose ||
+					(chat.composerCount === 0 && chat.selectedImages.length === 0) ||
+					chat.composerCount > 500}
+				onclick={() => execute()}
+			>
+				<Send class="h-4 w-4" aria-hidden="true" />
+			</Button>
+		</div>
 	</div>
 	<div
 		role="status"

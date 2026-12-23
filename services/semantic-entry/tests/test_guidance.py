@@ -12,6 +12,7 @@ from semantic_entry.capabilities import (
 from semantic_entry.capabilities import (
     GUIDANCE as CAPABILITY_GUIDANCE,
 )
+from semantic_entry.clarification import make_question
 from semantic_entry.contracts import (
     MAX_DRAFTS,
     MAX_IMAGES,
@@ -162,3 +163,71 @@ async def test_legacy_text_client_receives_only_legacy_shapes():
     deps.extract_entry.return_value.pop("intent")
     result = await invoke(REQUEST, "t", deps)
     assert result["status"] == "created" and "reply" not in result
+
+
+@pytest.mark.parametrize("image", [False, True])
+@pytest.mark.parametrize("reply", [False, True])
+async def test_option_only_question_cannot_write(image, reply):
+    deps, adapter, _ = make_setup()
+    question = make_question("categoryId", REQUEST, CONTEXT)
+    request = {
+        **(IMAGE_REQUEST if image else REQUEST),
+        "action": "analyze",
+        "conversationStartedAt": "2026-11-26T03:00:00Z",
+        "history": [
+            {
+                "question": question["question"],
+                "questionId": question["questionId"],
+                "answer": QUESTION,
+            }
+        ],
+    }
+    if reply:
+        if image:
+            deps.extract_drafts.return_value["raw"].update(GUIDANCE)
+        else:
+            deps.extract_entry.return_value.update(GUIDANCE)
+    result = parse_response_v3(await invoke_v3(request, "t", deps))
+    assert result["status"] == ("reply" if reply else "rejected")
+    adapter.persist_expense.assert_not_awaited()
+    adapter.persist_expenses.assert_not_awaited()
+
+
+@pytest.mark.parametrize("image", [False, True])
+@pytest.mark.parametrize(
+    ("field", "count", "answer", "status"),
+    [
+        ("categoryId", 1, "1", "created"),
+        ("categoryId", 1, "其他", "created"),
+        ("categoryId", 5, QUESTION, "rejected"),
+        # The follow-up extraction has a different amount from the original prompt.
+        ("amountBasis", 1, QUESTION, "rejected"),
+        ("categoryId", 101, QUESTION, "created"),
+        ("note", 1, "午餐", "created"),
+    ],
+)
+async def test_free_text_option_boundaries(image, field, count, answer, status):
+    deps, adapter, _ = make_setup()
+    ctx = adapter.load_context.return_value
+    ctx["categories"].extend(
+        {"id": str(i), "name": f"分類{i}"} for i in range(1, count)
+    )
+    question = make_question(field, REQUEST, ctx, extraction={"amount": 120})
+    request = {
+        **(IMAGE_REQUEST if image else REQUEST),
+        "action": "analyze",
+        "conversationStartedAt": "2026-11-26T03:00:00Z",
+        "history": [
+            {
+                "question": question["question"],
+                "questionId": question["questionId"],
+                "answer": answer,
+            }
+        ],
+    }
+    result = parse_response_v3(await invoke_v3(request, "t", deps))
+    assert result["status"] == status
+    if status == "rejected":
+        assert result["issues"] == [{"field": "history", "code": "invalid"}]
+        adapter.persist_expense.assert_not_awaited()
+        adapter.persist_expenses.assert_not_awaited()

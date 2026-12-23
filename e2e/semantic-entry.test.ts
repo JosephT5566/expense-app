@@ -3880,7 +3880,7 @@ for (const image of [false, true]) {
 		await submit(page);
 		const confirm = page.getByRole('button', { name: '確認', exact: true });
 		await expect(confirm).toBeDisabled();
-		await expect(page.getByRole('textbox', { name: '補充資訊', exact: true })).toHaveCount(0);
+		await expect(page.getByRole('textbox', { name: '補充資訊', exact: true })).toBeEditable();
 		await page.getByRole('radio', { name: '合成乙', exact: true }).check();
 		expect(state.posts).toHaveLength(1);
 		await expect(confirm).toBeEnabled();
@@ -4159,6 +4159,7 @@ test('failed option reply restores radio choices and preserves conversation iden
 					status: 'needs_input',
 					requestId: body!.requestId,
 					questionId,
+					resumeToken: 'v1.test.A_-0.sig',
 					question,
 					options: [
 						{ id: 'member-0', label: '合成甲' },
@@ -4176,18 +4177,24 @@ test('failed option reply restores radio choices and preserves conversation iden
 				json: { error: { code: 'service_error', uncertain: false } }
 			});
 		}
-		return route.fulfill({ json: created(body!.requestId) });
+		return route.fulfill({
+			json: state.posts.length === 3 ? guidance(body!.requestId) : created(body!.requestId)
+		});
 	});
 	await submit(page);
 	await page.getByRole('radio', { name: '合成乙', exact: true }).check();
 	await page.getByRole('button', { name: '確認', exact: true }).click();
 	await page.getByRole('button', { name: '修改後重新送出', exact: true }).click();
-	await expect(page.getByRole('textbox', { name: '補充資訊', exact: true })).toHaveCount(0);
+	await expect(page.getByRole('textbox', { name: '補充資訊', exact: true })).toBeEditable();
+	await page.getByLabel('補充資訊', { exact: true }).fill('怎麼修改？');
+	await page.getByRole('button', { name: '送出補充', exact: true }).click();
+	await expect(page.getByText(guidance('').reply)).toBeVisible();
 	await expect(page.getByRole('radio', { name: '合成乙', exact: true })).toBeChecked();
 	await page.getByRole('radio', { name: '合成甲', exact: true }).check();
 	await page.getByRole('button', { name: '確認', exact: true }).click();
 	await expect(page.getByText('已新增', { exact: true })).toBeVisible();
-	expect(state.posts[2]).toEqual({
+	expect(state.posts[3]).toEqual({
+		resumeToken: 'v1.test.A_-0.sig',
 		...state.posts[0],
 		history: [{ question, answer: '合成甲', questionId, optionId: 'member-0' }]
 	});
@@ -4254,7 +4261,7 @@ for (const image of [false, true]) {
 		} else {
 			await expect(page.getByText('已新增', { exact: true })).toBeVisible();
 		}
-		expect(state.posts[1].history).toEqual(image ? undefined : [{ question, answer: '100元' }]);
+		expect(state.posts[1].history).toEqual([{ question, answer: '100元' }]);
 	});
 }
 
@@ -5342,11 +5349,17 @@ for (const image of [false, true]) {
 test('guidance preserves the clarification token and options without spending a turn', async ({
 	page
 }) => {
-	const question = '這筆支出屬於哪個既有分類？';
+	const question = '這筆支出屬於哪個既有分類？\n1. 餐飲\n2. 交通';
 	const questionId = '11111111-1111-4111-8111-111111111111';
 	const resumeToken = 'v1.test.A_-0.sig';
 	const state = await setup(page, async (route, body) => {
-		const id = body!.requestId;
+		if (!body) {
+			return statusJson(route, 'completed');
+		}
+		const id = body.requestId;
+		if (body.history?.[0].answer === '餐飲' && !body.history[0].optionId) {
+			return route.fulfill({ json: created(id) });
+		}
 		await route.fulfill({
 			json: !body!.history
 				? {
@@ -5356,7 +5369,7 @@ test('guidance preserves the clarification token and options without spending a 
 						questionId,
 						resumeToken,
 						purpose: 'category',
-						allowFreeText: true,
+						allowFreeText: false,
 						options: [
 							{ id: '0', label: '餐飲' },
 							{ id: '1', label: '交通' }
@@ -5371,6 +5384,14 @@ test('guidance preserves the clarification token and options without spending a 
 	});
 	await submit(page);
 	await expect(page.getByText('可直接選分類。')).toBeVisible();
+	await page.getByLabel('補充資訊', { exact: true }).fill('餐飲');
+	await page.getByRole('button', { name: '送出補充', exact: true }).click();
+	await expect(page.getByText('請從選項中選擇。')).toBeVisible();
+	expect(state.posts[1]).toEqual({
+		...state.posts[0],
+		resumeToken,
+		history: [{ question, questionId, answer: '餐飲' }]
+	});
 	for (let i = 1; i <= 3; i++) {
 		await page.getByRole('textbox', { name: '補充資訊', exact: true }).fill('怎麼選？');
 		await page.getByRole('button', { name: '送出補充', exact: true }).click();
@@ -5384,11 +5405,15 @@ test('guidance preserves the clarification token and options without spending a 
 	await page.getByRole('radio', { name: '餐飲', exact: true }).check();
 	await page.getByRole('button', { name: '確認', exact: true }).click();
 	await expect(page.getByText('可以回首頁查看。')).toBeVisible();
-	expect(state.posts[4]).toEqual({
+	expect(state.posts[5]).toEqual({
 		...state.posts[0],
 		resumeToken,
 		history: [{ question, questionId, answer: '餐飲', optionId: '0' }]
 	});
+	await expect(page.getByLabel('助手訊息').filter({ hasText: '可直接選分類。' })).toBeVisible();
+	await page.reload();
+	await expect(page.getByText('已完成，請開新對話', { exact: false }).first()).toBeVisible();
+	await expect(page.getByText('可以回首頁查看。', { exact: false })).toBeVisible();
 });
 
 test('draft guidance keeps manual exclusions and original feedback source after reload', async ({
@@ -5426,4 +5451,116 @@ test('draft guidance keeps manual exclusions and original feedback source after 
 	await expect.poll(() => headers.length).toBe(3);
 	expect(headers[2]['x-semantic-source']).toBe(state.posts[0].requestId);
 	expect(state.posts[2].drafts).toEqual(state.posts[1].drafts);
+	await expect(createdSummary(page)).toBeVisible();
+	await expect(page.getByText('可繼續補充草稿。')).toBeVisible();
+});
+
+for (const stage of ['option', 'image', 'drafts']) {
+	test('restored guidance resend returns to ' + stage, async ({ page }) => {
+		const question = '由誰付款？';
+		const resumeToken = 'v1.test.A_-0.sig';
+		const state = await setup(page, async (route, body) => {
+			if (!body) {
+				return statusJson(route, 'not_found');
+			}
+			const id = body.requestId;
+			if (state.posts.length === 2) {
+				return;
+			}
+			if (state.posts.length === 3) {
+				return route.fulfill({ json: guidance(id) });
+			}
+			if (stage === 'drafts') {
+				return route.fulfill({ json: draftResponse(id, [1, 2, 3].map(makeDraft)) });
+			}
+			if (body.history) {
+				return route.fulfill({ json: created(id) });
+			}
+			await route.fulfill({
+				json: {
+					status: 'needs_input',
+					requestId: id,
+					question,
+					issues: [{ field: 'payerId', code: 'missing' }],
+					...(stage === 'option'
+						? {
+								questionId: '11111111-1111-4111-8111-111111111111',
+								options: [
+									{ id: 'a', label: '合成甲' },
+									{ id: 'b', label: '合成乙' }
+								],
+								allowFreeText: false,
+								resumeToken
+							}
+						: {})
+				}
+			});
+		});
+		if (stage === 'image') {
+			await mockUploads(page);
+			await attach(page);
+		}
+		if (stage === 'drafts') {
+			await startDrafts(page);
+		} else {
+			await submit(page);
+		}
+		const composer = page.getByLabel(stage === 'drafts' ? '補充草稿' : '補充資訊', {
+			exact: true
+		});
+		const send = page.getByRole('button', { name: '送出補充', exact: true });
+		await composer.fill('怎麼修改？');
+		await send.click();
+		await expect.poll(() => state.posts.length).toBe(2);
+		if (stage === 'image') {
+			expect(state.posts[1]).toEqual({
+				...state.posts[0],
+				history: [{ question, answer: '怎麼修改？' }]
+			});
+		}
+		await page.reload();
+		await reopen(page);
+		await page.getByRole('button', { name: '重新送出', exact: true }).click();
+		await expect(page.getByText(guidance('').reply)).toBeVisible();
+		expect(state.posts[2]).toEqual(state.posts[1]);
+		await expect(page.getByText('已回答：怎麼修改？')).toHaveCount(0);
+		await expect(composer).toBeEditable();
+		if (stage === 'option') {
+			await page.getByRole('radio', { name: '合成甲', exact: true }).check();
+			await page.getByRole('button', { name: '確認', exact: true }).click();
+		} else {
+			await composer.fill('合成甲');
+			await send.click();
+		}
+		await expect.poll(() => state.posts.length).toBe(4);
+		if (stage === 'drafts') {
+			expect(state.posts[3]).toMatchObject({
+				action: 'revise',
+				drafts: state.posts[1].drafts
+			});
+		} else {
+			expect(state.posts[3].history).toHaveLength(1);
+			expect(state.posts[3].history?.[0].answer).toBe('合成甲');
+			if (stage === 'option') {
+				expect(state.posts[3]).toMatchObject({ resumeToken });
+			}
+		}
+	});
+}
+
+test('uncertain retry displays guidance while retaining the unresolved write', async ({ page }) => {
+	const state = await setup(page, async (route, body) => {
+		if (!body) {
+			return statusJson(route, 'not_found');
+		}
+		if (state.posts.length === 1) {
+			return interrupted(route, body.requestId);
+		}
+		await route.fulfill({ json: guidance(body.requestId) });
+	});
+	await submit(page);
+	await expect(page.getByText('結果待確認', { exact: true })).toBeVisible();
+	await trayAction(page, '重試同一請求');
+	await expect(page.getByText(guidance('').reply)).toBeVisible();
+	await expect(pendingBadge(page)).toHaveAccessibleName('待確認 1 筆');
 });
