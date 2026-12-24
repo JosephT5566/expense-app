@@ -3,16 +3,27 @@
 import json
 import re
 from typing import Any
+from urllib.parse import unquote
 
 from .contracts import JSON
 
+_LOCATION = r"https?://\S+|gs://\S+|uploads/\S+|data:image/\S+"
 _PRIVATE = re.compile(
-    r"https?://\S+|gs://\S+|uploads/\S+|data:image/\S+|bearer\s+\S+"
-    r"|[^\s@]{1,128}@[^\s@]+"
+    _LOCATION + r"|authorization\s*[:=][^\r\n]*|bearer\s+\S+"
+    r"|(?:iVBORw0KGgo|/9j/|R0lGOD|UklGR|JVBERi0)[a-z0-9+/=_-]*"
+    r"|(?a:[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]*[a-z0-9-])"
     r"|[a-f0-9]{8}-?[a-f0-9]{4}-?[a-f0-9]{4}-?[a-f0-9]{4}-?[a-f0-9]{12}"
     r"|[a-z0-9+/=_-]{80,}",
     re.I,
 )
+
+
+def _clean_encoded(match: re.Match[str]) -> str:
+    token = match.group()
+    decoded = unquote(unquote(token))
+    if decoded != token and re.search(_LOCATION, decoded, re.I):
+        return "[redacted]"
+    return token
 
 
 def _json(value: Any) -> str:
@@ -26,12 +37,12 @@ def _bounded(messages: list[JSON]) -> list[JSON]:
     if len(json.dumps(messages)) <= limit:
         return messages
     while messages:
-        last = messages[-1]
-        content = last["content"]
-        last["content"] = marker
+        first = messages[0]
+        content = first["content"]
+        first["content"] = marker
         remaining = limit - len(json.dumps(messages))
         if remaining < 0:
-            messages.pop()
+            messages.pop(0)
             continue
         low, high = 0, min(len(content), remaining)
         while low < high:
@@ -40,7 +51,7 @@ def _bounded(messages: list[JSON]) -> list[JSON]:
                 low = mid
             else:
                 high = mid - 1
-        last["content"] = content[:low] + marker
+        first["content"] = content[:low] + marker
         break
     return messages
 
@@ -59,6 +70,8 @@ def messages(
         for secret in secrets:
             if secret:
                 value = value.replace(secret, "[redacted]")
+        if "%" in value:
+            value = re.sub(r"\S+", _clean_encoded, value)
         return _PRIVATE.sub("[redacted]", value)
 
     def member(email: str) -> str:

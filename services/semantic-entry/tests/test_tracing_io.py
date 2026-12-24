@@ -249,3 +249,61 @@ async def test_tracing_switch_required(service, monkeypatch):
     assert all(
         INPUT not in s.attributes and s.name != "conversation-io" for s in collect()
     )
+
+
+@pytest.mark.parametrize(
+    "private",
+    [
+        "uploads%2Fabc%2Freceipt.jpg",
+        "https%3A%2F%2Fhost%2Fphoto.jpg%3Fsig%3Dprivate",
+        "gs%253a%252f%252fbucket%252fprivate",
+        "data%3aimage%2fpng%3bbase64%2cQQ==",
+        "data:image/png;base64,QQ==",
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB",
+        "/9j/4AAQ",
+        "R0lGODlh",
+        "UklGRiIAAABXRUJQ",
+        "JVBERi0x",
+    ],
+)
+def test_private_tokens(private):
+    inputs, _ = messages({"text": f"午餐 {private} 300元"}, {"status": "reply"}, {})
+    assert inputs[-1]["content"] == "[analyze] 午餐 [redacted] 300元"
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "Authorization: Basic YWJjOmRlZg==",
+        "authorization=Digest username=test, response=secret",
+    ],
+)
+def test_authorization(header):
+    inputs, _ = messages({"text": header}, {"status": "reply"}, {})
+    assert inputs[-1]["content"] == "[analyze] [redacted]"
+
+
+def test_email_preserves_surrounding_text():
+    text = "午餐300元，請向a@example.test收款、通知（B+food@EXAMPLE.TEST）。"
+    inputs, _ = messages({"text": text}, {"status": "reply"}, {})
+    assert (
+        inputs[-1]["content"]
+        == "[analyze] 午餐300元，請向[redacted]收款、通知（[redacted]）。"
+    )
+
+
+@pytest.mark.parametrize("action", ["revise", "commit"])
+def test_large_drafts_keep_current_user(action):
+    draft = client_draft()
+    draft["note"]["value"] = "餐" * 180
+    request = {"action": action, "drafts": [draft] * 20}
+    if action == "revise":
+        request["text"] = "改成晚餐"
+    inputs, _ = messages(request, {"status": "reply"}, {})
+    assert len(json.dumps(inputs).encode()) <= 16384
+    assert inputs[0]["content"].endswith("…[truncated]")
+    assert inputs[-1]["role"] == "user"
+    if action == "revise":
+        assert inputs[-1]["content"] == "[revise] 改成晚餐"
+    else:
+        assert inputs[-1]["content"].startswith("[commit: 20 drafts]")
