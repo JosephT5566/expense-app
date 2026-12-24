@@ -28,7 +28,14 @@ from .history_tool import HistoryTool, references_history
 from .images import ImageMetadata, download_verified, read_verified_metadata
 from .provider_stream import AnalysisCallback
 from .same_split import history_applies, prepare_history
-from .tracing import correlate, observe, record_node, record_result
+from .tracing import (
+    capture_categories,
+    capture_request,
+    correlate,
+    observe,
+    record_node,
+    record_result,
+)
 
 
 def text_extraction(raw: JSON) -> JSON:
@@ -152,10 +159,12 @@ async def invoke_v3(
     async def authenticate(state: DraftState) -> JSON:
         user = await adapter.authenticate()
         correlate(user, identifier, action)
+        capture_request(request)
         return {"user": user}
 
     async def load_context(state: DraftState) -> JSON:
         ctx = await adapter.load_context(state["user"])
+        capture_categories(ctx)
         return {
             "context": {
                 **ctx,

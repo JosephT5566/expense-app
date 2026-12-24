@@ -1,4 +1,4 @@
-"""Opt-in, metadata-only tracing. Never give the SDK request objects or exceptions."""
+"""Opt-in, tracing, metadata-only by default. Never give the SDK request objects or exceptions."""
 
 import asyncio
 import hmac
@@ -15,6 +15,8 @@ from uuid import UUID
 
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from .conversation_io import messages
 
 
 def create_client() -> Any:
@@ -91,6 +93,59 @@ class Trace:
     source: str | None = None
     session: str | None = None
     tags: dict[str, str] = field(default_factory=dict)
+    io_request: dict[str, Any] | None = None
+    io_result: dict[str, Any] | None = None
+    categories: dict[str, str] = field(default_factory=dict)
+
+
+def capture_request(request: dict[str, Any]) -> None:
+    # Both POST graphs call this only after authentication and correlation.
+    with suppress(Exception):
+        item = _current.get()
+        if (
+            item
+            and item.trace
+            and os.getenv("LANGFUSE_TRACING_ENABLED") == "true"
+            and os.getenv("LANGFUSE_LOG_IO") == "true"
+        ):
+            item.trace.io_request = request
+
+
+def capture_categories(context: dict[str, Any]) -> None:
+    with suppress(Exception):
+        item = _current.get()
+        if item and item.trace and item.trace.io_request is not None:
+            item.trace.categories = {c["id"]: c["name"] for c in context["categories"]}
+
+
+def capture_result(result: dict[str, Any]) -> None:
+    with suppress(Exception):
+        item = _current.get()
+        if item and item.trace and item.trace.io_request is not None:
+            item.trace.io_result = result
+
+
+def _export_io(root: "Observation") -> None:
+    trace = root.trace
+    if (
+        not trace
+        or trace.io_request is None
+        or trace.io_result is None
+        or root.span is None
+    ):
+        return
+    inputs, outputs = messages(trace.io_request, trace.io_result, trace.categories)
+    with suppress(Exception):
+        root.span.update(input=inputs, output=outputs)
+    generation = root.span.start_observation(
+        name="conversation-io", as_type="generation"
+    )
+    try:
+        if trace.session:
+            generation._otel_span.set_attribute("session.id", trace.session)
+        generation.update(input=inputs, output=outputs)
+    finally:
+        generation.end()
 
 
 def correlation_key(
@@ -348,5 +403,8 @@ class TraceRequests:
                 await send(message)
 
             await self.app(scope, receive, forward)
+            if complete and not status:
+                with suppress(Exception):
+                    _export_io(root)
             if not complete:
                 root.outcome = "cancelled"

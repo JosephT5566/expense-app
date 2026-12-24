@@ -27,7 +27,14 @@ from .prompt import PROMPT_VERSION
 from .provider_stream import AnalysisCallback
 from .router import ROUTER_MODEL, ROUTER_PROMPT_VERSION, Mode, RouteResult
 from .same_split import history_applies, prepare_history
-from .tracing import correlate, observe, record_node, record_result
+from .tracing import (
+    capture_categories,
+    capture_request,
+    correlate,
+    observe,
+    record_node,
+    record_result,
+)
 
 # Unknown or mixed issue sets fail closed; date/invalid additionally needs parser absence.
 RETRYABLE_ISSUES = {
@@ -366,6 +373,7 @@ async def invoke(
         active_node = "authenticate"
         user = await adapter.authenticate()
         correlate(user, request["requestId"], "analyze", deps.router_mode)
+        capture_request(request)
         log("authenticate", "ok")
         return {"user": user}
 
@@ -373,6 +381,7 @@ async def invoke(
         nonlocal active_node
         active_node = "load_context"
         context = await adapter.load_context(state["user"])
+        capture_categories(context)
         return {
             "context": {
                 **context,

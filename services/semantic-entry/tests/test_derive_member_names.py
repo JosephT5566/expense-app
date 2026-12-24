@@ -258,3 +258,30 @@ def test_invalid_tracing_settings(tmp_path, name, value):
     assert name in result.stderr
     assert not value or value not in result.stdout + result.stderr
     assert not (tmp_path / "semantic-runtime.json").exists()
+
+
+@pytest.mark.parametrize("enabled", ["true", "false"])
+@pytest.mark.parametrize("value", ["", "false", "true", "TRUE", "1"])
+def test_release_log_io(tmp_path, enabled, value):
+    workflow = (
+        Path(__file__).parents[3] / ".github/workflows/semantic-entry-deploy.yml"
+    ).read_text()
+    assert "LANGFUSE_LOG_IO: ${{ vars.LANGFUSE_LOG_IO }}" in workflow
+    settings = {
+        **TRACING,
+        "LANGFUSE_TRACING_ENABLED": enabled,
+        "LANGFUSE_LOG_IO": value,
+    }
+    result = run_release(tmp_path, (FIXTURES / "valid.json").read_text(), **settings)
+    if value in ("TRUE", "1"):
+        assert (
+            result.returncode
+            and "Invalid configuration: LANGFUSE_LOG_IO" in result.stderr
+        )
+        return
+    assert result.returncode == 0, result.stderr
+    runtime = json.loads((tmp_path / "semantic-runtime.json").read_text())
+    if enabled == "true":
+        assert runtime["LANGFUSE_LOG_IO"] == (value or "false")
+    else:
+        assert "LANGFUSE_LOG_IO" not in runtime

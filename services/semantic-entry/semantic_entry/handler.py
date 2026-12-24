@@ -30,7 +30,7 @@ from .images import (
     parse_read_url_request,
     parse_upload_request,
 )
-from .tracing import correlate, observe, record_result
+from .tracing import capture_result, correlate, observe, record_result
 
 CONVERSATION_TTL = timedelta(hours=24)
 CONVERSATION_CLOCK_SKEW = timedelta(minutes=5)
@@ -135,6 +135,8 @@ async def stream_operation(
     try:
         while True:
             name, payload = await events.get()
+            if name in ("result", "error"):
+                capture_result(payload)
             yield f"event: {name}\ndata: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n".encode()
             if name in ("result", "error"):
                 break
@@ -198,11 +200,9 @@ async def handle(request: Request, deps: Dependencies) -> Response:
                 identifier,
                 int((asyncio.get_running_loop().time() - operation_start) * 1000),
             )
-        return JSONResponse(
-            {"error": {"code": e.code, "uncertain": e.uncertain}},
-            e.status,
-            headers=cors,
-        )
+        payload = error_payload(e)
+        capture_result(payload)
+        return JSONResponse(payload, e.status, headers=cors)
 
     origin = request.headers.get("origin")
     if origin:
@@ -385,6 +385,7 @@ async def handle(request: Request, deps: Dependencies) -> Response:
                     ),
                 ),
             )
+            capture_result(result)
             return JSONResponse(
                 result, 422 if result["status"] == "rejected" else 200, headers=cors
             )
