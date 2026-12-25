@@ -301,19 +301,19 @@ The amount gate excludes standalone numeric dates from the amount scan and sends
 
 Before the first live run, the owner creates a dedicated GitHub Environment named `semantic-entry-eval` (separate from `semantic-entry-production` and repo-level secrets) and configures:
 
-| Kind     | Name                                 | Purpose                                                                                             |
-| -------- | ------------------------------------ | --------------------------------------------------------------------------------------------------- |
-| Secret   | `GEMINI_API_KEY`                     | Required Gemini API key for live text evaluation                                                    |
-| Secret   | `LANGFUSE_PUBLIC_KEY`                | Required Langfuse project public key                                                                |
-| Secret   | `LANGFUSE_SECRET_KEY`                | Required Langfuse project secret key                                                                |
-| Secret   | `CF_AIG_TOKEN`                       | Optional Cloudflare AI Gateway token (paired with `SEMANTIC_AI_GATEWAY_URL`)                        |
-| Variable | `LANGFUSE_BASE_URL`                  | Optional regional Langfuse host (defaults to the SDK default when omitted)                          |
-| Variable | `SEMANTIC_MODEL`                     | Optional model override (defaults to `gemini-3.5-flash-lite`)                                       |
-| Variable | `SEMANTIC_INPUT_USD_PER_MILLION`     | Optional input token rate for cost estimates                                                        |
-| Variable | `SEMANTIC_OUTPUT_USD_PER_MILLION`    | Optional output token rate for cost estimates                                                       |
-| Variable | `SEMANTIC_PRICING_SOURCE`            | Required when either pricing rate is set                                                            |
-| Variable | `SEMANTIC_PRICING_AS_OF`             | Required when either pricing rate is set                                                            |
-| Variable | `SEMANTIC_AI_GATEWAY_URL`            | Optional Cloudflare AI Gateway base URL (paired with `CF_AIG_TOKEN`)                                |
+| Kind     | Name                              | Purpose                                                                      |
+| -------- | --------------------------------- | ---------------------------------------------------------------------------- |
+| Secret   | `GEMINI_API_KEY`                  | Required Gemini API key for live text evaluation                             |
+| Secret   | `LANGFUSE_PUBLIC_KEY`             | Required Langfuse project public key                                         |
+| Secret   | `LANGFUSE_SECRET_KEY`             | Required Langfuse project secret key                                         |
+| Secret   | `CF_AIG_TOKEN`                    | Optional Cloudflare AI Gateway token (paired with `SEMANTIC_AI_GATEWAY_URL`) |
+| Variable | `LANGFUSE_BASE_URL`               | Optional regional Langfuse host (defaults to the SDK default when omitted)   |
+| Variable | `SEMANTIC_MODEL`                  | Optional model override (defaults to `gemini-3.5-flash-lite`)                |
+| Variable | `SEMANTIC_INPUT_USD_PER_MILLION`  | Optional input token rate for cost estimates                                 |
+| Variable | `SEMANTIC_OUTPUT_USD_PER_MILLION` | Optional output token rate for cost estimates                                |
+| Variable | `SEMANTIC_PRICING_SOURCE`         | Required when either pricing rate is set                                     |
+| Variable | `SEMANTIC_PRICING_AS_OF`          | Required when either pricing rate is set                                     |
+| Variable | `SEMANTIC_AI_GATEWAY_URL`         | Optional Cloudflare AI Gateway base URL (paired with `CF_AIG_TOKEN`)         |
 
 ### Running baseline and PR evaluations
 
