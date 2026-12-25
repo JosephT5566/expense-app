@@ -26,6 +26,7 @@ from semantic_entry.eval_langfuse import (
     main,
     make_item_evaluator,
     make_run_evaluator,
+    parse_pricing_from_env,
     run_langfuse_experiment,
     sync_dataset,
     upsert_pr_comment,
@@ -570,6 +571,10 @@ def test_find_latest_master_baseline_pagination_skips_incomplete_and_pr() -> Non
     assert baseline["gitSha"] == "cccc1234"
     assert baseline["metrics"]["fieldAccuracy"] == 0.9
     assert len(client.api.experiments.calls) == 2
+    assert all(
+        call["fields"] == "core,metadata,scores"
+        for call in client.api.experiments.calls
+    )
 
 
 def test_find_latest_master_baseline_falls_back_to_scores() -> None:
@@ -581,6 +586,7 @@ def test_find_latest_master_baseline_falls_back_to_scores() -> None:
                 start_time=datetime(2026, 12, 23, tzinfo=UTC),
                 metadata={
                     "refType": "master",
+                    "completed": True,
                     "gitSha": "dddd",
                     "caseHash": "h1",
                     "model": "m1",
@@ -588,6 +594,7 @@ def test_find_latest_master_baseline_falls_back_to_scores() -> None:
                 scores=[
                     FakeScore(name="fieldAccuracy", value=0.95),
                     FakeScore(name="qualityObservations", value=29),
+                    FakeScore(name="boolScore", value=True),
                 ],
             )
         ]
@@ -596,6 +603,229 @@ def test_find_latest_master_baseline_falls_back_to_scores() -> None:
     baseline = find_latest_master_baseline(client, "ds-1")
     assert baseline is not None
     assert baseline["metrics"]["fieldAccuracy"] == 0.95
+    assert "boolScore" not in baseline["metrics"]
+
+
+def test_find_latest_master_baseline_decodes_json_encoded_metadata() -> None:
+    double_summary = json.dumps(
+        json.dumps(
+            {
+                "fieldAccuracy": 0.91,
+                "observations": 87,
+                "qualityObservations": 86,
+                "failures": 1,
+            }
+        )
+    )
+    page0 = FakeExperimentsResponse(
+        data=[
+            # JSON-encoded "false" must be rejected
+            FakeExperiment(
+                id="exp-encoded-false",
+                name="master-false",
+                start_time=datetime(2026, 12, 25, tzinfo=UTC),
+                item_count=29,
+                metadata={
+                    "refType": '"master"',
+                    "completed": '"false"',
+                    "gitSha": '"99999999"',
+                    "summaryJson": double_summary,
+                },
+            ),
+            # JSON-encoded scalar/nested values with numeric-looking gitSha
+            FakeExperiment(
+                id="exp-encoded-ok",
+                name="master-encoded",
+                start_time=datetime(2026, 12, 24, tzinfo=UTC),
+                item_count=29,
+                metadata={
+                    "refType": '"master"',
+                    "completed": '"true"',
+                    "gitSha": '"1234567890"',
+                    "caseHash": '"hash-encoded"',
+                    "model": '"gemini-3.5-flash-lite"',
+                    "promptVersion": '"v2"',
+                    "runs": '"3"',
+                    "itemCount": '"29"',
+                    "observations": '"87"',
+                    "prNumber": '"null"',
+                    "summaryJson": double_summary,
+                },
+            ),
+        ]
+    )
+    client = FakeLangfuseClient(experiment_pages=[page0])
+    baseline = find_latest_master_baseline(client, "ds-1")
+    assert baseline is not None
+    assert baseline["experimentId"] == "exp-encoded-ok"
+    assert baseline["gitSha"] == "1234567890"
+    assert baseline["caseHash"] == "hash-encoded"
+    assert baseline["model"] == "gemini-3.5-flash-lite"
+    assert baseline["promptVersion"] == "v2"
+    assert baseline["runs"] == 3
+    assert baseline["itemCount"] == 29
+    assert baseline["observations"] == 87
+    assert baseline["metrics"]["fieldAccuracy"] == 0.91
+    assert baseline["metrics"]["failures"] == 1
+
+
+def test_find_latest_master_baseline_picks_latest_start_time_and_checks_completion() -> (
+    None
+):
+    page0 = FakeExperimentsResponse(
+        data=[
+            # Missing completed flag -> rejected
+            FakeExperiment(
+                id="exp-missing-completed",
+                name="master-no-completed",
+                start_time=datetime(2026, 12, 26, tzinfo=UTC),
+                item_count=2,
+                metadata={
+                    "refType": "master",
+                    "gitSha": "no-comp",
+                    "summaryJson": json.dumps(
+                        {"observations": 6, "qualityObservations": 6, "failures": 0}
+                    ),
+                },
+            ),
+            # item_count mismatch -> rejected
+            FakeExperiment(
+                id="exp-item-mismatch",
+                name="master-partial-items",
+                start_time=datetime(2026, 12, 26, tzinfo=UTC),
+                item_count=1,
+                metadata={
+                    "refType": "master",
+                    "completed": True,
+                    "itemCount": 2,
+                    "observations": 6,
+                    "summaryJson": json.dumps(
+                        {"observations": 6, "qualityObservations": 6, "failures": 0}
+                    ),
+                },
+            ),
+            # observations mismatch -> rejected
+            FakeExperiment(
+                id="exp-obs-mismatch",
+                name="master-partial-obs",
+                start_time=datetime(2026, 12, 26, tzinfo=UTC),
+                item_count=2,
+                metadata={
+                    "refType": "master",
+                    "completed": True,
+                    "itemCount": 2,
+                    "observations": 6,
+                    "summaryJson": json.dumps(
+                        {"observations": 4, "qualityObservations": 4, "failures": 0}
+                    ),
+                },
+            ),
+            # Older eligible baseline on page 0 (e.g. had recent annotation activity)
+            FakeExperiment(
+                id="exp-older",
+                name="master-older",
+                start_time=datetime(2026, 12, 22, tzinfo=UTC),
+                item_count=2,
+                metadata={
+                    "refType": "master",
+                    "completed": True,
+                    "gitSha": "older-sha",
+                    "runs": 3,
+                    "itemCount": 2,
+                    "observations": 6,
+                    "summaryJson": json.dumps(
+                        {"observations": 6, "qualityObservations": 6, "failures": 0}
+                    ),
+                },
+            ),
+        ],
+        meta=FakeExperimentsMeta(cursor="page-1"),
+    )
+    page1 = FakeExperimentsResponse(
+        data=[
+            # Newer eligible baseline on page 1 (with partial provider failure)
+            FakeExperiment(
+                id="exp-newer",
+                name="master-newer",
+                start_time=datetime(2026, 12, 25, tzinfo=UTC),
+                item_count=2,
+                metadata={
+                    "refType": "master",
+                    "completed": True,
+                    "gitSha": "newer-sha",
+                    "runs": 3,
+                    "itemCount": 2,
+                    "observations": 6,
+                    "summaryJson": json.dumps(
+                        {"observations": 6, "qualityObservations": 5, "failures": 1}
+                    ),
+                },
+            ),
+        ],
+        meta=FakeExperimentsMeta(cursor=None),
+    )
+
+    client = FakeLangfuseClient(experiment_pages=[page0, page1])
+    baseline = find_latest_master_baseline(client, "ds-1")
+    assert baseline is not None
+    assert baseline["experimentId"] == "exp-newer"
+    assert baseline["gitSha"] == "newer-sha"
+    assert baseline["metrics"]["failures"] == 1
+
+    # Excluding exp-newer falls back to exp-older
+    baseline_excl = find_latest_master_baseline(
+        client, "ds-1", exclude_experiment_id="exp-newer"
+    )
+    assert baseline_excl is not None
+    assert baseline_excl["experimentId"] == "exp-older"
+
+
+def test_pr_run_upserts_without_archiving_missing_master_items() -> None:
+    master_only_item = FakeDatasetItem(
+        id=deterministic_item_id(DEFAULT_DATASET_NAME, "master-only-case"),
+        dataset_id="ds-semantic-entry-model-cases",
+        dataset_name=DEFAULT_DATASET_NAME,
+        input={
+            "id": "master-only-case",
+            "text": "master only",
+            "context": CONTEXT,
+            "group": "personal",
+            "suite": "model",
+        },
+        expected_output={"status": "rejected", "issues": []},
+        metadata={"caseId": "master-only-case"},
+        status=DatasetStatus.ACTIVE,
+    )
+    client = FakeLangfuseClient(exists=True, initial_items=[master_only_item])
+
+    async def fake_provider(payload: Any, context: Any) -> dict[str, Any]:
+        return {"raw": RAW, "inputTokens": 60, "outputTokens": 30}
+
+    provider = AsyncMock(side_effect=fake_provider)
+    report = run_langfuse_experiment(
+        client,
+        [SAMPLE_CASES[0]],
+        "hash-pr-subset",
+        runs=1,
+        max_calls=120,
+        ref_type="pr",
+        pr_number=77,
+        git_sha="abcd1234abcd1234abcd1234abcd1234abcd1234",
+        provider=provider,
+        now=datetime(2026, 12, 26, 2, 0, 0, tzinfo=UTC),
+    )
+    assert report["sync"]["archivedIds"] == []
+    assert (
+        client.datasets[DEFAULT_DATASET_NAME][master_only_item.id].status
+        == DatasetStatus.ACTIVE
+    )
+    assert provider.await_count == 1
+    assert report["metadata"]["itemCount"] == 1
+    assert report["metadata"]["observations"] == 1
+    assert report["metadata"]["completed"] is True
+    assert client.last_dataset_client is not None
+    ran_ids = [i.id for i in client.last_dataset_client.last_run_kwargs["items"]]
+    assert ran_ids == [deterministic_item_id(DEFAULT_DATASET_NAME, "case-valid")]
 
 
 def test_compare_with_baseline_no_baseline_and_mismatch_warnings() -> None:
@@ -613,7 +843,11 @@ def test_compare_with_baseline_no_baseline_and_mismatch_warnings() -> None:
         "outputTokens": 2500,
         "estimatedCostUsd": 0.025,
     }
-    meta = {"caseHash": "hash-pr-1234567890", "model": "gemini-3.6-flash"}
+    meta = {
+        "caseHash": "hash-pr-1234567890",
+        "model": "gemini-3.6-flash",
+        "runs": 3,
+    }
 
     no_base = compare_with_baseline(current, meta, None)
     assert no_base["baseline"] is None
@@ -623,14 +857,16 @@ def test_compare_with_baseline_no_baseline_and_mismatch_warnings() -> None:
         "gitSha": "base1234",
         "caseHash": "hash-master-abcdef",
         "model": "gemini-3.5-flash-lite",
+        "runs": 1,
         "metrics": {
             "fieldAccuracy": 0.9,
             "derivedFieldAccuracy": 0.85,
             "rejectionCorrect": 0.8,
             "invalidPayloadBlocked": 1.0,
             "replyCorrect": 1.0,
-            "qualityObservations": 87,
-            "failures": 0,
+            "observations": 29,
+            "qualityObservations": 28,
+            "failures": 1,
             "p50Ms": 500.0,
             "p95Ms": 900.0,
             "inputTokens": 10000,
@@ -644,6 +880,84 @@ def test_compare_with_baseline_no_baseline_and_mismatch_warnings() -> None:
     assert compared["deltas"]["p50Ms"] == pytest.approx(50.0)
     assert any("caseHash" in w for w in compared["warnings"])
     assert any("model" in w for w in compared["warnings"])
+    assert any("runs" in w for w in compared["warnings"])
+
+    md = format_pr_comment(
+        {
+            "experiment": {"id": "exp-2", "url": "https://lf.example/exp/2"},
+            "metadata": {
+                "gitSha": "pr123456",
+                "caseHash": meta["caseHash"],
+                "model": meta["model"],
+                "promptVersion": "v1",
+                "runs": 3,
+            },
+            "metrics": {**current, "observations": 87},
+            "comparison": compared,
+        }
+    )
+    assert "**Baseline Runs**: `1`（有效觀察數：`28/29`，Provider 失敗數：`1`）" in md
+    assert "| Quality Observations | 87 | 28 | +59 |" in md
+    assert "| Provider Failures | 0 | 1 | -1 |" in md
+    assert "runs 與 master baseline 不一致" in md
+
+
+def test_bool_values_excluded_from_numeric_deltas_and_formatting() -> None:
+    compared = compare_with_baseline(
+        {"fieldAccuracy": True, "inputTokens": False, "estimatedCostUsd": True},
+        {"runs": True},
+        {
+            "gitSha": "base",
+            "runs": False,
+            "metrics": {
+                "fieldAccuracy": 0.9,
+                "inputTokens": 100,
+                "estimatedCostUsd": 0.01,
+            },
+        },
+    )
+    assert compared["deltas"]["fieldAccuracy"] is None
+    assert compared["deltas"]["inputTokens"] is None
+    assert compared["deltas"]["estimatedCostUsd"] is None
+    assert not any("runs" in w for w in compared["warnings"])
+
+    md = format_pr_comment(
+        {
+            "experiment": {"id": "exp-bool", "url": None},
+            "metadata": {
+                "gitSha": "abc",
+                "caseHash": "h",
+                "model": "m",
+                "promptVersion": "v1",
+                "runs": 1,
+            },
+            "metrics": {
+                "fieldAccuracy": True,
+                "p50Ms": False,
+                "inputTokens": True,
+                "estimatedCostUsd": True,
+                "observations": 1,
+                "qualityObservations": 1,
+                "failures": 0,
+            },
+            "comparison": compared,
+        }
+    )
+    assert "| Field Accuracy (harness) | N/A | 90.0% | — |" in md
+    assert "| Input Tokens | N/A | 100 | — |" in md
+    assert "| Estimated Cost (USD) | unknown | $0.010000 | — |" in md
+
+
+def test_parse_pricing_strips_whitespace_source_and_as_of() -> None:
+    with pytest.raises(ValueError, match="Record pricing source and date"):
+        parse_pricing_from_env(
+            {
+                "SEMANTIC_INPUT_USD_PER_MILLION": "0.10",
+                "SEMANTIC_OUTPUT_USD_PER_MILLION": "0.40",
+                "SEMANTIC_PRICING_SOURCE": "   ",
+                "SEMANTIC_PRICING_AS_OF": "2026-12-26",
+            }
+        )
 
 
 @pytest.mark.parametrize("runs,max_calls", [(5, 120), (0, 120), (1, 121)])
@@ -879,10 +1193,19 @@ def test_upsert_pr_comment_creates_and_updates_across_pages(
     assert requests_log[-1][0] == "POST"
     assert requests_log[-1][1].endswith("/repos/owner/repo/issues/5/comments")
 
-    # Scenario 2: existing marker comment on page 2 -> PATCH
+    # Scenario 2: existing bot marker comment on page 2 -> PATCH
     requests_log.clear()
-    page1_comments = [{"id": i, "body": f"other {i}"} for i in range(1, 101)]
-    page2_comments = [{"id": 205, "body": f"{COMMENT_MARKER}\nold body"}]
+    page1_comments = [
+        {"id": i, "user": {"login": "octocat", "type": "User"}, "body": f"other {i}"}
+        for i in range(1, 101)
+    ]
+    page2_comments = [
+        {
+            "id": 205,
+            "user": {"login": "github-actions[bot]", "type": "Bot"},
+            "body": f"\n  {COMMENT_MARKER}\nold body",
+        }
+    ]
 
     def fake_urlopen_update(req: Any, timeout: int = 30) -> Any:
         payload = json.loads(req.data.decode("utf-8")) if req.data else None
@@ -902,3 +1225,58 @@ def test_upsert_pr_comment_creates_and_updates_across_pages(
     assert requests_log[-1][0] == "PATCH"
     assert requests_log[-1][1].endswith("/repos/owner/repo/issues/comments/205")
     assert requests_log[-1][2] == {"body": f"{COMMENT_MARKER}\nupdated body"}
+
+
+def test_upsert_pr_comment_ignores_third_party_and_quoted_markers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests_log: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def make_resp(obj: Any) -> Any:
+        raw = json.dumps(obj).encode("utf-8")
+
+        class _Resp(io.BytesIO):
+            def __enter__(self) -> _Resp:
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                self.close()
+
+        return _Resp(raw)
+
+    existing_comments = [
+        # Third-party user spoofing marker at start -> must be ignored
+        {
+            "id": 301,
+            "user": {"login": "external-user", "type": "User"},
+            "body": f"{COMMENT_MARKER}\nspoofed",
+        },
+        # Another bot with marker at start -> must be ignored
+        {
+            "id": 302,
+            "user": {"login": "other-bot[bot]", "type": "Bot"},
+            "body": f"{COMMENT_MARKER}\nfrom another bot",
+        },
+        # github-actions[bot] quoting marker later in body -> must be ignored
+        {
+            "id": 303,
+            "user": {"login": "github-actions[bot]", "type": "Bot"},
+            "body": f"Quoted output:\n> {COMMENT_MARKER}\nnot at start",
+        },
+    ]
+
+    def fake_urlopen(req: Any, timeout: int = 30) -> Any:
+        payload = json.loads(req.data.decode("utf-8")) if req.data else None
+        requests_log.append((req.get_method(), req.full_url, payload))
+        if req.get_method() == "GET":
+            return make_resp(existing_comments)
+        return make_resp(
+            {"id": 400, "html_url": "https://github.com/o/r/pull/5#issuecomment-400"}
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    res = upsert_pr_comment("owner/repo", 5, "fresh report", "tok-secret")
+    assert res["action"] == "created"
+    assert res["commentId"] == 400
+    assert requests_log[-1][0] == "POST"
+    assert requests_log[-1][1].endswith("/repos/owner/repo/issues/5/comments")

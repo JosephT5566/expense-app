@@ -20,7 +20,7 @@ import urllib.request
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from langfuse import Evaluation, Langfuse
 from langfuse.api.commons.errors.not_found_error import NotFoundError
@@ -92,8 +92,8 @@ def parse_pricing_from_env(env: Mapping[str, str]) -> JSON:
     pricing: JSON = {
         "inputUsdPerMillion": price("SEMANTIC_INPUT_USD_PER_MILLION"),
         "outputUsdPerMillion": price("SEMANTIC_OUTPUT_USD_PER_MILLION"),
-        "source": env.get("SEMANTIC_PRICING_SOURCE") or None,
-        "asOf": env.get("SEMANTIC_PRICING_AS_OF") or None,
+        "source": env.get("SEMANTIC_PRICING_SOURCE", "").strip() or None,
+        "asOf": env.get("SEMANTIC_PRICING_AS_OF", "").strip() or None,
     }
     if (
         pricing["inputUsdPerMillion"] is not None
@@ -166,6 +166,7 @@ def sync_dataset(
     case_hash: str,
     *,
     dataset_name: str = DEFAULT_DATASET_NAME,
+    archive_missing: bool = True,
 ) -> JSON:
     """One-way sync repo cases into a Langfuse Dataset using deterministic IDs."""
     existing_items: list[Any] = []
@@ -219,25 +220,26 @@ def sync_dataset(
     archived_ids: list[str] = []
     already_archived_ids: list[str] = []
     stale_unarchived_ids: list[str] = []
-    for item in existing_items:
-        item_id = str(getattr(item, "id", ""))
-        if not item_id or item_id in repo_item_ids:
-            continue
-        if _status_str(getattr(item, "status", "")) == DatasetStatus.ARCHIVED.value:
-            already_archived_ids.append(item_id)
-            continue
-        try:
-            client.create_dataset_item(
-                dataset_name=dataset_name,
-                id=item_id,
-                input=getattr(item, "input", None),
-                expected_output=getattr(item, "expected_output", None),
-                metadata=getattr(item, "metadata", None),
-                status=DatasetStatus.ARCHIVED,
-            )
-            archived_ids.append(item_id)
-        except Exception:
-            stale_unarchived_ids.append(item_id)
+    if archive_missing:
+        for item in existing_items:
+            item_id = str(getattr(item, "id", ""))
+            if not item_id or item_id in repo_item_ids:
+                continue
+            if _status_str(getattr(item, "status", "")) == DatasetStatus.ARCHIVED.value:
+                already_archived_ids.append(item_id)
+                continue
+            try:
+                client.create_dataset_item(
+                    dataset_name=dataset_name,
+                    id=item_id,
+                    input=getattr(item, "input", None),
+                    expected_output=getattr(item, "expected_output", None),
+                    metadata=getattr(item, "metadata", None),
+                    status=DatasetStatus.ARCHIVED,
+                )
+                archived_ids.append(item_id)
+            except Exception:
+                stale_unarchived_ids.append(item_id)
 
     flush = getattr(client, "flush", None)
     if callable(flush):
@@ -395,17 +397,86 @@ def make_run_evaluator(pricing: JSON) -> Callable[..., list[Evaluation]]:
     return run_evaluator
 
 
-def _parse_json_object(raw: Any) -> JSON:
-    if isinstance(raw, dict):
-        return dict(raw)
-    if isinstance(raw, str):
+def _is_number(value: Any) -> TypeGuard[int | float]:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _as_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.isdigit():
+        return int(value)
+    return None
+
+
+def _decode_metadata_value(value: Any) -> Any:
+    """Decode JSON-encoded metadata strings up to 2 levels without mutating plain IDs."""
+    cur = value
+    for _ in range(2):
+        if not isinstance(cur, str):
+            break
+        stripped = cur.strip()
+        if not (
+            stripped in ("true", "false", "null")
+            or stripped.startswith(('"', "{", "["))
+        ):
+            break
         try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict):
-                return parsed
+            decoded = json.loads(stripped)
         except json.JSONDecodeError:
-            return {}
+            break
+        cur = decoded
+    return cur
+
+
+_NORMALIZED_META_KEYS = (
+    "refType",
+    "completed",
+    "gitSha",
+    "caseHash",
+    "model",
+    "promptVersion",
+    "runs",
+    "prNumber",
+    "summaryJson",
+    "summary",
+    "observations",
+    "itemCount",
+)
+
+_INT_META_KEYS = ("runs", "prNumber", "observations", "itemCount")
+
+
+def _parse_json_object(raw: Any) -> JSON:
+    decoded = _decode_metadata_value(raw)
+    if isinstance(decoded, dict):
+        return dict(decoded)
     return {}
+
+
+def _normalize_metadata(raw: Any) -> JSON:
+    meta = _parse_json_object(raw)
+    for key in _NORMALIZED_META_KEYS:
+        if key in meta:
+            meta[key] = _decode_metadata_value(meta[key])
+    for key in _INT_META_KEYS:
+        if key in meta:
+            parsed_int = _as_int(meta[key])
+            if parsed_int is not None:
+                meta[key] = parsed_int
+    return meta
+
+
+def _parse_start_time(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+    return None
 
 
 def _metrics_from_experiment(exp: Any, meta: JSON) -> JSON | None:
@@ -421,7 +492,7 @@ def _metrics_from_experiment(exp: Any, meta: JSON) -> JSON | None:
     for score in scores:
         name = getattr(score, "name", None)
         value = getattr(score, "value", None)
-        if isinstance(name, str) and isinstance(value, (int, float)):
+        if isinstance(name, str) and _is_number(value):
             from_scores[name] = value
     return from_scores or None
 
@@ -429,20 +500,31 @@ def _metrics_from_experiment(exp: Any, meta: JSON) -> JSON | None:
 def _is_completed_master_baseline(exp: Any, meta: JSON) -> tuple[bool, JSON | None]:
     if meta.get("refType") != "master":
         return False, None
-    completed = meta.get("completed")
-    if completed is False or (
-        isinstance(completed, str) and completed.lower() == "false"
-    ):
+    if meta.get("completed") is not True:
         return False, None
     item_count = getattr(exp, "item_count", None)
-    if item_count is not None and item_count <= 0:
-        return False, None
+    if item_count is not None:
+        if not _is_number(item_count) or item_count <= 0:
+            return False, None
+        expected_item_count = _as_int(meta.get("itemCount"))
+        if expected_item_count is not None and item_count != expected_item_count:
+            return False, None
     metrics = _metrics_from_experiment(exp, meta)
     if not metrics:
         return False, None
     quality_obs = metrics.get("qualityObservations")
-    if not isinstance(quality_obs, (int, float)) or quality_obs <= 0:
+    if not _is_number(quality_obs) or quality_obs <= 0:
         return False, None
+    expected_obs = _as_int(meta.get("observations"))
+    if expected_obs is not None and expected_obs > 0:
+        actual_obs = metrics.get("observations")
+        if _is_number(actual_obs):
+            if actual_obs != expected_obs:
+                return False, None
+        else:
+            failures = metrics.get("failures")
+            if _is_number(failures) and quality_obs + failures != expected_obs:
+                return False, None
     return True, metrics
 
 
@@ -458,11 +540,13 @@ def find_latest_master_baseline(
     from_start_time = (now or datetime.now(UTC)) - timedelta(days=lookback_days)
     cursor: str | None = None
     seen_cursors: set[str] = set()
+    candidates: list[tuple[int, datetime | None, JSON]] = []
+    order_idx = 0
 
     for _ in range(MAX_BASELINE_PAGES):
         response = client.api.experiments.list(
             from_start_time=from_start_time,
-            fields="metadata,scores",
+            fields="core,metadata,scores",
             dataset_id=dataset_id,
             limit=50,
             cursor=cursor,
@@ -472,26 +556,36 @@ def find_latest_master_baseline(
             exp_id = getattr(exp, "id", None)
             if exclude_experiment_id and exp_id == exclude_experiment_id:
                 continue
-            meta = _parse_json_object(getattr(exp, "metadata", None))
+            meta = _normalize_metadata(getattr(exp, "metadata", None))
             ok, metrics = _is_completed_master_baseline(exp, meta)
             if not ok or metrics is None:
                 continue
             start_time = getattr(exp, "start_time", None)
-            return {
-                "experimentId": exp_id,
-                "name": getattr(exp, "name", None),
-                "startTime": start_time.isoformat()
-                if isinstance(start_time, datetime)
-                else str(start_time)
-                if start_time is not None
-                else None,
-                "gitSha": meta.get("gitSha"),
-                "caseHash": meta.get("caseHash"),
-                "model": meta.get("model"),
-                "promptVersion": meta.get("promptVersion"),
-                "runs": meta.get("runs"),
-                "metrics": metrics,
-            }
+            parsed_start = _parse_start_time(start_time)
+            candidates.append(
+                (
+                    order_idx,
+                    parsed_start,
+                    {
+                        "experimentId": exp_id,
+                        "name": getattr(exp, "name", None),
+                        "startTime": start_time.isoformat()
+                        if isinstance(start_time, datetime)
+                        else str(start_time)
+                        if start_time is not None
+                        else None,
+                        "gitSha": meta.get("gitSha"),
+                        "caseHash": meta.get("caseHash"),
+                        "model": meta.get("model"),
+                        "promptVersion": meta.get("promptVersion"),
+                        "runs": meta.get("runs"),
+                        "observations": meta.get("observations"),
+                        "itemCount": meta.get("itemCount"),
+                        "metrics": metrics,
+                    },
+                )
+            )
+            order_idx += 1
 
         meta_obj = getattr(response, "meta", None)
         next_cursor = (
@@ -502,7 +596,18 @@ def find_latest_master_baseline(
         seen_cursors.add(next_cursor)
         cursor = next_cursor
 
-    return None
+    if not candidates:
+        return None
+
+    best = max(
+        candidates,
+        key=lambda item: (
+            item[1] is not None,
+            item[1] or datetime.min.replace(tzinfo=UTC),
+            -item[0],
+        ),
+    )
+    return best[2]
 
 
 def compare_with_baseline(
@@ -527,7 +632,7 @@ def compare_with_baseline(
     for key in metric_keys:
         cur = current_metrics.get(key)
         base = baseline_metrics.get(key)
-        if isinstance(cur, (int, float)) and isinstance(base, (int, float)):
+        if _is_number(cur) and _is_number(base):
             deltas[key] = cur - base
         else:
             deltas[key] = None
@@ -544,6 +649,12 @@ def compare_with_baseline(
     if base_model and cur_model and base_model != cur_model:
         warnings.append(
             f"model 與 master baseline 不一致（PR: `{cur_model}`, baseline: `{base_model}`），指標差異僅供參考。"
+        )
+    base_runs = _as_int(baseline.get("runs"))
+    cur_runs = _as_int(current_meta.get("runs"))
+    if base_runs is not None and cur_runs is not None and base_runs != cur_runs:
+        warnings.append(
+            f"runs 與 master baseline 不一致（PR: `{cur_runs}`, baseline: `{base_runs}`），token 與費用差異僅供參考。"
         )
 
     return {
@@ -621,7 +732,13 @@ def run_langfuse_experiment(
     }
     estimate_cost({"inputTokens": None, "outputTokens": None}, effective_pricing)
 
-    sync_report = sync_dataset(client, cases, case_hash, dataset_name=dataset_name)
+    sync_report = sync_dataset(
+        client,
+        cases,
+        case_hash,
+        dataset_name=dataset_name,
+        archive_missing=(ref_type == "master"),
+    )
     dataset = client.get_dataset(dataset_name)
     active_items, active_cases = _select_active_items(
         list(getattr(dataset, "items", []) or []), cases, dataset_name
@@ -662,7 +779,12 @@ def run_langfuse_experiment(
 
     run_time = now or datetime.now(UTC)
     run_name = _make_run_name(ref_type, git_sha, pr_number, run_time)
-    completed = summary["qualityObservations"] > 0
+    expected_item_count = len(active_cases)
+    expected_observations = expected_item_count * runs
+    completed = (
+        summary["observations"] == expected_observations
+        and summary["qualityObservations"] > 0
+    )
 
     experiment_metadata: dict[str, Any] = {
         "gitSha": git_sha,
@@ -671,6 +793,8 @@ def run_langfuse_experiment(
         "model": model,
         "promptVersion": PROMPT_VERSION,
         "runs": runs,
+        "itemCount": expected_item_count,
+        "observations": expected_observations,
         "completed": completed,
         "summaryJson": json.dumps(metrics, separators=(",", ":"), sort_keys=True),
     }
@@ -681,7 +805,7 @@ def run_langfuse_experiment(
         item_input = (
             item.get("input") if isinstance(item, dict) else getattr(item, "input", {})
         )
-        case_id = item_input["id"] if isinstance(item_input, dict) else None
+        case_id = item_input.get("id") if isinstance(item_input, dict) else None
         if not case_id or case_id not in per_case_outputs:
             raise ValueError(f"Unknown dataset item case id: {case_id}")
         return per_case_outputs[case_id]
@@ -730,6 +854,8 @@ def run_langfuse_experiment(
             "model": model,
             "promptVersion": PROMPT_VERSION,
             "runs": runs,
+            "itemCount": expected_item_count,
+            "observations": expected_observations,
             "completed": completed,
             "timestamp": run_time.isoformat(),
         },
@@ -752,52 +878,52 @@ def _sanitize_url(url: str | None) -> str | None:
 
 
 def _fmt_ratio(value: Any) -> str:
-    if not isinstance(value, (int, float)):
+    if not _is_number(value):
         return "N/A"
     return f"{value * 100:.1f}%"
 
 
 def _fmt_ratio_delta(delta: Any) -> str:
-    if not isinstance(delta, (int, float)):
+    if not _is_number(delta):
         return "—"
     sign = "+" if delta > 0 else ""
     return f"{sign}{delta * 100:.1f} pp"
 
 
 def _fmt_ms(value: Any) -> str:
-    if not isinstance(value, (int, float)):
+    if not _is_number(value):
         return "N/A"
     return f"{value:.0f} ms"
 
 
 def _fmt_ms_delta(delta: Any) -> str:
-    if not isinstance(delta, (int, float)):
+    if not _is_number(delta):
         return "—"
     sign = "+" if delta > 0 else ""
     return f"{sign}{delta:.0f} ms"
 
 
 def _fmt_int(value: Any) -> str:
-    if not isinstance(value, (int, float)):
+    if not _is_number(value):
         return "N/A"
     return f"{int(value):,}"
 
 
 def _fmt_int_delta(delta: Any) -> str:
-    if not isinstance(delta, (int, float)):
+    if not _is_number(delta):
         return "—"
     sign = "+" if delta > 0 else ""
     return f"{sign}{int(delta):,}"
 
 
 def _fmt_cost(value: Any) -> str:
-    if not isinstance(value, (int, float)):
+    if not _is_number(value):
         return "unknown"
     return f"${value:.6f}"
 
 
 def _fmt_cost_delta(delta: Any) -> str:
-    if not isinstance(delta, (int, float)):
+    if not _is_number(delta):
         return "—"
     sign = "+" if delta > 0 else ""
     return f"{sign}${delta:.6f}"
@@ -836,8 +962,24 @@ def format_pr_comment(report: JSON) -> str:
         f"- **caseHash**: `{case_hash}`",
         f"- **Model / Prompt**: `{meta.get('model')}` / `{meta.get('promptVersion')}`",
         f"- **Runs**: `{meta.get('runs')}`（有效觀察數：`{metrics.get('qualityObservations')}/{metrics.get('observations')}`，Provider 失敗數：`{metrics.get('failures')}`）",
-        f"- **Langfuse Experiment**: {exp_link}",
     ]
+    if baseline:
+        base_runs = baseline.get("runs")
+        base_q = baseline_metrics.get("qualityObservations")
+        base_obs = baseline_metrics.get("observations")
+        if base_obs is None:
+            base_obs = baseline.get("observations")
+        base_fail = baseline_metrics.get("failures")
+        base_obs_text = (
+            f"{_fmt_int(base_q)}/{_fmt_int(base_obs)}"
+            if _is_number(base_obs)
+            else _fmt_int(base_q)
+        )
+        lines.append(
+            f"- **Baseline Runs**: `{base_runs if base_runs is not None else 'N/A'}`"
+            f"（有效觀察數：`{base_obs_text}`，Provider 失敗數：`{_fmt_int(base_fail)}`）"
+        )
+    lines.append(f"- **Langfuse Experiment**: {exp_link}")
 
     if warnings:
         lines.append("")
@@ -857,6 +999,15 @@ def format_pr_comment(report: JSON) -> str:
             f"| {label} | {_fmt_ratio(metrics.get(key))} | "
             f"{_fmt_ratio(baseline_metrics.get(key)) if baseline else '—'} | "
             f"{_fmt_ratio_delta(deltas.get(key)) if baseline else '—'} |"
+        )
+    for key, label in (
+        ("qualityObservations", "Quality Observations"),
+        ("failures", "Provider Failures"),
+    ):
+        lines.append(
+            f"| {label} | {_fmt_int(metrics.get(key))} | "
+            f"{_fmt_int(baseline_metrics.get(key)) if baseline else '—'} | "
+            f"{_fmt_int_delta(deltas.get(key)) if baseline else '—'} |"
         )
     for key, label in LATENCY_METRICS:
         lines.append(
@@ -904,6 +1055,21 @@ def _github_request(
         raise RuntimeError(f"GitHub API {method} network error") from None
 
 
+def _is_actions_bot_marker_comment(comment: Any) -> bool:
+    if not isinstance(comment, dict):
+        return False
+    user = comment.get("user")
+    if not isinstance(user, dict):
+        return False
+    if user.get("login") != "github-actions[bot]":
+        return False
+    user_type = user.get("type")
+    if user_type is not None and user_type != "Bot":
+        return False
+    body = str(comment.get("body") or "")
+    return body.lstrip().startswith(COMMENT_MARKER)
+
+
 def upsert_pr_comment(
     repo: str,
     pr_number: int,
@@ -934,9 +1100,7 @@ def upsert_pr_comment(
         if not isinstance(comments, list) or not comments:
             break
         for comment in comments:
-            if isinstance(comment, dict) and COMMENT_MARKER in str(
-                comment.get("body") or ""
-            ):
+            if _is_actions_bot_marker_comment(comment):
                 existing_comment_id = int(comment["id"])
                 break
         if existing_comment_id is not None or len(comments) < 100:

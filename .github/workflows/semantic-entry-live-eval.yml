@@ -57,8 +57,8 @@ jobs:
 
                   if not re.fullmatch(r"[1-9][0-9]*", runs_raw):
                       raise SystemExit("Invalid input: runs must be a positive integer")
-                  if not re.fullmatch(r"[A-Za-z0-9._-]+", dataset_name):
-                      raise SystemExit("Invalid input: dataset_name contains disallowed characters")
+                  if not re.fullmatch(r"[A-Za-z0-9._-]+", dataset_name) or len(dataset_name) > 200:
+                      raise SystemExit("Invalid input: dataset_name must be 1-200 chars matching [A-Za-z0-9._-]+")
 
                   if not pr_raw:
                       ref_type = "master"
