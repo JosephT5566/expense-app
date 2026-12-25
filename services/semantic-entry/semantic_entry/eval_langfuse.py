@@ -1,0 +1,1164 @@
+"""Langfuse Dataset sync, Experiment runner, and advisory PR comment CLI.
+
+Reuses the bounded live text evaluation logic from ``semantic_entry.evaluation``
+without touching Supabase, LangGraph, or fixture CI paths.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable, Mapping
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from langfuse import Evaluation, Langfuse
+from langfuse.api.commons.errors.not_found_error import NotFoundError
+from langfuse.api.commons.types.dataset_status import DatasetStatus
+from langfuse.api.core.api_error import ApiError
+
+from .contracts import JSON
+from .evaluation import (
+    estimate_cost,
+    load_cases,
+    run_evaluation,
+    summarize,
+    validate_options,
+)
+from .prompt import PROMPT_VERSION
+from .provider import DEFAULT_MODEL
+
+DEFAULT_DATASET_NAME = "semantic-entry-model-cases"
+COMMENT_MARKER = "<!-- semantic-entry-live-eval -->"
+DEFAULT_BASELINE_LOOKBACK_DAYS = 180
+MAX_BASELINE_PAGES = 20
+
+RATIO_METRICS = (
+    ("fieldAccuracy", "Field Accuracy (harness)"),
+    ("derivedFieldAccuracy", "Derived Field Accuracy"),
+    ("rejectionCorrect", "Rejection Correct"),
+    ("invalidPayloadBlocked", "Invalid Payload Blocked"),
+    ("replyCorrect", "Reply Correct"),
+)
+
+LATENCY_METRICS = (
+    ("p50Ms", "Latency p50 (ms)"),
+    ("p95Ms", "Latency p95 (ms)"),
+)
+
+USAGE_METRICS = (
+    ("inputTokens", "Input Tokens"),
+    ("outputTokens", "Output Tokens"),
+    ("estimatedCostUsd", "Estimated Cost (USD)"),
+)
+
+_REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+class ConfigError(ValueError):
+    """Raised when required runtime configuration is missing or invalid."""
+
+
+def deterministic_item_id(dataset_name: str, case_id: str) -> str:
+    return f"{dataset_name}-{case_id}"
+
+
+def load_model_cases() -> tuple[Path, list[JSON], str]:
+    path, cases = load_cases("live")
+    case_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+    return path, cases, case_hash
+
+
+def parse_pricing_from_env(env: Mapping[str, str]) -> JSON:
+    def price(name: str) -> float | None:
+        raw = env.get(name, "").strip()
+        if not raw:
+            return None
+        try:
+            return float(raw)
+        except ValueError as exc:
+            raise ConfigError(f"Invalid numeric pricing value for {name}") from exc
+
+    pricing: JSON = {
+        "inputUsdPerMillion": price("SEMANTIC_INPUT_USD_PER_MILLION"),
+        "outputUsdPerMillion": price("SEMANTIC_OUTPUT_USD_PER_MILLION"),
+        "source": env.get("SEMANTIC_PRICING_SOURCE") or None,
+        "asOf": env.get("SEMANTIC_PRICING_AS_OF") or None,
+    }
+    if (
+        pricing["inputUsdPerMillion"] is not None
+        or pricing["outputUsdPerMillion"] is not None
+    ) and (not pricing["source"] or not pricing["asOf"]):
+        raise ValueError("Record pricing source and date")
+    estimate_cost({"inputTokens": None, "outputTokens": None}, pricing)
+    return pricing
+
+
+def require_env_config(
+    env: Mapping[str, str], *, require_gemini: bool = False
+) -> dict[str, str]:
+    required = ["LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"]
+    if require_gemini:
+        required.insert(0, "GEMINI_API_KEY")
+    missing = [name for name in required if not env.get(name, "").strip()]
+    if missing:
+        raise ConfigError(
+            f"Missing required environment variables: {', '.join(missing)}"
+        )
+    config = {name: env[name].strip() for name in required}
+    base_url = env.get("LANGFUSE_BASE_URL", "").strip()
+    if base_url:
+        config["LANGFUSE_BASE_URL"] = base_url
+    return config
+
+
+def build_langfuse_client(
+    env: Mapping[str, str], *, require_gemini: bool = False
+) -> Langfuse:
+    config = require_env_config(env, require_gemini=require_gemini)
+    kwargs: dict[str, Any] = {
+        "public_key": config["LANGFUSE_PUBLIC_KEY"],
+        "secret_key": config["LANGFUSE_SECRET_KEY"],
+    }
+    if "LANGFUSE_BASE_URL" in config:
+        kwargs["base_url"] = config["LANGFUSE_BASE_URL"]
+    return Langfuse(**kwargs)
+
+
+def _case_to_dataset_input(case: JSON) -> JSON:
+    payload: JSON = {
+        "id": case["id"],
+        "text": case["text"],
+        "context": case["context"],
+        "group": case["group"],
+        "suite": case["suite"],
+    }
+    if "history" in case:
+        payload["history"] = case["history"]
+    return payload
+
+
+def _status_str(status: Any) -> str:
+    if isinstance(status, DatasetStatus):
+        return status.value
+    return str(status or "")
+
+
+def _is_not_found(exc: Exception) -> bool:
+    if isinstance(exc, NotFoundError):
+        return True
+    return isinstance(exc, ApiError) and getattr(exc, "status_code", None) == 404
+
+
+def sync_dataset(
+    client: Any,
+    cases: list[JSON],
+    case_hash: str,
+    *,
+    dataset_name: str = DEFAULT_DATASET_NAME,
+) -> JSON:
+    """One-way sync repo cases into a Langfuse Dataset using deterministic IDs."""
+    existing_items: list[Any] = []
+    dataset_created = False
+    try:
+        dataset = client.get_dataset(dataset_name)
+        existing_items = list(getattr(dataset, "items", []) or [])
+    except Exception as exc:
+        if not _is_not_found(exc):
+            raise
+        client.create_dataset(
+            name=dataset_name,
+            description="Synthetic live text evaluation cases synced one-way from services/semantic-entry/evals/model-cases.json",
+            metadata={
+                "source": "services/semantic-entry/evals/model-cases.json",
+                "caseHash": case_hash,
+            },
+        )
+        dataset_created = True
+
+    existing_by_id = {
+        str(getattr(item, "id", "")): item
+        for item in existing_items
+        if getattr(item, "id", None)
+    }
+
+    repo_item_ids: set[str] = set()
+    reactivated_ids: list[str] = []
+    for case in cases:
+        item_id = deterministic_item_id(dataset_name, case["id"])
+        repo_item_ids.add(item_id)
+        existing = existing_by_id.get(item_id)
+        if existing is not None and _status_str(getattr(existing, "status", "")) == (
+            DatasetStatus.ARCHIVED.value
+        ):
+            reactivated_ids.append(item_id)
+        client.create_dataset_item(
+            dataset_name=dataset_name,
+            id=item_id,
+            input=_case_to_dataset_input(case),
+            expected_output=case["expected"],
+            metadata={
+                "caseId": case["id"],
+                "suite": case["suite"],
+                "group": case["group"],
+                "caseHash": case_hash,
+            },
+            status=DatasetStatus.ACTIVE,
+        )
+
+    archived_ids: list[str] = []
+    already_archived_ids: list[str] = []
+    stale_unarchived_ids: list[str] = []
+    for item in existing_items:
+        item_id = str(getattr(item, "id", ""))
+        if not item_id or item_id in repo_item_ids:
+            continue
+        if _status_str(getattr(item, "status", "")) == DatasetStatus.ARCHIVED.value:
+            already_archived_ids.append(item_id)
+            continue
+        try:
+            client.create_dataset_item(
+                dataset_name=dataset_name,
+                id=item_id,
+                input=getattr(item, "input", None),
+                expected_output=getattr(item, "expected_output", None),
+                metadata=getattr(item, "metadata", None),
+                status=DatasetStatus.ARCHIVED,
+            )
+            archived_ids.append(item_id)
+        except Exception:
+            stale_unarchived_ids.append(item_id)
+
+    flush = getattr(client, "flush", None)
+    if callable(flush):
+        flush()
+
+    return {
+        "datasetName": dataset_name,
+        "datasetCreated": dataset_created,
+        "caseHash": case_hash,
+        "upserted": len(cases),
+        "reactivatedIds": sorted(reactivated_ids),
+        "archivedIds": sorted(archived_ids),
+        "alreadyArchivedIds": sorted(already_archived_ids),
+        "staleUnarchivedIds": sorted(stale_unarchived_ids),
+    }
+
+
+def extract_metrics(summary: JSON, estimated_cost_usd: float | None = None) -> JSON:
+    return {
+        "fieldAccuracy": summary["harness"]["fieldAccuracy"]["value"],
+        "derivedFieldAccuracy": summary["derivedFieldAccuracy"]["value"],
+        "rejectionCorrect": summary["rejectionCorrect"]["value"],
+        "invalidPayloadBlocked": summary["invalidPayloadBlocked"]["value"],
+        "replyCorrect": summary["replyCorrect"]["value"]
+        if "replyCorrect" in summary
+        else None,
+        "observations": summary["observations"],
+        "qualityObservations": summary["qualityObservations"],
+        "failures": summary["failures"],
+        "p50Ms": summary["latency"]["p50Ms"],
+        "p95Ms": summary["latency"]["p95Ms"],
+        "inputTokens": summary["usage"]["inputTokens"],
+        "outputTokens": summary["usage"]["outputTokens"],
+        "estimatedCostUsd": estimated_cost_usd,
+    }
+
+
+def _ratio_comment(metric_obj: JSON | None) -> str | None:
+    if not isinstance(metric_obj, dict):
+        return None
+    n = metric_obj.get("numerator")
+    d = metric_obj.get("denominator")
+    if n is None or d is None:
+        return None
+    return f"{n}/{d}"
+
+
+def _summary_to_evaluations(
+    summary: JSON, estimated_cost_usd: float | None = None
+) -> list[Evaluation]:
+    metrics = extract_metrics(summary, estimated_cost_usd)
+    evaluations: list[Evaluation] = []
+
+    ratio_sources: dict[str, JSON | None] = {
+        "fieldAccuracy": summary["harness"]["fieldAccuracy"],
+        "derivedFieldAccuracy": summary["derivedFieldAccuracy"],
+        "rejectionCorrect": summary["rejectionCorrect"],
+        "invalidPayloadBlocked": summary["invalidPayloadBlocked"],
+        "replyCorrect": summary.get("replyCorrect"),
+    }
+    for key, _label in RATIO_METRICS:
+        value = metrics[key]
+        if value is not None:
+            evaluations.append(
+                Evaluation(
+                    name=key,
+                    value=float(value),
+                    comment=_ratio_comment(ratio_sources[key]),
+                    data_type="NUMERIC",
+                )
+            )
+
+    evaluations.append(
+        Evaluation(
+            name="qualityObservations",
+            value=int(metrics["qualityObservations"]),
+            comment=f"{metrics['qualityObservations']}/{metrics['observations']}",
+            data_type="NUMERIC",
+        )
+    )
+    evaluations.append(
+        Evaluation(
+            name="failures",
+            value=int(metrics["failures"]),
+            comment=f"{metrics['failures']}/{metrics['observations']}",
+            data_type="NUMERIC",
+        )
+    )
+
+    for key in (
+        "p50Ms",
+        "p95Ms",
+        "inputTokens",
+        "outputTokens",
+        "estimatedCostUsd",
+    ):
+        value = metrics[key]
+        if value is not None:
+            evaluations.append(
+                Evaluation(
+                    name=key,
+                    value=float(value) if isinstance(value, float) else int(value),
+                    data_type="NUMERIC",
+                )
+            )
+
+    return evaluations
+
+
+def make_item_evaluator() -> Callable[..., list[Evaluation]]:
+    """Build deterministic item-level evaluator from per-case evaluation output."""
+
+    def item_evaluator(
+        *,
+        input: Any,
+        output: Any,
+        expected_output: Any = None,
+        metadata: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> list[Evaluation]:
+        if not isinstance(output, dict):
+            return []
+        summary = output.get("summary")
+        if not isinstance(summary, dict):
+            observations = output.get("observations")
+            if not isinstance(observations, list):
+                return []
+            summary = summarize([o["score"] for o in observations])
+        return _summary_to_evaluations(summary, estimated_cost_usd=None)
+
+    return item_evaluator
+
+
+def make_run_evaluator(pricing: JSON) -> Callable[..., list[Evaluation]]:
+    """Build deterministic run-level evaluator aggregating all item observations."""
+
+    def run_evaluator(
+        *,
+        item_results: list[Any],
+        **kwargs: Any,
+    ) -> list[Evaluation]:
+        all_scores: list[JSON] = []
+        for item_result in item_results:
+            output = getattr(item_result, "output", None)
+            if isinstance(output, dict) and isinstance(
+                output.get("observations"), list
+            ):
+                for obs in output["observations"]:
+                    if isinstance(obs, dict) and isinstance(obs.get("score"), dict):
+                        all_scores.append(obs["score"])
+        summary = summarize(all_scores)
+        cost = estimate_cost(summary["usage"], pricing)
+        return _summary_to_evaluations(summary, estimated_cost_usd=cost)
+
+    return run_evaluator
+
+
+def _parse_json_object(raw: Any) -> JSON:
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def _metrics_from_experiment(exp: Any, meta: JSON) -> JSON | None:
+    summary_raw = meta.get("summaryJson") or meta.get("summary")
+    parsed_summary = _parse_json_object(summary_raw)
+    if parsed_summary:
+        return parsed_summary
+
+    scores = getattr(exp, "scores", None)
+    if not scores:
+        return None
+    from_scores: JSON = {}
+    for score in scores:
+        name = getattr(score, "name", None)
+        value = getattr(score, "value", None)
+        if isinstance(name, str) and isinstance(value, (int, float)):
+            from_scores[name] = value
+    return from_scores or None
+
+
+def _is_completed_master_baseline(exp: Any, meta: JSON) -> tuple[bool, JSON | None]:
+    if meta.get("refType") != "master":
+        return False, None
+    completed = meta.get("completed")
+    if completed is False or (
+        isinstance(completed, str) and completed.lower() == "false"
+    ):
+        return False, None
+    item_count = getattr(exp, "item_count", None)
+    if item_count is not None and item_count <= 0:
+        return False, None
+    metrics = _metrics_from_experiment(exp, meta)
+    if not metrics:
+        return False, None
+    quality_obs = metrics.get("qualityObservations")
+    if not isinstance(quality_obs, (int, float)) or quality_obs <= 0:
+        return False, None
+    return True, metrics
+
+
+def find_latest_master_baseline(
+    client: Any,
+    dataset_id: str,
+    *,
+    exclude_experiment_id: str | None = None,
+    lookback_days: int = DEFAULT_BASELINE_LOOKBACK_DAYS,
+    now: datetime | None = None,
+) -> JSON | None:
+    """Find the most recent completed master baseline experiment on this dataset."""
+    from_start_time = (now or datetime.now(UTC)) - timedelta(days=lookback_days)
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+
+    for _ in range(MAX_BASELINE_PAGES):
+        response = client.api.experiments.list(
+            from_start_time=from_start_time,
+            fields="metadata,scores",
+            dataset_id=dataset_id,
+            limit=50,
+            cursor=cursor,
+        )
+        experiments = getattr(response, "data", None) or []
+        for exp in experiments:
+            exp_id = getattr(exp, "id", None)
+            if exclude_experiment_id and exp_id == exclude_experiment_id:
+                continue
+            meta = _parse_json_object(getattr(exp, "metadata", None))
+            ok, metrics = _is_completed_master_baseline(exp, meta)
+            if not ok or metrics is None:
+                continue
+            start_time = getattr(exp, "start_time", None)
+            return {
+                "experimentId": exp_id,
+                "name": getattr(exp, "name", None),
+                "startTime": start_time.isoformat()
+                if isinstance(start_time, datetime)
+                else str(start_time)
+                if start_time is not None
+                else None,
+                "gitSha": meta.get("gitSha"),
+                "caseHash": meta.get("caseHash"),
+                "model": meta.get("model"),
+                "promptVersion": meta.get("promptVersion"),
+                "runs": meta.get("runs"),
+                "metrics": metrics,
+            }
+
+        meta_obj = getattr(response, "meta", None)
+        next_cursor = (
+            getattr(meta_obj, "cursor", None) if meta_obj is not None else None
+        )
+        if not next_cursor or next_cursor in seen_cursors:
+            break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+
+    return None
+
+
+def compare_with_baseline(
+    current_metrics: JSON, current_meta: JSON, baseline: JSON | None
+) -> JSON:
+    if baseline is None:
+        return {
+            "baseline": None,
+            "deltas": {},
+            "warnings": ["尚無 master baseline 可比對"],
+        }
+
+    baseline_metrics = baseline.get("metrics") or {}
+    metric_keys = [
+        *(k for k, _ in RATIO_METRICS),
+        "qualityObservations",
+        "failures",
+        *(k for k, _ in LATENCY_METRICS),
+        *(k for k, _ in USAGE_METRICS),
+    ]
+    deltas: JSON = {}
+    for key in metric_keys:
+        cur = current_metrics.get(key)
+        base = baseline_metrics.get(key)
+        if isinstance(cur, (int, float)) and isinstance(base, (int, float)):
+            deltas[key] = cur - base
+        else:
+            deltas[key] = None
+
+    warnings: list[str] = []
+    base_hash = baseline.get("caseHash")
+    cur_hash = current_meta.get("caseHash")
+    if base_hash and cur_hash and base_hash != cur_hash:
+        warnings.append(
+            f"caseHash 與 master baseline 不一致（PR: `{cur_hash[:12]}`, baseline: `{str(base_hash)[:12]}`），指標差異僅供參考。"
+        )
+    base_model = baseline.get("model")
+    cur_model = current_meta.get("model")
+    if base_model and cur_model and base_model != cur_model:
+        warnings.append(
+            f"model 與 master baseline 不一致（PR: `{cur_model}`, baseline: `{base_model}`），指標差異僅供參考。"
+        )
+
+    return {
+        "baseline": baseline,
+        "deltas": deltas,
+        "warnings": warnings,
+    }
+
+
+def _select_active_items(
+    dataset_items: list[Any], cases: list[JSON], dataset_name: str
+) -> tuple[list[Any], list[JSON]]:
+    """Filter dataset items to ACTIVE items present in repo cases, in repo order."""
+    active_by_id: dict[str, Any] = {}
+    for item in dataset_items:
+        if _status_str(getattr(item, "status", "")) != DatasetStatus.ACTIVE.value:
+            continue
+        item_id = str(getattr(item, "id", ""))
+        if item_id:
+            active_by_id[item_id] = item
+
+    selected_items: list[Any] = []
+    selected_cases: list[JSON] = []
+    for case in cases:
+        item_id = deterministic_item_id(dataset_name, case["id"])
+        item = active_by_id.get(item_id)
+        if item is not None:
+            selected_items.append(item)
+            selected_cases.append(case)
+    return selected_items, selected_cases
+
+
+def _git_head_sha(cwd: Path) -> str:
+    return subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=cwd, text=True
+    ).strip()
+
+
+def _make_run_name(
+    ref_type: str, git_sha: str, pr_number: int | None, now: datetime
+) -> str:
+    short_sha = git_sha[:8] if git_sha else "unknown"
+    ts = now.strftime("%Y%m%dT%H%M%SZ")
+    if ref_type == "pr" and pr_number is not None:
+        return f"pr-{pr_number}-{short_sha}-{ts}"
+    return f"{ref_type}-{short_sha}-{ts}"
+
+
+def run_langfuse_experiment(
+    client: Any,
+    cases: list[JSON],
+    case_hash: str,
+    *,
+    dataset_name: str = DEFAULT_DATASET_NAME,
+    runs: int = 3,
+    max_calls: int = 120,
+    ref_type: str = "master",
+    pr_number: int | None = None,
+    git_sha: str = "",
+    model: str = DEFAULT_MODEL,
+    pricing: JSON | None = None,
+    provider: Any = None,
+    provider_factory: Callable[[], Any] | None = None,
+    now: datetime | None = None,
+) -> JSON:
+    """Sync dataset, run bounded live evaluation, record Langfuse Experiment, compare baseline."""
+    if ref_type not in ("master", "pr"):
+        raise ValueError("ref_type must be 'master' or 'pr'")
+    validate_options("live", runs, max_calls, len(cases))
+    effective_pricing = pricing or {
+        "inputUsdPerMillion": None,
+        "outputUsdPerMillion": None,
+        "source": None,
+        "asOf": None,
+    }
+    estimate_cost({"inputTokens": None, "outputTokens": None}, effective_pricing)
+
+    sync_report = sync_dataset(client, cases, case_hash, dataset_name=dataset_name)
+    dataset = client.get_dataset(dataset_name)
+    active_items, active_cases = _select_active_items(
+        list(getattr(dataset, "items", []) or []), cases, dataset_name
+    )
+    if not active_items:
+        raise ValueError(
+            f"No active dataset items matched repo cases in dataset '{dataset_name}'"
+        )
+
+    validate_options("live", runs, max_calls, len(active_cases))
+
+    async def _execute_live() -> JSON:
+        if provider is not None:
+            return await run_evaluation("live", runs, max_calls, active_cases, provider)
+        if provider_factory is not None:
+            async with provider_factory() as live_provider:
+                return await run_evaluation(
+                    "live", runs, max_calls, active_cases, live_provider
+                )
+        raise ValueError("Live provider or provider_factory is required")
+
+    eval_result = asyncio.run(_execute_live())
+    summary = eval_result["summary"]
+    estimated_cost_usd = estimate_cost(summary["usage"], effective_pricing)
+    metrics = extract_metrics(summary, estimated_cost_usd)
+
+    obs_by_case_id: dict[str, list[JSON]] = {c["id"]: [] for c in active_cases}
+    for obs in eval_result["observations"]:
+        obs_by_case_id[obs["id"]].append(obs)
+
+    per_case_outputs: dict[str, JSON] = {}
+    for case in active_cases:
+        case_obs = obs_by_case_id[case["id"]]
+        per_case_outputs[case["id"]] = {
+            "observations": case_obs,
+            "summary": summarize([o["score"] for o in case_obs]),
+        }
+
+    run_time = now or datetime.now(UTC)
+    run_name = _make_run_name(ref_type, git_sha, pr_number, run_time)
+    completed = summary["qualityObservations"] > 0
+
+    experiment_metadata: dict[str, Any] = {
+        "gitSha": git_sha,
+        "refType": ref_type,
+        "caseHash": case_hash,
+        "model": model,
+        "promptVersion": PROMPT_VERSION,
+        "runs": runs,
+        "completed": completed,
+        "summaryJson": json.dumps(metrics, separators=(",", ":"), sort_keys=True),
+    }
+    if pr_number is not None:
+        experiment_metadata["prNumber"] = pr_number
+
+    def task(*, item: Any, **kwargs: Any) -> JSON:
+        item_input = (
+            item.get("input") if isinstance(item, dict) else getattr(item, "input", {})
+        )
+        case_id = item_input["id"] if isinstance(item_input, dict) else None
+        if not case_id or case_id not in per_case_outputs:
+            raise ValueError(f"Unknown dataset item case id: {case_id}")
+        return per_case_outputs[case_id]
+
+    dataset.items = active_items
+    exp_result = dataset.run_experiment(
+        name=f"semantic-entry-live-eval-{ref_type}",
+        run_name=run_name,
+        description=f"Bounded live text evaluation ({ref_type}, runs={runs})",
+        task=task,
+        evaluators=[make_item_evaluator()],
+        run_evaluators=[make_run_evaluator(effective_pricing)],
+        max_concurrency=10,
+        metadata=experiment_metadata,
+    )
+
+    comparison: JSON | None = None
+    if ref_type == "pr":
+        dataset_id = getattr(dataset, "id", None)
+        baseline = (
+            find_latest_master_baseline(
+                client,
+                dataset_id,
+                exclude_experiment_id=getattr(exp_result, "experiment_id", None),
+                now=run_time,
+            )
+            if dataset_id
+            else None
+        )
+        comparison = compare_with_baseline(metrics, experiment_metadata, baseline)
+
+    report: JSON = {
+        "datasetName": dataset_name,
+        "datasetId": getattr(dataset, "id", None),
+        "sync": sync_report,
+        "experiment": {
+            "id": getattr(exp_result, "experiment_id", None),
+            "runName": run_name,
+            "url": getattr(exp_result, "experiment_url", None),
+        },
+        "metadata": {
+            "gitSha": git_sha,
+            "refType": ref_type,
+            "prNumber": pr_number,
+            "caseHash": case_hash,
+            "model": model,
+            "promptVersion": PROMPT_VERSION,
+            "runs": runs,
+            "completed": completed,
+            "timestamp": run_time.isoformat(),
+        },
+        "paidCalls": eval_result["paidCalls"],
+        "summary": summary,
+        "metrics": metrics,
+        "pricing": effective_pricing,
+        "comparison": comparison,
+    }
+    return report
+
+
+def _sanitize_url(url: str | None) -> str | None:
+    if not url or not isinstance(url, str):
+        return None
+    parsed = urllib.parse.urlparse(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    return url.strip().replace(")", "%29").replace("(", "%28")
+
+
+def _fmt_ratio(value: Any) -> str:
+    if not isinstance(value, (int, float)):
+        return "N/A"
+    return f"{value * 100:.1f}%"
+
+
+def _fmt_ratio_delta(delta: Any) -> str:
+    if not isinstance(delta, (int, float)):
+        return "—"
+    sign = "+" if delta > 0 else ""
+    return f"{sign}{delta * 100:.1f} pp"
+
+
+def _fmt_ms(value: Any) -> str:
+    if not isinstance(value, (int, float)):
+        return "N/A"
+    return f"{value:.0f} ms"
+
+
+def _fmt_ms_delta(delta: Any) -> str:
+    if not isinstance(delta, (int, float)):
+        return "—"
+    sign = "+" if delta > 0 else ""
+    return f"{sign}{delta:.0f} ms"
+
+
+def _fmt_int(value: Any) -> str:
+    if not isinstance(value, (int, float)):
+        return "N/A"
+    return f"{int(value):,}"
+
+
+def _fmt_int_delta(delta: Any) -> str:
+    if not isinstance(delta, (int, float)):
+        return "—"
+    sign = "+" if delta > 0 else ""
+    return f"{sign}{int(delta):,}"
+
+
+def _fmt_cost(value: Any) -> str:
+    if not isinstance(value, (int, float)):
+        return "unknown"
+    return f"${value:.6f}"
+
+
+def _fmt_cost_delta(delta: Any) -> str:
+    if not isinstance(delta, (int, float)):
+        return "—"
+    sign = "+" if delta > 0 else ""
+    return f"{sign}${delta:.6f}"
+
+
+def format_pr_comment(report: JSON) -> str:
+    """Format the advisory PR Markdown comment from a run report."""
+    meta = report["metadata"]
+    metrics = report["metrics"]
+    comparison = report.get("comparison") or {}
+    baseline = comparison.get("baseline")
+    baseline_metrics = (baseline or {}).get("metrics") or {}
+    deltas = comparison.get("deltas") or {}
+    warnings = comparison.get("warnings") or []
+
+    pr_sha = str(meta.get("gitSha") or "unknown")
+    base_sha = (
+        str(baseline.get("gitSha") or "unknown")
+        if baseline
+        else "尚無 master baseline 可比對"
+    )
+    case_hash = str(meta.get("caseHash") or "unknown")
+    exp_url = _sanitize_url((report.get("experiment") or {}).get("url"))
+    exp_link = f"[查看 Langfuse Experiment]({exp_url})" if exp_url else "N/A"
+
+    lines = [
+        COMMENT_MARKER,
+        "### Semantic Entry Live Eval（Advisory）",
+        "",
+        "> **Advisory**：此評估結果僅供參考，分數變化不會阻擋合併。",
+        "",
+        f"- **PR SHA**: `{pr_sha}`",
+        f"- **Baseline SHA**: `{base_sha}`"
+        if baseline
+        else f"- **Baseline**: {base_sha}",
+        f"- **caseHash**: `{case_hash}`",
+        f"- **Model / Prompt**: `{meta.get('model')}` / `{meta.get('promptVersion')}`",
+        f"- **Runs**: `{meta.get('runs')}`（有效觀察數：`{metrics.get('qualityObservations')}/{metrics.get('observations')}`，Provider 失敗數：`{metrics.get('failures')}`）",
+        f"- **Langfuse Experiment**: {exp_link}",
+    ]
+
+    if warnings:
+        lines.append("")
+        for warning in warnings:
+            lines.append(f"> ⚠️ {warning}")
+
+    lines.extend(
+        [
+            "",
+            "| 指標 | PR | Master Baseline | Delta |",
+            "| --- | ---: | ---: | ---: |",
+        ]
+    )
+
+    for key, label in RATIO_METRICS:
+        lines.append(
+            f"| {label} | {_fmt_ratio(metrics.get(key))} | "
+            f"{_fmt_ratio(baseline_metrics.get(key)) if baseline else '—'} | "
+            f"{_fmt_ratio_delta(deltas.get(key)) if baseline else '—'} |"
+        )
+    for key, label in LATENCY_METRICS:
+        lines.append(
+            f"| {label} | {_fmt_ms(metrics.get(key))} | "
+            f"{_fmt_ms(baseline_metrics.get(key)) if baseline else '—'} | "
+            f"{_fmt_ms_delta(deltas.get(key)) if baseline else '—'} |"
+        )
+    for key, label in USAGE_METRICS:
+        if key == "estimatedCostUsd":
+            pr_val = _fmt_cost(metrics.get(key))
+            base_val = _fmt_cost(baseline_metrics.get(key)) if baseline else "—"
+            delta_val = _fmt_cost_delta(deltas.get(key)) if baseline else "—"
+        else:
+            pr_val = _fmt_int(metrics.get(key))
+            base_val = _fmt_int(baseline_metrics.get(key)) if baseline else "—"
+            delta_val = _fmt_int_delta(deltas.get(key)) if baseline else "—"
+        lines.append(f"| {label} | {pr_val} | {base_val} | {delta_val} |")
+
+    return "\n".join(lines) + "\n"
+
+
+def _github_request(
+    url: str,
+    token: str,
+    *,
+    method: str = "GET",
+    payload: JSON | None = None,
+) -> Any:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "jopie-semantic-entry-eval",
+    }
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"GitHub API {method} failed with HTTP {exc.code}") from None
+    except urllib.error.URLError:
+        raise RuntimeError(f"GitHub API {method} network error") from None
+
+
+def upsert_pr_comment(
+    repo: str,
+    pr_number: int,
+    body: str,
+    token: str,
+    *,
+    api_base: str = "https://api.github.com",
+) -> JSON:
+    """Create or update a single marker-identified PR comment."""
+    if not _REPO_PATTERN.fullmatch(repo):
+        raise ConfigError("Invalid GITHUB_REPOSITORY format")
+    if type(pr_number) is not int or pr_number < 1:
+        raise ValueError("pr_number must be a positive integer")
+    if not token.strip():
+        raise ConfigError("Missing required environment variables: GITHUB_TOKEN")
+
+    final_body = (
+        body if body.startswith(COMMENT_MARKER) else f"{COMMENT_MARKER}\n{body}"
+    )
+    base = api_base.rstrip("/")
+
+    existing_comment_id: int | None = None
+    for page in range(1, 51):
+        list_url = (
+            f"{base}/repos/{repo}/issues/{pr_number}/comments?per_page=100&page={page}"
+        )
+        comments = _github_request(list_url, token, method="GET")
+        if not isinstance(comments, list) or not comments:
+            break
+        for comment in comments:
+            if isinstance(comment, dict) and COMMENT_MARKER in str(
+                comment.get("body") or ""
+            ):
+                existing_comment_id = int(comment["id"])
+                break
+        if existing_comment_id is not None or len(comments) < 100:
+            break
+
+    if existing_comment_id is not None:
+        updated = _github_request(
+            f"{base}/repos/{repo}/issues/comments/{existing_comment_id}",
+            token,
+            method="PATCH",
+            payload={"body": final_body},
+        )
+        return {
+            "action": "updated",
+            "commentId": updated.get("id", existing_comment_id),
+            "htmlUrl": updated.get("html_url"),
+        }
+
+    created = _github_request(
+        f"{base}/repos/{repo}/issues/{pr_number}/comments",
+        token,
+        method="POST",
+        payload={"body": final_body},
+    )
+    return {
+        "action": "created",
+        "commentId": created.get("id"),
+        "htmlUrl": created.get("html_url"),
+    }
+
+
+class _LiveProviderContext:
+    def __init__(self, env: Mapping[str, str], model: str) -> None:
+        self._env = env
+        self._model = model
+        self._http: Any = None
+
+    async def __aenter__(self) -> Any:
+        import httpx
+
+        from .provider import Provider
+
+        self._http = httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(retries=0))
+        await self._http.__aenter__()
+        return Provider(
+            self._http,
+            self._env["GEMINI_API_KEY"].strip(),
+            self._model,
+            gateway_url=self._env.get("SEMANTIC_AI_GATEWAY_URL", "").strip(),
+            gateway_token=self._env.get("CF_AIG_TOKEN", "").strip(),
+        )
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._http is not None:
+            await self._http.__aexit__(exc_type, exc, tb)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m semantic_entry.eval_langfuse",
+        description=__doc__,
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    sync_parser = subparsers.add_parser(
+        "sync",
+        help="One-way sync evals/model-cases.json to a Langfuse Dataset",
+    )
+    sync_parser.add_argument(
+        "--dataset-name",
+        default=None,
+        help=f"Langfuse dataset name (default: env LANGFUSE_EVAL_DATASET or '{DEFAULT_DATASET_NAME}')",
+    )
+
+    run_parser = subparsers.add_parser(
+        "run",
+        help="Sync dataset, run bounded live evaluation, and record a Langfuse Experiment",
+    )
+    run_parser.add_argument(
+        "--dataset-name",
+        default=None,
+        help=f"Langfuse dataset name (default: env LANGFUSE_EVAL_DATASET or '{DEFAULT_DATASET_NAME}')",
+    )
+    run_parser.add_argument("--runs", type=int, default=3)
+    run_parser.add_argument("--max-calls", type=int, default=120)
+    run_parser.add_argument("--ref-type", choices=("master", "pr"), default="master")
+    run_parser.add_argument("--pr-number", type=int, default=None)
+    run_parser.add_argument("--git-sha", default=None)
+    run_parser.add_argument("--report-out", type=Path, default=None)
+    run_parser.add_argument("--comment-out", type=Path, default=None)
+
+    comment_parser = subparsers.add_parser(
+        "comment",
+        help="Create or update the single advisory evaluation comment on a GitHub PR",
+    )
+    comment_parser.add_argument("--pr-number", type=int, required=True)
+    comment_parser.add_argument("--comment-file", type=Path, required=True)
+
+    return parser
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    client: Any = None,
+    provider: Any = None,
+) -> int:
+    effective_env = os.environ if env is None else env
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "sync":
+            dataset_name = (
+                args.dataset_name
+                or effective_env.get("LANGFUSE_EVAL_DATASET", "").strip()
+                or DEFAULT_DATASET_NAME
+            )
+            _, cases, case_hash = load_model_cases()
+            lf_client = client or build_langfuse_client(
+                effective_env, require_gemini=False
+            )
+            sync_report = sync_dataset(
+                lf_client, cases, case_hash, dataset_name=dataset_name
+            )
+            print(json.dumps(sync_report, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "run":
+            dataset_name = (
+                args.dataset_name
+                or effective_env.get("LANGFUSE_EVAL_DATASET", "").strip()
+                or DEFAULT_DATASET_NAME
+            )
+            case_path, cases, case_hash = load_model_cases()
+            validate_options("live", args.runs, args.max_calls, len(cases))
+            pricing = parse_pricing_from_env(effective_env)
+            if client is None or provider is None:
+                require_env_config(effective_env, require_gemini=(provider is None))
+            lf_client = client or build_langfuse_client(
+                effective_env, require_gemini=(provider is None)
+            )
+            model = effective_env.get("SEMANTIC_MODEL", "").strip() or DEFAULT_MODEL
+            git_sha = (args.git_sha or "").strip() or _git_head_sha(
+                case_path.parent.parent
+            )
+            report = run_langfuse_experiment(
+                lf_client,
+                cases,
+                case_hash,
+                dataset_name=dataset_name,
+                runs=args.runs,
+                max_calls=args.max_calls,
+                ref_type=args.ref_type,
+                pr_number=args.pr_number,
+                git_sha=git_sha,
+                model=model,
+                pricing=pricing,
+                provider=provider,
+                provider_factory=None
+                if provider is not None
+                else lambda: _LiveProviderContext(effective_env, model),
+            )
+            if args.report_out is not None:
+                args.report_out.parent.mkdir(parents=True, exist_ok=True)
+                args.report_out.write_text(
+                    json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+                )
+            if args.comment_out is not None and args.ref_type == "pr":
+                args.comment_out.parent.mkdir(parents=True, exist_ok=True)
+                args.comment_out.write_text(format_pr_comment(report))
+
+            print(
+                json.dumps(
+                    {
+                        "datasetName": report["datasetName"],
+                        "experimentId": report["experiment"]["id"],
+                        "experimentUrl": report["experiment"]["url"],
+                        "paidCalls": report["paidCalls"],
+                        "qualityObservations": report["metrics"]["qualityObservations"],
+                        "failures": report["metrics"]["failures"],
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            if report["metrics"]["qualityObservations"] == 0:
+                print(
+                    "All provider calls failed; no quality observations recorded.",
+                    file=sys.stderr,
+                )
+                return 1
+            return 0
+
+        if args.command == "comment":
+            token = effective_env.get("GITHUB_TOKEN", "").strip()
+            repo = effective_env.get("GITHUB_REPOSITORY", "").strip()
+            if not token or not repo:
+                missing = [
+                    k
+                    for k, v in (
+                        ("GITHUB_TOKEN", token),
+                        ("GITHUB_REPOSITORY", repo),
+                    )
+                    if not v
+                ]
+                raise ConfigError(
+                    f"Missing required environment variables: {', '.join(missing)}"
+                )
+            body = args.comment_file.read_text(encoding="utf-8")
+            result = upsert_pr_comment(repo, args.pr_number, body, token)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+
+        raise ValueError(f"Unknown command: {args.command}")
+    except (ConfigError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"Execution error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
