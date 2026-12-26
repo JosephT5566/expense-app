@@ -1,11 +1,13 @@
 import asyncio
 import json
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from conftest import CONTEXT, RAW, REQUEST_ID, ROW
 
 from semantic_entry.errors import SemanticError
+from semantic_entry.history_tool import HistoryTool
 from semantic_entry.normalize import normalize_extraction
 from semantic_entry.provider import Provider
 from semantic_entry.supabase import SupabaseAdapter
@@ -597,6 +599,8 @@ async def test_provider_error_captures_allowlisted_tool_schema_field_paths(
         "Invalid value at 'tools[0].function_declarations[0].\"quoted\"'",
         "Invalid value at 'contents[0].parts[0].text'",
         "Invalid JSON payload received. Unknown name \"private-key\" at 'contents[0].parts[0]': Cannot find field.",
+        "Invalid value at 'tools[0].function_declarations[0].....[[['",
+        "Invalid value at 'tools[０].function_declarations[0].parameters'",
         f"Invalid value at 'tools[0].function_declarations[0].{'a' * 170}'",
     ],
 )
@@ -627,6 +631,98 @@ async def test_provider_error_rejects_private_or_invalid_upstream_field_paths(me
         "contents[0]",
     ):
         assert secret not in diagnostics_text
+
+
+async def test_provider_error_skips_non_allowlisted_path_to_capture_later_tool_path():
+    message = (
+        "Invalid value at 'contents[0].parts[0].text' (private-user-input); "
+        'Unknown name "additionalProperties" at '
+        "'tools[0].function_declarations[0].parameters': Cannot find field."
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                400,
+                json={"error": {"status": "INVALID_ARGUMENT", "message": message}},
+            )
+        )
+    ) as client:
+        with pytest.raises(SemanticError) as exc:
+            await Provider(client, "private-key")("private-user-input", CONTEXT)
+    assert exc.value.diagnostics == {
+        "upstreamVia": "direct",
+        "upstreamHttpStatus": 400,
+        "upstreamCode": "INVALID_ARGUMENT",
+        "upstreamField": "tools[0].function_declarations[0].parameters",
+    }
+    assert "private-user-input" not in str(exc.value.diagnostics)
+
+
+async def test_provider_with_tool_records_tool_schema_upstream_field():
+    message = (
+        'Invalid JSON payload received. Unknown name "additionalProperties" at '
+        "'tools[0].function_declarations[0].parameters': Cannot find field."
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                400,
+                json={"error": {"status": "INVALID_ARGUMENT", "message": message}},
+            )
+        )
+    ) as client:
+        with pytest.raises(SemanticError) as exc:
+            await Provider(client, "private-key").with_tool(
+                "午餐100跟上次一樣分", CONTEXT, HistoryTool(AsyncMock(return_value=[]))
+            )
+    assert exc.value.diagnostics == {
+        "upstreamVia": "direct",
+        "upstreamHttpStatus": 400,
+        "upstreamCode": "INVALID_ARGUMENT",
+        "upstreamField": "tools[0].function_declarations[0].parameters",
+    }
+
+
+async def test_provider_error_tool_path_length_boundary():
+    prefix = "tools[0].function_declarations[0]."
+    field_200 = prefix + "a" * (200 - len(prefix))
+    field_201 = prefix + "a" * (201 - len(prefix))
+    assert len(field_200) == 200
+    assert len(field_201) == 201
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "status": "INVALID_ARGUMENT",
+                        "message": f"Invalid value at '{field_200}'",
+                    }
+                },
+            )
+        )
+    ) as client:
+        with pytest.raises(SemanticError) as exc_200:
+            await Provider(client, "private-key")("test", CONTEXT)
+    assert exc_200.value.diagnostics["upstreamField"] == field_200
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "status": "INVALID_ARGUMENT",
+                        "message": f"Invalid value at '{field_201}'",
+                    }
+                },
+            )
+        )
+    ) as client:
+        with pytest.raises(SemanticError) as exc_201:
+            await Provider(client, "private-key")("test", CONTEXT)
+    assert "upstreamField" not in exc_201.value.diagnostics
 
 
 async def test_error_body_read_failure_preserves_known_http_status():

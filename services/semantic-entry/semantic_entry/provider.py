@@ -42,13 +42,10 @@ _ALLOWLISTED_UPSTREAM_FIELDS = frozenset(
     }
 )
 _TOOL_UPSTREAM_FIELD = re.compile(
-    r"tools\[\d+\]\.function_declarations\[\d+\](?:\.[a-z0-9_.\[\]]+)?"
+    r"tools\[[0-9]+\]\.function_declarations\[[0-9]+\](?:\.[a-z][a-z0-9_]*(?:\[[0-9]+\])?)*"
 )
 _UPSTREAM_FIELD_MESSAGE = re.compile(
-    r'(?:Invalid value|Unknown name "[^"]*") at \'([^\']+)\''
-)
-_INVALID_JSON_PAYLOAD_FIELD = re.compile(
-    r"Invalid JSON payload received\b[^']*?\bat '([^']+)'"
+    r"(?:(?:Invalid value|Unknown name \"[^\"]*\") |Invalid JSON payload received\b[^']*?\b)at '([^']+)'"
 )
 _MAX_UPSTREAM_FIELD_LEN = 200
 
@@ -125,16 +122,14 @@ class Provider:
                             diagnostics["upstreamCode"] = error["status"]
                         message = error.get("message")
                         if isinstance(message, str):
-                            match = _UPSTREAM_FIELD_MESSAGE.search(
-                                message
-                            ) or _INVALID_JSON_PAYLOAD_FIELD.search(message)
-                            if match:
+                            for match in _UPSTREAM_FIELD_MESSAGE.finditer(message):
                                 field = match[1]
                                 if field in _ALLOWLISTED_UPSTREAM_FIELDS or (
                                     len(field) <= _MAX_UPSTREAM_FIELD_LEN
                                     and _TOOL_UPSTREAM_FIELD.fullmatch(field)
                                 ):
                                     diagnostics["upstreamField"] = field
+                                    break
                 except (ValueError, TypeError, UnicodeError):
                     pass
         except httpx.HTTPError as error:

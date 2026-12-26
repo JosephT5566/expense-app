@@ -42,7 +42,7 @@ def test_receipt_prompt_trust_boundaries_and_rules(mode):
     # Old per-receipt split wording is replaced by the image-only per-item rule.
     assert "多筆收據逐筆輸出" not in prompt
     assert DRAFT_VERSION == RECEIPT_PROMPT_VERSION == "semantic-receipt-v5-guidance"
-    assert PROMPT_VERSION == "semantic-entry-v15-scheduled"
+    assert PROMPT_VERSION == "semantic-entry-v16-scheduled-omit-null"
     assert "nonReceiptImages" not in system_prompt(CONTEXT)
 
 
