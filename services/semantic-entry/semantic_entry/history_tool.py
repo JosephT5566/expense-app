@@ -205,7 +205,7 @@ async def bounded_tool_loop(
         exchange = append_tool_response(state)
         declarations = allowed_declarations(state)
         if not declarations or model_calls >= 2:
-            return {"route": "final", "exchange": exchange}
+            return {"route": "final", "exchange": exchange, "messages": []}
         candidate = await invoke_call(False, exchange, declarations)
         model_calls += 1
         parts = candidate.get("content", {}).get("parts", [])
@@ -270,6 +270,7 @@ async def bounded_tool_loop(
             return {
                 "route": "final",
                 "exchange": exchange,
+                "messages": [],
                 "model_calls": model_calls,
             }
 

@@ -228,7 +228,9 @@ class SupabaseAdapter:
         )
         try:
             result = dict(object_(data))
-            if isinstance(result.get("expense"), dict) and "batch" in result["expense"]:
+            if isinstance(result.get("expense"), dict) and (
+                "batch" in result["expense"] or "scheduled" in result["expense"]
+            ):
                 raise SemanticError(409, "conflict")
             result["expense"] = database_expense(result.get("expense"))
             return parse_completed_result(result)

@@ -774,11 +774,16 @@
 		currency: '幣別',
 		categoryId: '分類',
 		intent: '需求',
-		extraction: '內容'
+		extraction: '內容',
+		kind: '排程類型',
+		recurrenceRule: '週期規則',
+		recurrenceWeekday: '星期',
+		recurrenceMonthDay: '每月日期'
 	};
 	const codes: Record<string, string> = {
 		missing: '缺少必要資訊',
 		invalid: '資訊無效',
+		not_future: '需要未來日期',
 		unknown_member: '找不到指定成員',
 		ambiguous_member: '無法確定成員',
 		unsupported: '暫不支援',

@@ -144,6 +144,7 @@ docker exec -i supabase_db_jopie-semantic-entry-test psql -U postgres -v ON_ERRO
 docker exec -i supabase_db_jopie-semantic-entry-test psql -U postgres -v ON_ERROR_STOP=1 < supabase/migrations/202610120001_semantic_entry.sql
 docker exec -i supabase_db_jopie-semantic-entry-test psql -U postgres -v ON_ERROR_STOP=1 < supabase/migrations/202610280001_semantic_entry_batch.sql
 docker exec -i supabase_db_jopie-semantic-entry-test psql -U postgres -v ON_ERROR_STOP=1 < supabase/migrations/202611140001_semantic_entry_custom_shares.sql
+docker exec -i supabase_db_jopie-semantic-entry-test psql -U postgres -v ON_ERROR_STOP=1 < supabase/migrations/202612260001_semantic_scheduled_expense.sql
 supabase status -o env > /tmp/jopie-semantic-supabase.env
 set -a
 . /tmp/jopie-semantic-supabase.env
@@ -161,6 +162,7 @@ services/semantic-entry/scripts/local-db.sh
 docker exec -i jopie-semantic-test-db psql -U postgres -v ON_ERROR_STOP=1 < supabase/migrations/202610120001_semantic_entry.sql
 docker exec -i jopie-semantic-test-db psql -U postgres -v ON_ERROR_STOP=1 < supabase/migrations/202610280001_semantic_entry_batch.sql
 docker exec -i jopie-semantic-test-db psql -U postgres -v ON_ERROR_STOP=1 < supabase/migrations/202611140001_semantic_entry_custom_shares.sql
+docker exec -i jopie-semantic-test-db psql -U postgres -v ON_ERROR_STOP=1 < supabase/migrations/202612260001_semantic_scheduled_expense.sql
 TEST_SUPABASE_URL=http://127.0.0.1:55421 TEST_STANDALONE_POSTGREST=1 uv run --directory services/semantic-entry --locked pytest -o addopts="" tests/test_db_integration.py
 docker rm -f jopie-semantic-test-rest jopie-semantic-test-db
 ```

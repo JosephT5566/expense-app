@@ -21,7 +21,11 @@ from semantic_entry.history_tool import (
     HistoryTool,
     bounded_tool_loop,
 )
-from semantic_entry.prompt import PROMPT_VERSION, system_prompt
+from semantic_entry.prompt import (
+    PROMPT_VERSION,
+    receipt_system_prompt,
+    system_prompt,
+)
 from semantic_entry.provider import Provider
 from semantic_entry.scheduled_tool import (
     SCHEDULED_TOOL_NAME,
@@ -295,6 +299,76 @@ def test_validate_scheduled_args_field_errors(patch, expected_issue):
     res = validate_scheduled_args({**VALID_ONE_TIME_ARGS, **patch}, CONTEXT)
     assert res["status"] == "invalid"
     assert expected_issue in res["issues"]
+
+
+def test_scheduled_tool_schema_uses_openapi_nullable_without_type_arrays_or_null_enums():
+    def walk(node):
+        if isinstance(node, dict):
+            if "type" in node:
+                assert isinstance(node["type"], str), f"type array found: {node}"
+            if "enum" in node:
+                assert all(isinstance(v, str) for v in node["enum"]), (
+                    f"non-string enum found: {node}"
+                )
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    params = SCHEDULED_TOOL_SCHEMA["parameters"]
+    assert params["type"] == "object"
+    assert params["additionalProperties"] is False
+    walk(params)
+    for prop in params["properties"].values():
+        assert prop.get("nullable") is True
+
+
+def test_validate_scheduled_args_personal_with_split_ratio_or_difference_promotes_to_household():
+    # Without splitMemberIds, promoting to household surfaces splitMemberIds/missing
+    # rather than silently dropping splitRatio or splitDifference.
+    ratio_missing_members = validate_scheduled_args(
+        {
+            **VALID_ONE_TIME_ARGS,
+            "scope": "personal",
+            "splitRatio": {"a": 1, "b": 2},
+        },
+        CONTEXT,
+    )
+    assert ratio_missing_members["status"] == "invalid"
+    assert {"field": "splitMemberIds", "code": "missing"} in ratio_missing_members[
+        "issues"
+    ]
+
+    diff_missing_members = validate_scheduled_args(
+        {
+            **VALID_ONE_TIME_ARGS,
+            "scope": "personal",
+            "splitDifference": 200,
+        },
+        CONTEXT,
+    )
+    assert diff_missing_members["status"] == "invalid"
+    assert {"field": "splitMemberIds", "code": "missing"} in diff_missing_members[
+        "issues"
+    ]
+
+    # With splitMemberIds, promoting to household applies the split ratio.
+    ratio_valid = validate_scheduled_args(
+        {
+            **VALID_ONE_TIME_ARGS,
+            "scope": "personal",
+            "splitMemberIds": ["a", "b"],
+            "splitRatio": {"a": 1, "b": 2},
+        },
+        CONTEXT,
+    )
+    assert ratio_valid["status"] == "valid"
+    assert ratio_valid["schedule"]["scope"] == "household"
+    assert ratio_valid["schedule"]["shares_json"] == {
+        "a@example.test": 1000,
+        "b@example.test": 2000,
+    }
 
 
 def test_validate_scheduled_args_household_equal_and_custom_shares():
@@ -797,6 +871,10 @@ def test_prompt_and_capabilities_rules():
     assert "create_scheduled_expense" in prompt
     assert "只能使用後端提供的 find_recent_household_splits 唯讀查詢" not in prompt
     assert "【排程支出】" in prompt
+    for mode in ("image", "revise"):
+        receipt_prompt = receipt_system_prompt(CONTEXT, mode)
+        assert "【排程支出】" not in receipt_prompt
+        assert "create_scheduled_expense" not in receipt_prompt
 
 
 def test_tracing_and_conversation_io_for_scheduled_created():
@@ -820,3 +898,180 @@ def test_tracing_and_conversation_io_for_scheduled_created():
     assert "a@example.test" not in rendered
     assert SCHED_ROW["id"] not in rendered
     assert "member_1" in rendered
+
+
+# --- 6. Review-fix regressions: H3 duplicate functionResponse, H4 3-call bound, M4 router ---
+
+
+async def test_history_then_malformed_json_then_final_has_single_function_response():
+    bodies: list[dict] = []
+    responses = [
+        gemini_response([fc_part(TOOL_NAME, {})]),
+        gemini_response([{"text": "not valid json"}]),
+        gemini_response(
+            [
+                json_part(
+                    {
+                        "analysis": "done",
+                        "intent": "reply",
+                        "reply": "完成",
+                        "extraction": None,
+                    }
+                )
+            ]
+        ),
+    ]
+    adapter = make_adapter(
+        history_rows=[
+            {
+                "ts": "2026-03-01T00:00:00Z",
+                "amount": 100,
+                "scope": "household",
+                "shares_json": {"a@example.test": 50, "b@example.test": 50},
+            }
+        ]
+    )
+    async with make_client(bodies, responses) as client:
+        deps = Dependencies(Mock(return_value=adapter), Provider(client, "synthetic"))
+        result = await invoke_v3(
+            {"requestId": REQUEST_ID, "action": "analyze", "text": "跟上次一樣分"},
+            "tok",
+            deps,
+        )
+    assert result["status"] == "reply"
+    assert len(bodies) == 3
+    fr_parts = [
+        p
+        for turn in bodies[2]["contents"]
+        for p in turn.get("parts", [])
+        if "functionResponse" in p
+    ]
+    assert len(fr_parts) == 1
+    assert fr_parts[0]["functionResponse"]["name"] == TOOL_NAME
+
+
+async def test_scheduled_tool_failure_at_history_cap_does_not_retry_validation():
+    bodies: list[dict] = []
+    # Retryable issue (categoryId/invalid) at 3-turn history cap must NOT trigger retry_validation.
+    bad_args = {**VALID_ONE_TIME_ARGS, "categoryId": "bad-cat"}
+    responses = [
+        gemini_response([fc_part(SCHEDULED_TOOL_NAME, bad_args)]),
+        gemini_response(
+            [
+                json_part(
+                    {
+                        "analysis": "ask",
+                        "intent": "reply",
+                        "reply": "請問分類？",
+                        "extraction": None,
+                    }
+                )
+            ]
+        ),
+    ]
+    adapter = make_adapter()
+    history = [
+        {
+            "questionId": f"00000000-0000-4000-8000-00000000000{i}",
+            "question": "q",
+            "answer": "a",
+        }
+        for i in range(3)
+    ]
+    async with make_client(bodies, responses) as client:
+        deps = Dependencies(Mock(return_value=adapter), Provider(client, "synthetic"))
+        result = await invoke_v3(
+            {
+                "requestId": REQUEST_ID,
+                "action": "analyze",
+                "text": "10/25 訂金 3000",
+                "history": history,
+                "conversationStartedAt": "2026-03-01T00:00:00Z",
+            },
+            "tok",
+            deps,
+        )
+    assert result["status"] == "rejected"
+    assert len(bodies) == 2
+    adapter.persist_scheduled_expense.assert_not_awaited()
+
+
+async def test_v3_router_on_skips_system_one_fast_path_but_shadow_stays_unchanged():
+    # router_mode="on" with scheduled tool offered skips route_expense and reaches model.
+    bodies_on: list[dict] = []
+    responses_on = [
+        gemini_response([fc_part(SCHEDULED_TOOL_NAME, VALID_ONE_TIME_ARGS)]),
+        gemini_response(
+            [
+                json_part(
+                    {
+                        "analysis": "ok",
+                        "intent": "reply",
+                        "reply": "已建立",
+                        "extraction": None,
+                    }
+                )
+            ]
+        ),
+    ]
+    adapter_on = make_adapter()
+    route_on = AsyncMock(return_value=("matched", {"raw": RAW, "model": "router"}, {}))
+    async with make_client(bodies_on, responses_on) as client:
+        deps_on = Dependencies(
+            Mock(return_value=adapter_on),
+            Provider(client, "synthetic"),
+            router_mode="on",
+            route_expense=route_on,
+        )
+        result_on = await invoke_v3(
+            {"requestId": REQUEST_ID, "action": "analyze", "text": "明天訂金 3000"},
+            "tok",
+            deps_on,
+        )
+    assert result_on["status"] == "scheduled_created"
+    route_on.assert_not_awaited()
+    adapter_on.persist_expense.assert_not_awaited()
+    adapter_on.persist_scheduled_expense.assert_awaited_once()
+
+    # router_mode="shadow" remains observation-only and still invokes route_expense.
+    bodies_shadow: list[dict] = []
+    responses_shadow = [
+        gemini_response([json_part({"analysis": "ok", "extraction": RAW})])
+    ]
+    adapter_shadow = make_adapter()
+    route_shadow = AsyncMock(return_value=("no_match", None, {}))
+    async with make_client(bodies_shadow, responses_shadow) as client:
+        deps_shadow = Dependencies(
+            Mock(return_value=adapter_shadow),
+            Provider(client, "synthetic"),
+            router_mode="shadow",
+            route_expense=route_shadow,
+        )
+        result_shadow = await invoke_v3(
+            {"requestId": REQUEST_ID, "action": "analyze", "text": "午餐 851"},
+            "tok",
+            deps_shadow,
+        )
+    assert result_shadow["status"] == "created"
+    route_shadow.assert_awaited_once()
+
+
+async def test_persist_expense_scheduled_snapshot_collision_is_certain_409():
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "expense": {"scheduled": True, "scheduledExpense": SCHED_ROW},
+                "replayed": True,
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        adapter = SupabaseAdapter(
+            client, "https://db.example.test", "pub-key", {}, "tok"
+        )
+        with pytest.raises(SemanticError) as exc:
+            await adapter.persist_expense(REQUEST_ID, "a" * 64, {"note": "午餐"})
+    assert exc.value.status == 409
+    assert exc.value.code == "conflict"
+    assert exc.value.uncertain is False

@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import hashlib
 import importlib.metadata
+import inspect
 import json
 import math
 import os
@@ -13,11 +14,13 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 from .contracts import JSON, parse_request
 from .drafts import expense_from_draft, normalize_draft, parse_raw_extraction
 from .enrich import enrich_extraction
 from .graph import conversation_payload
+from .history_tool import HistoryTool, references_history
 from .normalize import normalize_extraction
 from .prompt import PROMPT_VERSION, RECEIPT_PROMPT_VERSION
 from .provider import DEFAULT_MODEL
@@ -25,6 +28,10 @@ from .scheduled_tool import ScheduledExpenseTool, fallback_scheduled_question
 
 COMMON = ("note", "amount", "currency", "scope", "category_id")
 DERIVED = ("ts", "payer_email", "shares_json", "is_settled")
+
+
+class CallBudgetExceededError(RuntimeError):
+    """Raised before a model call when the evaluation call cap would be exceeded."""
 
 
 def score_case(
@@ -191,17 +198,6 @@ def estimate_cost(usage: JSON, pricing: JSON) -> float | None:
     ) / 1_000_000
 
 
-def case_max_calls(case: JSON) -> int:
-    """Conservative upper bound on model calls per observation for a case."""
-    expected_status = case.get("expected", {}).get("status")
-    if case.get("group") == "scheduled" or expected_status in (
-        "scheduled_created",
-        "needs_input",
-    ):
-        return 2
-    return 1
-
-
 def validate_options(
     mode: str,
     runs: int,
@@ -209,18 +205,14 @@ def validate_options(
     count: int,
     cases: list[JSON] | None = None,
 ) -> None:
-    estimated = (
-        sum(case_max_calls(c) for c in cases) * runs
-        if cases is not None and mode == "live"
-        else count * runs
-    )
+    total_cases = len(cases) if cases is not None else count
     if (
         mode not in ("fixture", "live")
         or type(runs) is not int
         or runs < 1
         or type(max_calls) is not int
         or not 1 <= max_calls <= 120
-        or estimated > max_calls
+        or total_cases * runs > max_calls
     ):
         raise ValueError(
             "Evaluation requires fixture/live mode and at most 120 observations/calls"
@@ -254,6 +246,7 @@ async def run_evaluation(
         raise ValueError("Live evaluation requires the model suite")
     if mode == "fixture" and any("raw" not in c for c in cases):
         raise ValueError("Fixture evaluation requires synthetic raw extractions")
+    requests_by_case = []
     payloads = []
     for case in cases:
         request = parse_request(
@@ -263,23 +256,40 @@ async def run_evaluation(
                 "history": case.get("history", []),
             }
         )
+        requests_by_case.append(request)
         payloads.append(
             conversation_payload(request) if request.get("history") else request["text"]
         )
     observations = []
     paid_calls = 0
-    for case, payload in zip(cases, payloads, strict=True):
+
+    def consume_model_call() -> None:
+        nonlocal paid_calls
+        if paid_calls >= max_calls:
+            raise CallBudgetExceededError(
+                f"Evaluation model call budget exhausted ({paid_calls}/{max_calls} calls)"
+            )
+        paid_calls += 1
+
+    has_with_tool = (
+        provider is not None
+        and not isinstance(provider, Mock)
+        and callable(getattr(provider, "with_tool", None))
+    )
+    with_tool_accepts_hook = (
+        has_with_tool
+        and "on_model_call" in inspect.signature(provider.with_tool).parameters
+    )
+
+    for case, request, payload in zip(cases, requests_by_case, payloads, strict=True):
         for run in range(1, runs + 1):
             start = time.monotonic()
             raw = case.get("raw")
             extracted: JSON = {}
             error = None
             try:
-                is_scheduled_case = case.get("group") == "scheduled" or case[
-                    "expected"
-                ]["status"] in ("scheduled_created", "needs_input")
                 if mode == "live":
-                    if is_scheduled_case and hasattr(provider, "with_tool"):
+                    if has_with_tool:
                         owner_email = case["context"]["currentUserEmail"]
 
                         async def mock_persist(
@@ -299,20 +309,51 @@ async def run_evaluation(
                                 "replayed": False,
                             }
 
-                        tool = ScheduledExpenseTool(case["context"], mock_persist)
-                        paid_calls += 1
-                        candidate = await provider.with_tool(
-                            payload, case["context"], scheduled_tool=tool
+                        async def mock_history() -> list[JSON]:
+                            return []
+
+                        history_tool = (
+                            HistoryTool(mock_history)
+                            if references_history(request)
+                            else None
                         )
-                        if tool.calls > 0:
-                            paid_calls += 1
+                        tool = ScheduledExpenseTool(case["context"], mock_persist)
+                        if with_tool_accepts_hook:
+                            candidate = await provider.with_tool(
+                                payload,
+                                case["context"],
+                                history_tool,
+                                scheduled_tool=tool,
+                                on_model_call=consume_model_call,
+                            )
+                        else:
+                            consume_model_call()
+                            candidate = await provider.with_tool(
+                                payload,
+                                case["context"],
+                                history_tool,
+                                scheduled_tool=tool,
+                            )
+                            reported_calls = candidate.get("modelCalls")
+                            extra_calls = (
+                                reported_calls - 1
+                                if type(reported_calls) is int and reported_calls > 1
+                                else (1 if tool.calls > 0 else 0)
+                            )
+                            for _ in range(extra_calls):
+                                consume_model_call()
                         extracted = candidate
                         if tool.written and tool.created is not None:
                             result = {
                                 "status": "scheduled_created",
                                 "scheduledExpense": tool.created["scheduledExpense"],
                             }
-                            raw = tool.created["scheduledExpense"]
+                            raw = (
+                                tool.created["scheduledExpense"]
+                                if case["expected"]["status"]
+                                in ("scheduled_created", "needs_input")
+                                else None
+                            )
                         elif tool.calls > 0:
                             result = {
                                 "status": "needs_input",
@@ -341,7 +382,7 @@ async def run_evaluation(
                                 else normalize_extraction(enriched, case["context"])
                             )
                     else:
-                        paid_calls += 1
+                        consume_model_call()
                         candidate = await provider(payload, case["context"])
                         if candidate.get("extractionSchemaInvalid"):
                             raise ValueError("Invalid extraction")
@@ -372,6 +413,8 @@ async def run_evaluation(
                         if extracted.get("intent") == "reply"
                         else normalize_extraction(enriched, case["context"])
                     )
+            except CallBudgetExceededError:
+                raise
             except Exception:
                 error = "provider_error"
                 raw = None

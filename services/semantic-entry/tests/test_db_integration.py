@@ -6,8 +6,10 @@ import hashlib
 import hmac
 import json
 import os
+from datetime import datetime, timedelta
 from urllib.parse import urlparse
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -117,8 +119,13 @@ async def db():
                     )
                 signed.raise_for_status()
                 tokens[letter] = signed.json()["access_token"]
-        for table in ("semantic_entry_requests", "semantic_entry_quota", "expenses"):
-            column = "id" if table == "expenses" else "user_id"
+        for table in (
+            "semantic_entry_requests",
+            "semantic_entry_quota",
+            "scheduled_expenses",
+            "expenses",
+        ):
+            column = "id" if table in ("expenses", "scheduled_expenses") else "user_id"
             result = await call(
                 "admin", "DELETE", f"/{table}", params={column: "not.is.null"}
             )
@@ -611,12 +618,17 @@ async def test_adapter_recent_household_reads_visible_rows_only(db):
     assert any(r["ts"].startswith("2026-03-03") for r in rows)
 
 
+def taipei_date_iso(days_offset: int) -> str:
+    target = datetime.now(ZoneInfo("Asia/Taipei")).date() + timedelta(days=days_offset)
+    return f"{target.isoformat()}T00:00:00+08:00"
+
+
 def scheduled_payload(email="a@example.test", **overrides):
     return {
         "note": "房租",
         "amount": 18000,
         "currency": "TWD",
-        "scheduled_for": "2099-01-05T00:00:00+08:00",
+        "scheduled_for": taipei_date_iso(2),
         "payer_email": email,
         "scope": "personal",
         "shares_json": {email: 18000},
@@ -675,7 +687,7 @@ async def test_scheduled_rpc_auth_and_validation(db):
         db,
         "a",
         str(uuid4()),
-        scheduled_payload(scheduled_for="2020-01-01T00:00:00+08:00"),
+        scheduled_payload(scheduled_for=taipei_date_iso(-1)),
     )
     assert past.status_code == 422 and past.json()["code"] == "PT422"
 
@@ -684,6 +696,7 @@ async def test_scheduled_rpc_auth_and_validation(db):
         "a",
         str(uuid4()),
         scheduled_payload(
+            scheduled_for=taipei_date_iso(0),
             kind="recurring",
             recurrence_rule="monthly",
             recurrence_month_day=5,

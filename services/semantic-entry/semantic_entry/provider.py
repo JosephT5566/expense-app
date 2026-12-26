@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+from collections.abc import Callable
 
 import httpx
 
@@ -261,12 +262,14 @@ class Provider:
         tool: HistoryTool | None = None,
         *,
         scheduled_tool: ScheduledExpenseTool | None = None,
+        on_model_call: Callable[[], None] | None = None,
     ) -> JSON:
         base, headers = resolve_gateway(
             self.gateway_url, self.gateway_token, self.api_key, "text-tool"
         )
         via = "ai_gateway" if self.gateway_url else "direct"
         usage: JSON = {}
+        model_calls = 0
 
         final_call = False
 
@@ -275,8 +278,11 @@ class Provider:
             exchange: list[JSON],
             declarations: list[JSON] | None = None,
         ) -> JSON:
-            nonlocal final_call
+            nonlocal final_call, model_calls
+            if on_model_call is not None:
+                on_model_call()
             final_call = final
+            model_calls += 1
             body = self.request_body(text, context)
             if not final:
                 body["generationConfig"].pop("responseFormat")
@@ -344,11 +350,27 @@ class Provider:
                 )
                 if envelope is None:
                     if scheduled_tool is not None and scheduled_tool.written:
-                        return {"raw": None, **usage_meta()}
+                        return {
+                            "raw": None,
+                            "modelCalls": model_calls,
+                            **usage_meta(),
+                        }
                     if scheduled_tool is not None and scheduled_tool.calls > 0:
-                        return {"raw": None, **usage_meta()}
-                    return {"raw": {}, "model": self.model, "historyBlocked": True}
-                return self.result(envelope, usage, "with_tool")
+                        return {
+                            "raw": None,
+                            "modelCalls": model_calls,
+                            **usage_meta(),
+                        }
+                    return {
+                        "raw": {},
+                        "model": self.model,
+                        "historyBlocked": True,
+                        "modelCalls": model_calls,
+                    }
+                return {
+                    **self.result(envelope, usage, "with_tool"),
+                    "modelCalls": model_calls,
+                }
         except SemanticError as error:
             if scheduled_tool is not None and scheduled_tool.written:
                 return {"raw": None, **usage_meta()}

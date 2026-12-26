@@ -227,15 +227,149 @@ def test_model_note_keywords_allow_harmless_wording_but_require_description():
 
 
 async def test_scheduled_eval_cap_enforced_before_provider_calls():
-    from semantic_entry.evaluation import load_cases
+    from semantic_entry.evaluation import CallBudgetExceededError, load_cases
+    from semantic_entry.provider import Provider
 
     _, models = load_cases("live")
     assert len(models) == 37
-    # 29 non-scheduled * 1 + 8 scheduled * 2 = 45 calls per run -> 3 runs = 135 > 120
+    # Pre-run check rejects only when minimum 1 call/observation exceeds cap (37 * 4 = 148 > 120).
     provider = AsyncMock(side_effect=AssertionError("provider must not be called"))
     with pytest.raises(ValueError, match="120"):
-        await run_evaluation("live", 3, 120, models, provider)
+        await run_evaluation("live", 4, 120, models, provider)
     provider.assert_not_awaited()
+
+    # Runtime budget enforces actual model calls <= max_calls before making the next HTTP call.
+    one_time = next(c for c in models if c["id"] == "scheduled-one-time-complete")
+    two_cases = [one_time, {**one_time, "id": "scheduled-one-time-complete-2"}]
+    http_calls = 0
+
+    def respond(request):
+        nonlocal http_calls
+        http_calls += 1
+        if http_calls % 2 == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    {
+                                        "functionCall": {
+                                            "name": "create_scheduled_expense",
+                                            "args": {
+                                                "kind": "one_time",
+                                                "note": "訂金",
+                                                "amount": 3000,
+                                                "currency": "TWD",
+                                                "date": "2026-10-25",
+                                                "recurrenceRule": None,
+                                                "recurrenceWeekday": None,
+                                                "recurrenceMonthDay": None,
+                                                "payerId": None,
+                                                "scope": "personal",
+                                                "splitMemberIds": None,
+                                                "categoryId": "00000004-1111-4111-8111-111111111111",
+                                                "shares": None,
+                                                "splitRatio": None,
+                                                "splitDifference": None,
+                                                "amountBasis": None,
+                                                "unitAmount": None,
+                                                "participantCount": None,
+                                            },
+                                        }
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "analysis": "done",
+                                            "intent": "reply",
+                                            "reply": "已建立排程。",
+                                        }
+                                    )
+                                }
+                            ],
+                        },
+                    }
+                ]
+            },
+        )
+
+    import httpx
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(CallBudgetExceededError, match="2/2"):
+            await run_evaluation("live", 1, 2, two_cases, Provider(client, "synthetic"))
+    assert http_calls == 2
+
+
+async def test_live_eval_offers_scheduled_tool_to_existing_cases_and_penalizes_misrouting():
+    from semantic_entry.evaluation import load_cases
+
+    _, models = load_cases("live")
+    future_case = next(c for c in models if c["id"] == "date-future-needs-correction")
+    assert future_case["expected"]["status"] == "rejected"
+
+    offered_cases: list[str] = []
+
+    class MisroutingToolProvider:
+        async def with_tool(self, payload, context, tool=None, *, scheduled_tool=None):
+            assert scheduled_tool is not None
+            offered_cases.append(payload)
+            res = await scheduled_tool.execute(
+                kind="one_time",
+                note="晚餐",
+                amount=300,
+                currency="TWD",
+                date="2026-10-19",
+                recurrenceRule=None,
+                recurrenceWeekday=None,
+                recurrenceMonthDay=None,
+                payerId=None,
+                scope="personal",
+                splitMemberIds=None,
+                categoryId=context["categories"][0]["id"],
+                shares=None,
+                splitRatio=None,
+                splitDifference=None,
+                amountBasis=None,
+                unitAmount=None,
+                participantCount=None,
+            )
+            assert res["ok"] is True
+            return {
+                "raw": None,
+                "intent": "reply",
+                "reply": "已建立排程。",
+                "model": "synthetic",
+                "inputTokens": 10,
+                "outputTokens": 5,
+            }
+
+    result = await run_evaluation(
+        "live", 1, 120, [future_case], MisroutingToolProvider()
+    )
+    assert len(offered_cases) == 1
+    assert result["observations"][0]["result"]["status"] == "scheduled_created"
+    assert result["observations"][0]["score"]["rejectionCorrect"] is False
+    assert result["summary"]["rejectionCorrect"]["value"] == 0.0
 
 
 async def test_scheduled_eval_uses_mock_tool_with_no_db_writes():

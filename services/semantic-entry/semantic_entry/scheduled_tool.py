@@ -20,7 +20,7 @@ from .normalize import (
 from .tracing import observe
 
 SCHEDULED_TOOL_NAME = "create_scheduled_expense"
-_NULLABLE_STRING: JSON = {"type": ["string", "null"]}
+_NULLABLE_STRING: JSON = {"type": "string", "nullable": True}
 _ALLOWED_KEYS = frozenset(
     {
         "kind",
@@ -55,52 +55,61 @@ SCHEDULED_TOOL_SCHEMA: JSON = {
         "additionalProperties": False,
         "properties": {
             "kind": {
-                "type": ["string", "null"],
-                "enum": ["one_time", "recurring", None],
+                "type": "string",
+                "nullable": True,
+                "enum": ["one_time", "recurring"],
             },
             "note": _NULLABLE_STRING,
-            "amount": {"type": ["number", "null"]},
+            "amount": {"type": "number", "nullable": True},
             "currency": _NULLABLE_STRING,
             "date": _NULLABLE_STRING,
             "recurrenceRule": {
-                "type": ["string", "null"],
-                "enum": ["daily", "weekly", "monthly", None],
+                "type": "string",
+                "nullable": True,
+                "enum": ["daily", "weekly", "monthly"],
             },
             "recurrenceWeekday": {
-                "type": ["integer", "null"],
+                "type": "integer",
+                "nullable": True,
                 "minimum": 0,
                 "maximum": 6,
             },
             "recurrenceMonthDay": {
-                "type": ["integer", "null"],
+                "type": "integer",
+                "nullable": True,
                 "minimum": 1,
                 "maximum": 31,
             },
             "payerId": _NULLABLE_STRING,
             "scope": {
-                "type": ["string", "null"],
-                "enum": ["personal", "household", None],
+                "type": "string",
+                "nullable": True,
+                "enum": ["personal", "household"],
             },
             "splitMemberIds": {
-                "type": ["array", "null"],
+                "type": "array",
+                "nullable": True,
                 "items": {"type": "string"},
             },
             "categoryId": _NULLABLE_STRING,
             "shares": {
-                "type": ["object", "null"],
+                "type": "object",
+                "nullable": True,
                 "additionalProperties": {"type": "number"},
             },
             "splitRatio": {
-                "type": ["object", "null"],
+                "type": "object",
+                "nullable": True,
                 "additionalProperties": {"type": "number"},
             },
-            "splitDifference": {"type": ["number", "null"]},
+            "splitDifference": {"type": "number", "nullable": True},
             "amountBasis": {
-                "type": ["string", "null"],
-                "enum": ["total", "per_person", None],
+                "type": "string",
+                "nullable": True,
+                "enum": ["total", "per_person"],
             },
-            "unitAmount": {"type": ["number", "null"]},
-            "participantCount": {"type": ["number", "null"]},
+            "unitAmount": {"type": "number", "nullable": True},
+            "participantCount": {"type": "number", "nullable": True},
         },
     },
 }
@@ -250,6 +259,8 @@ def validate_scheduled_args(raw: Any, ctx: JSON) -> JSON:
         scope = "household"
     else:
         scope = "personal"
+    if any(r.get(k) is not None for k in ("splitRatio", "splitDifference")):
+        scope = "household"
 
     shares: JSON = {}
     if scope == "personal":

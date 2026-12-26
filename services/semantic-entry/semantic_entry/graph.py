@@ -340,6 +340,7 @@ async def invoke(
         else None
     )
     scheduled_tool: ScheduledExpenseTool | None = None
+    scheduled_tool_offered = version3 and _has_method(deps.extract_entry, "with_tool")
     digest = input_hash(request)
     active_node = "authenticate"
     shadow: asyncio.Task[tuple[JSON, JSON]] | None = None
@@ -457,7 +458,7 @@ async def invoke(
         text = (
             conversation_payload(request) if request.get("history") else request["text"]
         )
-        if version3 and _has_method(deps.extract_entry, "with_tool"):
+        if scheduled_tool_offered:
             with_tool = getattr(deps.extract_entry, "with_tool", None)
             assert with_tool is not None
 
@@ -789,6 +790,9 @@ async def invoke(
         if deps.router_mode == "shadow":
             shadow = asyncio.create_task(trial_route(state))
             return {}
+        if scheduled_tool_offered:
+            log("route", "llm", {"mode": deps.router_mode, "reason": "scheduled_tool"})
+            return {}
         candidate, details = await trial_route(state)
         log("route", "system_one" if candidate else "llm", details)
         return candidate
@@ -845,6 +849,11 @@ async def invoke(
             state["validation"]["status"] != "rejected"
             or not issues
             or state["extraction"].get("historyBlocked")
+            or (scheduled_tool is not None and scheduled_tool.calls > 0)
+            or (
+                scheduled_tool is not None
+                and state["extraction"].get("modelCalls", 0) >= 3
+            )
         ):
             return {}
         context = state["context"]

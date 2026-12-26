@@ -267,18 +267,22 @@ async def test_malformed_items_reach_graph(with_history, setup):
     adapter.find_recent_household_splits = AsyncMock(return_value=[row()])
     bodies = []
     responses = [function_response()] if with_history else []
-    # Tool loop: tool-offered call -> schema-only final call (still invalid) -> validation retry.
-    async with gemini(
-        bodies, *responses, envelope([RAW]), envelope([RAW]), envelope([RAW])
-    ) as client:
+    # Tool loop: without history, 2 loop calls + 1 validation retry = 3 calls;
+    # with history, 3 loop calls (history -> malformed -> final) hit the 3-call bound
+    # so validation retry is skipped.
+    extra = (
+        [envelope([RAW]), envelope([RAW])] if with_history else [envelope([RAW])] * 3
+    )
+    async with gemini(bodies, *responses, *extra) as client:
         deps.extract_entry = Provider(client, "synthetic")
         deps.stream_entry = deps.extract_entry.stream
         request = {**ANALYZE, "text": TEXT} if with_history else ANALYZE
         result = await run(request, deps, on_analysis=AsyncMock())
     adapter.persist_expense.assert_not_awaited()
     assert result["issues"] == [{"field": "extraction", "code": "invalid"}]
-    assert len(bodies) == len(responses) + 3
-    assert_retry(bodies, deps, "with_tool", repeated=True)
+    assert len(bodies) == 3
+    if not with_history:
+        assert_retry(bodies, deps, "with_tool", repeated=True)
 
 
 @pytest.mark.parametrize("mode", ["call", "whole", "fragmented"])

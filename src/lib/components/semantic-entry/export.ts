@@ -243,7 +243,7 @@ export function buildConversationExport(record: PersistedConversation, input: Ex
 	const analyze: number[] = [];
 	let awaitingInput = true;
 	for (const [index, turn] of conversation.entries()) {
-		if (turn.expenses?.length) {
+		if (turn.expenses?.length || turn.scheduledExpense) {
 			awaitingInput = true;
 		} else if (awaitingInput && turn.role === 'user' && turn.text !== '重試同一請求') {
 			analyze.push(index);
