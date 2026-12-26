@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
 
+from .clarification import clarification_result
 from .contracts import JSON, parse_request
 from .drafts import expense_from_draft, normalize_draft, parse_raw_extraction
 from .enrich import enrich_extraction
@@ -24,7 +25,7 @@ from .history_tool import HistoryTool, references_history
 from .normalize import normalize_extraction
 from .prompt import PROMPT_VERSION, RECEIPT_PROMPT_VERSION
 from .provider import DEFAULT_MODEL
-from .scheduled_tool import ScheduledExpenseTool, fallback_scheduled_question
+from .scheduled_tool import ScheduledExpenseTool
 
 COMMON = ("note", "amount", "currency", "scope", "category_id")
 DERIVED = ("ts", "payer_email", "shares_json", "is_settled")
@@ -317,7 +318,9 @@ async def run_evaluation(
                             if references_history(request)
                             else None
                         )
-                        tool = ScheduledExpenseTool(case["context"], mock_persist)
+                        tool = ScheduledExpenseTool(
+                            case["context"], mock_persist, request=request
+                        )
                         if with_tool_accepts_hook:
                             candidate = await provider.with_tool(
                                 payload,
@@ -355,12 +358,22 @@ async def run_evaluation(
                                 else None
                             )
                         elif tool.calls > 0:
-                            result = {
-                                "status": "needs_input",
-                                "issues": tool.issues,
-                                "question": extracted.get("reply")
-                                or fallback_scheduled_question(tool.issues),
-                            }
+                            if not tool.trusted:
+                                result = {
+                                    "status": "rejected",
+                                    "issues": [{"field": "history", "code": "invalid"}],
+                                }
+                            else:
+                                validation = {
+                                    "status": "rejected",
+                                    "issues": tool.issues
+                                    or [{"field": "extraction", "code": "invalid"}],
+                                    "splitContext": tool.split_context,
+                                    "extraction": tool.values,
+                                }
+                                result = clarification_result(
+                                    validation, request, case["context"], scheduled=True
+                                )
                             raw = None
                         else:
                             if candidate.get("extractionSchemaInvalid"):

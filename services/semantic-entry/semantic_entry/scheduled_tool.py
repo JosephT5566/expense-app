@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import calendar
+import unicodedata
 from collections.abc import Awaitable, Callable
 from datetime import date, timedelta
 from typing import Any
@@ -146,7 +147,31 @@ def compute_scheduled_date(
     raise ValueError("Invalid recurrence rule")
 
 
-def validate_scheduled_args(raw: Any, ctx: JSON) -> JSON:
+def _resolve_category_id(category: Any, ctx: JSON) -> tuple[str | None, str | None]:
+    categories = ctx.get("categories") or []
+    if not categories:
+        return None, "configuration"
+    if category is None or (isinstance(category, str) and not trim(category)):
+        return None, "missing"
+    if not isinstance(category, str):
+        return None, "invalid"
+    if any(c["id"] == category for c in categories):
+        return category, None
+    normalized = unicodedata.normalize("NFC", trim(category)).casefold()
+    matches = [
+        c["id"]
+        for c in categories
+        if isinstance(c.get("name"), str)
+        and unicodedata.normalize("NFC", trim(c["name"])).casefold() == normalized
+    ]
+    if len(matches) == 1:
+        return matches[0], None
+    return None, "invalid"
+
+
+def validate_scheduled_args(
+    raw: Any, ctx: JSON, *, request: JSON | None = None
+) -> JSON:
     """Server-side validation of untrusted create_scheduled_expense arguments."""
     if not isinstance(raw, dict):
         return {
@@ -173,6 +198,18 @@ def validate_scheduled_args(raw: Any, ctx: JSON) -> JSON:
             or any(not isinstance(i, str) for i in r["splitMemberIds"])
         ):
             raise ValueError("Invalid splitMemberIds")
+        if request is not None:
+            from .clarification import apply_answers
+
+            r, trusted, _ = apply_answers(r, request, ctx, scheduled=True)
+            if not trusted:
+                return {
+                    "status": "invalid",
+                    "trusted": False,
+                    "issues": [{"field": "history", "code": "invalid"}],
+                    "values": r,
+                    "splitContext": None,
+                }
         amount_basis_resolved = apply_amount_basis(r)
     except (ValueError, TypeError):
         return {
@@ -209,15 +246,11 @@ def validate_scheduled_args(raw: Any, ctx: JSON) -> JSON:
         issue("currency", "unsupported")
 
     # Category
-    category = r["categoryId"]
-    if not ctx.get("categories"):
-        issue("categoryId", "configuration")
-    elif category is None or (isinstance(category, str) and not trim(category)):
-        issue("categoryId", "missing")
-    elif not isinstance(category, str) or not any(
-        c["id"] == category for c in ctx["categories"]
-    ):
-        issue("categoryId", "invalid")
+    category, category_code = _resolve_category_id(r["categoryId"], ctx)
+    if category_code:
+        issue("categoryId", category_code)
+    else:
+        r["categoryId"] = category
 
     # Payer, scope, and shares
     callers = [
@@ -253,9 +286,13 @@ def validate_scheduled_args(raw: Any, ctx: JSON) -> JSON:
         scope = "household"
 
     shares: JSON = {}
+    split_context: JSON | None = None
     if scope == "personal":
         if payer and payer["email"] != ctx["currentUserEmail"]:
-            issue("sharedIntent", "unconfirmed")
+            if r.get("sharedIntentConfirmed") == "personal":
+                issue("intent", "unsupported")
+            else:
+                issue("sharedIntent", "unconfirmed")
         if r["splitMemberIds"] is not None:
             issue("splitMemberIds", "unsupported")
         if r.get("shares") is not None:
@@ -299,6 +336,11 @@ def validate_scheduled_args(raw: Any, ctx: JSON) -> JSON:
                         else "shares",
                         code,
                     )
+                    split_context = {
+                        "amount": int(r["amount"]),
+                        "emails": emails,
+                        "difference": r.get("splitDifference"),
+                    }
                 elif computed is not None:
                     shares = computed
 
@@ -368,7 +410,12 @@ def validate_scheduled_args(raw: Any, ctx: JSON) -> JSON:
                 date_str = date_val
 
     if issues or not payer or not isinstance(note, str) or r["amount"] is None:
-        return {"status": "invalid", "issues": issues}
+        return {
+            "status": "invalid",
+            "issues": issues,
+            "values": r,
+            "splitContext": split_context,
+        }
 
     scheduled_day = compute_scheduled_date(
         kind,
@@ -447,23 +494,33 @@ class ScheduledExpenseTool:
         context: JSON,
         persist: Callable[[JSON], Awaitable[JSON]],
         on_persisting: Callable[[], Awaitable[None]] | None = None,
+        request: JSON | None = None,
     ):
         self.context = context
         self.persist = persist
         self.on_persisting = on_persisting
+        self.request = request
         self.calls = 0
         self.written = False
         self.created: JSON | None = None
         self.issues: list[JSON] = []
+        self.values: JSON | None = None
+        self.split_context: JSON | None = None
+        self.trusted = True
 
     async def execute(self, **kwargs: Any) -> JSON:
         if self.calls >= 1:
             return {"ok": False, "written": self.written}
         self.calls += 1
         with observe("create-scheduled-expense", kind="tool") as span:
-            validation = validate_scheduled_args(kwargs, self.context)
+            validation = validate_scheduled_args(
+                kwargs, self.context, request=self.request
+            )
             if validation["status"] != "valid":
                 self.issues = validation["issues"]
+                self.values = validation.get("values")
+                self.split_context = validation.get("splitContext")
+                self.trusted = validation.get("trusted", True)
                 span.set_tool_metadata(
                     outcome="validation_failed",
                     kind=kwargs.get("kind")

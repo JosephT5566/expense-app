@@ -27,7 +27,7 @@ from .prompt import PROMPT_VERSION
 from .provider_stream import AnalysisCallback
 from .router import ROUTER_MODEL, ROUTER_PROMPT_VERSION, Mode, RouteResult
 from .same_split import history_applies, prepare_history
-from .scheduled_tool import ScheduledExpenseTool, fallback_scheduled_question
+from .scheduled_tool import ScheduledExpenseTool
 from .tracing import (
     capture_categories,
     capture_request,
@@ -474,7 +474,10 @@ async def invoke(
                     )
 
             scheduled_tool = ScheduledExpenseTool(
-                state["context"], persist_schedule, on_persisting=notify_persisting
+                state["context"],
+                persist_schedule,
+                on_persisting=notify_persisting,
+                request=request,
             )
             return {
                 "extraction": await with_tool(
@@ -517,40 +520,37 @@ async def invoke(
                 },
             }
         if scheduled_tool is not None and scheduled_tool.calls > 0:
-            tool_issues = scheduled_tool.issues or [
-                {"field": "extraction", "code": "invalid"}
-            ]
-            if len(request.get("history", [])) >= 3:
-                rejected = {"status": "rejected", "issues": tool_issues}
+            if not scheduled_tool.trusted:
+                rejected = {
+                    "status": "rejected",
+                    "issues": [{"field": "history", "code": "invalid"}],
+                }
                 return {
                     "validation": rejected,
                     "result": {**rejected, "requestId": request["requestId"]},
                 }
-            model_reply = (
-                extraction.get("reply")
-                if extraction.get("intent") == "reply"
-                and isinstance(extraction.get("reply"), str)
-                and extraction["reply"].strip()
-                else None
-            )
-            question = (
-                model_reply.strip()[:300]
-                if model_reply
-                else fallback_scheduled_question(tool_issues)
+            tool_issues = scheduled_tool.issues or [
+                {"field": "extraction", "code": "invalid"}
+            ]
+            scheduled_validation = {
+                "status": "rejected",
+                "issues": tool_issues,
+                "splitContext": scheduled_tool.split_context,
+                "extraction": scheduled_tool.values,
+            }
+            clarified = clarification_result(
+                scheduled_validation, request, state["context"], scheduled=True
             )
             return {
                 "validation": {
-                    "status": "scheduled_needs_input",
+                    "status": (
+                        "scheduled_needs_input"
+                        if clarified["status"] == "needs_input"
+                        else "rejected"
+                    ),
                     "issues": tool_issues,
                 },
-                "result": {
-                    "status": "needs_input",
-                    "requestId": request["requestId"],
-                    "question": question,
-                    "issues": tool_issues,
-                    "options": [],
-                    "allowFreeText": True,
-                },
+                "result": clarified,
             }
         try:
             if extraction.get("intent") == "reply":
