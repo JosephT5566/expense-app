@@ -1,0 +1,171 @@
+name: Semantic Entry Live Eval
+
+on:
+    workflow_dispatch:
+        inputs:
+            pr_number:
+                description: 'PR number to evaluate (leave empty to evaluate master and refresh baseline)'
+                required: false
+                default: ''
+                type: string
+            runs:
+                description: 'Runs per case (total cases * runs must be <= 120)'
+                required: false
+                default: '3'
+                type: string
+            dataset_name:
+                description: 'Langfuse dataset name'
+                required: false
+                default: 'semantic-entry-model-cases'
+                type: string
+
+permissions:
+    contents: read
+    pull-requests: write
+
+jobs:
+    live-eval:
+        if: github.ref == 'refs/heads/master'
+        runs-on: ubuntu-latest
+        timeout-minutes: 25
+        environment: semantic-entry-eval
+        steps:
+            - name: Validate inputs and resolve target SHA
+              id: resolve
+              env:
+                  INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+                  INPUT_RUNS: ${{ inputs.runs }}
+                  INPUT_DATASET_NAME: ${{ inputs.dataset_name }}
+                  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  GITHUB_REPOSITORY: ${{ github.repository }}
+                  GITHUB_SHA: ${{ github.sha }}
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  python3 - <<'PY'
+                  import json
+                  import os
+                  import re
+                  import urllib.request
+
+                  pr_raw = os.environ.get("INPUT_PR_NUMBER", "").strip()
+                  runs_raw = os.environ.get("INPUT_RUNS", "3").strip()
+                  dataset_name = os.environ.get("INPUT_DATASET_NAME", "semantic-entry-model-cases").strip()
+                  repo = os.environ["GITHUB_REPOSITORY"].strip()
+                  token = os.environ["GITHUB_TOKEN"].strip()
+                  master_sha = os.environ["GITHUB_SHA"].strip()
+
+                  if not re.fullmatch(r"[1-9][0-9]*", runs_raw):
+                      raise SystemExit("Invalid input: runs must be a positive integer")
+                  if not re.fullmatch(r"[A-Za-z0-9._-]+", dataset_name) or len(dataset_name) > 200:
+                      raise SystemExit("Invalid input: dataset_name must be 1-200 chars matching [A-Za-z0-9._-]+")
+
+                  if not pr_raw:
+                      ref_type = "master"
+                      target_sha = master_sha
+                      pr_number = ""
+                  else:
+                      if not re.fullmatch(r"[0-9]+", pr_raw) or int(pr_raw) < 1:
+                          raise SystemExit("Invalid input: pr_number must be a positive integer")
+                      pr_number = str(int(pr_raw))
+                      url = f"https://api.github.com/repos/{repo}/pulls/{pr_number}"
+                      req = urllib.request.Request(
+                          url,
+                          headers={
+                              "Authorization": f"Bearer {token}",
+                              "Accept": "application/vnd.github+json",
+                              "X-GitHub-Api-Version": "2022-11-28",
+                              "User-Agent": "jopie-semantic-entry-eval",
+                          },
+                      )
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          pr = json.loads(resp.read().decode("utf-8"))
+
+                      head_repo = (pr.get("head") or {}).get("repo") or {}
+                      base_repo = (pr.get("base") or {}).get("repo") or {}
+                      head_full = head_repo.get("full_name")
+                      base_full = base_repo.get("full_name")
+                      if head_full != repo or base_full != repo:
+                          raise SystemExit(
+                              "Refusing to evaluate PR from a fork or mismatched repository"
+                          )
+                      target_sha = str((pr.get("head") or {}).get("sha") or "")
+                      if not re.fullmatch(r"[0-9a-f]{40}", target_sha):
+                          raise SystemExit("Invalid PR head SHA returned by GitHub API")
+                      ref_type = "pr"
+
+                  with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                      out.write(f"ref_type={ref_type}\n")
+                      out.write(f"target_sha={target_sha}\n")
+                      out.write(f"pr_number={pr_number}\n")
+                      out.write(f"runs={runs_raw}\n")
+                      out.write(f"dataset_name={dataset_name}\n")
+                  PY
+
+            - name: Checkout target revision
+              uses: actions/checkout@v4
+              with:
+                  ref: ${{ steps.resolve.outputs.target_sha }}
+                  persist-credentials: false
+
+            - name: Setup uv
+              uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+              with:
+                  version: '0.12.7'
+                  enable-cache: true
+                  cache-dependency-glob: services/semantic-entry/uv.lock
+
+            - name: Install semantic-entry dependencies
+              run: uv sync --project services/semantic-entry --locked
+
+            - name: Run Langfuse live evaluation
+              env:
+                  GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+                  LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+                  LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+                  LANGFUSE_BASE_URL: ${{ vars.LANGFUSE_BASE_URL }}
+                  SEMANTIC_MODEL: ${{ vars.SEMANTIC_MODEL }}
+                  SEMANTIC_INPUT_USD_PER_MILLION: ${{ vars.SEMANTIC_INPUT_USD_PER_MILLION }}
+                  SEMANTIC_OUTPUT_USD_PER_MILLION: ${{ vars.SEMANTIC_OUTPUT_USD_PER_MILLION }}
+                  SEMANTIC_PRICING_SOURCE: ${{ vars.SEMANTIC_PRICING_SOURCE }}
+                  SEMANTIC_PRICING_AS_OF: ${{ vars.SEMANTIC_PRICING_AS_OF }}
+                  SEMANTIC_AI_GATEWAY_URL: ${{ vars.SEMANTIC_AI_GATEWAY_URL }}
+                  CF_AIG_TOKEN: ${{ secrets.CF_AIG_TOKEN }}
+                  EVAL_REF_TYPE: ${{ steps.resolve.outputs.ref_type }}
+                  EVAL_TARGET_SHA: ${{ steps.resolve.outputs.target_sha }}
+                  EVAL_PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+                  EVAL_RUNS: ${{ steps.resolve.outputs.runs }}
+                  EVAL_DATASET_NAME: ${{ steps.resolve.outputs.dataset_name }}
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  args=(
+                      --dataset-name "$EVAL_DATASET_NAME"
+                      --runs "$EVAL_RUNS"
+                      --max-calls 120
+                      --ref-type "$EVAL_REF_TYPE"
+                      --git-sha "$EVAL_TARGET_SHA"
+                      --report-out "$RUNNER_TEMP/live-eval-report.json"
+                  )
+                  if [[ "$EVAL_REF_TYPE" == "pr" ]]; then
+                      args+=(
+                          --pr-number "$EVAL_PR_NUMBER"
+                          --comment-out "$RUNNER_TEMP/live-eval-comment.md"
+                      )
+                  fi
+                  uv run --directory services/semantic-entry --locked \
+                      python -m semantic_entry.eval_langfuse run "${args[@]}"
+
+            - name: Post or update advisory PR comment
+              if: steps.resolve.outputs.ref_type == 'pr'
+              env:
+                  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  GITHUB_REPOSITORY: ${{ github.repository }}
+                  EVAL_PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  uv run --directory services/semantic-entry --locked \
+                      python -m semantic_entry.eval_langfuse comment \
+                      --pr-number "$EVAL_PR_NUMBER" \
+                      --comment-file "$RUNNER_TEMP/live-eval-comment.md"

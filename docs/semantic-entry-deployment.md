@@ -292,3 +292,44 @@ The amount gate excludes standalone numeric dates from the amount scan and sends
 - Whether the REST endpoint accepts both request bodies as documented and whether it wraps responses in `result` and `success`.
 - Clairic's Traditional Chinese spans, whether list responses consistently include per-item `confidences`, the effect of note instructions, and Clef's behavior with Traditional Chinese instructions.
 - Traditional Chinese accuracy, especially for payer and participant extraction, plus actual cost and latency.
+
+## Langfuse live evaluation
+
+`.github/workflows/semantic-entry-live-eval.yml` connects the 29-case live text suite (`services/semantic-entry/evals/model-cases.json` and `semantic_entry.evaluation`) to Langfuse Datasets and Experiments. It is `workflow_dispatch`-only, runs its workflow definition from `refs/heads/master`, uses minimal permissions (`contents: read`, `pull-requests: write`), and rejects pull requests whose head repository differs from the current repository (no external forks). The existing key-free fixture path (`python -m semantic_entry.evaluation --mode fixture` and `.github/workflows/semantic-entry-check.yml`) is unchanged.
+
+### Environment setup (`semantic-entry-eval`)
+
+Before the first live run, the owner creates a dedicated GitHub Environment named `semantic-entry-eval` (separate from `semantic-entry-production` and repo-level secrets) and configures:
+
+| Kind     | Name                              | Purpose                                                                      |
+| -------- | --------------------------------- | ---------------------------------------------------------------------------- |
+| Secret   | `GEMINI_API_KEY`                  | Required Gemini API key for live text evaluation                             |
+| Secret   | `LANGFUSE_PUBLIC_KEY`             | Required Langfuse project public key                                         |
+| Secret   | `LANGFUSE_SECRET_KEY`             | Required Langfuse project secret key                                         |
+| Secret   | `CF_AIG_TOKEN`                    | Optional Cloudflare AI Gateway token (paired with `SEMANTIC_AI_GATEWAY_URL`) |
+| Variable | `LANGFUSE_BASE_URL`               | Optional regional Langfuse host (defaults to the SDK default when omitted)   |
+| Variable | `SEMANTIC_MODEL`                  | Optional model override (defaults to `gemini-3.5-flash-lite`)                |
+| Variable | `SEMANTIC_INPUT_USD_PER_MILLION`  | Optional input token rate for cost estimates                                 |
+| Variable | `SEMANTIC_OUTPUT_USD_PER_MILLION` | Optional output token rate for cost estimates                                |
+| Variable | `SEMANTIC_PRICING_SOURCE`         | Required when either pricing rate is set                                     |
+| Variable | `SEMANTIC_PRICING_AS_OF`          | Required when either pricing rate is set                                     |
+| Variable | `SEMANTIC_AI_GATEWAY_URL`         | Optional Cloudflare AI Gateway base URL (paired with `CF_AIG_TOKEN`)         |
+
+### Running baseline and PR evaluations
+
+1. **Create or refresh the `master` baseline**: In GitHub Actions, manually dispatch **Semantic Entry Live Eval** from `master` with `pr_number` left empty (default `runs=3`, `dataset_name=semantic-entry-model-cases`). The workflow syncs `model-cases.json` to the Langfuse dataset (upserting current cases and archiving removed cases) and records a `master` baseline Experiment.
+2. **Evaluate a pull request**: Dispatch the same workflow from `master` with `pr_number` set to the target same-repo PR number. Because the workflow checks out and executes the selected PR's code (including `semantic_entry/eval_langfuse.py` and `uv.lock`) with the `semantic-entry-eval` secrets, only same-repo PRs are allowed; the owner should review the PR diff before dispatching and may optionally enable Required Reviewers on the `semantic-entry-eval` environment. PRs branched before `semantic_entry/eval_langfuse.py` existed on `master` must be rebased onto `master` first.
+   The runner selects the latest eligible completed `master` baseline on that dataset by `start_time` (looking back up to 180 days, requiring `completed=true`, consistent `item_count` and expected observation counts, and at least one quality observation; runs with partial provider failures remain eligible and their counts are shown in the PR comment) and creates or updates a single `github-actions[bot]` PR comment identified by a leading `<!-- semantic-entry-live-eval -->` marker. If no baseline exists, the comment still reports the full PR scores and notes `尚無 master baseline 可比對`. If `caseHash`, `model`, or `runs` differs from the baseline, the comment displays an explicit warning.
+3. **Advisory behavior**: Score regressions do not fail the workflow or block merging. The runner exits non-zero only on missing configuration, call-cap violations (`count * runs <= 120`, never relaxed), execution errors, or when all provider calls fail.
+
+### Dataset sync and local CLI
+
+`services/semantic-entry/evals/model-cases.json` is the single source of truth, synced one-way into the Langfuse dataset (default `semantic-entry-model-cases`, overridable with `--dataset-name` or `LANGFUSE_EVAL_DATASET`). Each item uses the deterministic ID `<dataset_name>-<case_id>`. On `master` runs (and standalone `sync`), cases removed from the repository are never deleted from Langfuse; they are marked `ARCHIVED` (or listed in the sync report if archiving fails) and excluded from experiment runs so historical experiments stay intact. Re-added cases are restored to `ACTIVE`. On PR runs (`--ref-type pr`), the runner upserts the PR's checked-out cases without archiving existing items missing from the PR's case file, and evaluates only the active items matching the PR's checked-out cases (for PRs modifying `model-cases.json`, passing a dedicated `dataset_name` avoids modifying shared dataset items).
+
+```sh
+uv run --directory services/semantic-entry --locked python -m semantic_entry.eval_langfuse sync
+uv run --directory services/semantic-entry --locked python -m semantic_entry.eval_langfuse run --runs 3 --ref-type master --report-out /tmp/live-eval-report.json
+uv run --directory services/semantic-entry --locked python -m semantic_entry.eval_langfuse comment --pr-number 123 --comment-file /tmp/live-eval-comment.md
+```
+
+Unit tests mock Langfuse and the Gemini provider completely; actual Langfuse Cloud writes, Experiment UI rendering, and hosted workflow execution remain **UNVERIFIED** until the owner configures `semantic-entry-eval` and runs an authorized dispatch.
