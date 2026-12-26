@@ -33,6 +33,21 @@ BLOCKED = {
     "SPII",
     "IMAGE_SAFETY",
 }
+_ALLOWLISTED_UPSTREAM_FIELDS = frozenset(
+    {
+        "generation_config.response_format.text.mime_type",
+        "generation_config.response_format.text.schema",
+        "generation_config.thinking_config.thinking_level",
+        "generation_config.max_output_tokens",
+    }
+)
+_TOOL_UPSTREAM_FIELD = re.compile(
+    r"tools\[[0-9]+\]\.function_declarations\[[0-9]+\](?:\.[a-z][a-z0-9_]*(?:\[[0-9]+\])?)*"
+)
+_UPSTREAM_FIELD_MESSAGE = re.compile(
+    r"(?:(?:Invalid value|Unknown name \"[^\"]*\") |Invalid JSON payload received\b[^']*?\b)at '([^']+)'"
+)
+_MAX_UPSTREAM_FIELD_LEN = 200
 
 
 class Provider:
@@ -107,14 +122,14 @@ class Provider:
                             diagnostics["upstreamCode"] = error["status"]
                         message = error.get("message")
                         if isinstance(message, str):
-                            match = re.search(r"Invalid value at '([^']+)'", message)
-                            if match and match[1] in {
-                                "generation_config.response_format.text.mime_type",
-                                "generation_config.response_format.text.schema",
-                                "generation_config.thinking_config.thinking_level",
-                                "generation_config.max_output_tokens",
-                            }:
-                                diagnostics["upstreamField"] = match[1]
+                            for match in _UPSTREAM_FIELD_MESSAGE.finditer(message):
+                                field = match[1]
+                                if field in _ALLOWLISTED_UPSTREAM_FIELDS or (
+                                    len(field) <= _MAX_UPSTREAM_FIELD_LEN
+                                    and _TOOL_UPSTREAM_FIELD.fullmatch(field)
+                                ):
+                                    diagnostics["upstreamField"] = field
+                                    break
                 except (ValueError, TypeError, UnicodeError):
                     pass
         except httpx.HTTPError as error:

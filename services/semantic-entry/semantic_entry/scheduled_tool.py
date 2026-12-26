@@ -20,7 +20,6 @@ from .normalize import (
 from .tracing import observe
 
 SCHEDULED_TOOL_NAME = "create_scheduled_expense"
-_NULLABLE_STRING: JSON = {"type": "string", "nullable": True}
 _ALLOWED_KEYS = frozenset(
     {
         "kind",
@@ -50,66 +49,57 @@ SCHEDULED_TOOL_SCHEMA: JSON = {
         "Parameters are model proposals; the backend validates fields, "
         "computes dates and shares, and decides whether to write."
     ),
-    "parameters": {
+    "parametersJsonSchema": {
         "type": "object",
         "additionalProperties": False,
         "properties": {
             "kind": {
                 "type": "string",
-                "nullable": True,
                 "enum": ["one_time", "recurring"],
             },
-            "note": _NULLABLE_STRING,
-            "amount": {"type": "number", "nullable": True},
-            "currency": _NULLABLE_STRING,
-            "date": _NULLABLE_STRING,
+            "note": {"type": "string"},
+            "amount": {"type": "number"},
+            "currency": {"type": "string"},
+            "date": {"type": "string"},
             "recurrenceRule": {
                 "type": "string",
-                "nullable": True,
                 "enum": ["daily", "weekly", "monthly"],
             },
             "recurrenceWeekday": {
                 "type": "integer",
-                "nullable": True,
                 "minimum": 0,
                 "maximum": 6,
             },
             "recurrenceMonthDay": {
                 "type": "integer",
-                "nullable": True,
                 "minimum": 1,
                 "maximum": 31,
             },
-            "payerId": _NULLABLE_STRING,
+            "payerId": {"type": "string"},
             "scope": {
                 "type": "string",
-                "nullable": True,
                 "enum": ["personal", "household"],
             },
             "splitMemberIds": {
                 "type": "array",
-                "nullable": True,
                 "items": {"type": "string"},
             },
-            "categoryId": _NULLABLE_STRING,
+            "categoryId": {"type": "string"},
             "shares": {
                 "type": "object",
-                "nullable": True,
                 "additionalProperties": {"type": "number"},
             },
             "splitRatio": {
                 "type": "object",
-                "nullable": True,
                 "additionalProperties": {"type": "number"},
             },
-            "splitDifference": {"type": "number", "nullable": True},
+            "splitDifference": {"type": "number"},
             "amountBasis": {
                 "type": "string",
-                "nullable": True,
                 "enum": ["total", "per_person"],
             },
-            "unitAmount": {"type": "number", "nullable": True},
-            "participantCount": {"type": "number", "nullable": True},
+            "unitAmount": {"type": "number"},
+            "participantCount": {"type": "number"},
         },
     },
 }

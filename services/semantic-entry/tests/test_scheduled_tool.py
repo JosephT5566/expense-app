@@ -18,6 +18,7 @@ from semantic_entry.graph import Dependencies
 from semantic_entry.graph_v3 import invoke_v3
 from semantic_entry.history_tool import (
     TOOL_NAME,
+    TOOL_SCHEMA,
     HistoryTool,
     bounded_tool_loop,
 )
@@ -301,9 +302,11 @@ def test_validate_scheduled_args_field_errors(patch, expected_issue):
     assert expected_issue in res["issues"]
 
 
-def test_scheduled_tool_schema_uses_openapi_nullable_without_type_arrays_or_null_enums():
-    def walk(node):
+def test_tool_schemas_use_parameters_json_schema_without_parameters_or_nullable():
+    def assert_clean_schema(node):
         if isinstance(node, dict):
+            assert "parameters" not in node, f"legacy parameters key found: {node}"
+            assert "nullable" not in node, f"OpenAPI nullable key found: {node}"
             if "type" in node:
                 assert isinstance(node["type"], str), f"type array found: {node}"
             if "enum" in node:
@@ -311,17 +314,47 @@ def test_scheduled_tool_schema_uses_openapi_nullable_without_type_arrays_or_null
                     f"non-string enum found: {node}"
                 )
             for value in node.values():
-                walk(value)
+                assert_clean_schema(value)
         elif isinstance(node, list):
             for item in node:
-                walk(item)
+                assert_clean_schema(item)
 
-    params = SCHEDULED_TOOL_SCHEMA["parameters"]
+    for schema in (TOOL_SCHEMA, SCHEDULED_TOOL_SCHEMA):
+        assert "parametersJsonSchema" in schema
+        assert_clean_schema(schema)
+
+    assert TOOL_SCHEMA["parametersJsonSchema"] == {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": False,
+    }
+
+    params = SCHEDULED_TOOL_SCHEMA["parametersJsonSchema"]
     assert params["type"] == "object"
     assert params["additionalProperties"] is False
-    walk(params)
-    for prop in params["properties"].values():
-        assert prop.get("nullable") is True
+    assert "required" not in params
+    expected_properties = {
+        "kind",
+        "note",
+        "amount",
+        "currency",
+        "date",
+        "recurrenceRule",
+        "recurrenceWeekday",
+        "recurrenceMonthDay",
+        "payerId",
+        "scope",
+        "splitMemberIds",
+        "categoryId",
+        "shares",
+        "splitRatio",
+        "splitDifference",
+        "amountBasis",
+        "unitAmount",
+        "participantCount",
+    }
+    assert set(params["properties"]) == expected_properties
+    assert len(params["properties"]) == 18
 
 
 def test_validate_scheduled_args_personal_with_split_ratio_or_difference_promotes_to_household():
@@ -388,9 +421,39 @@ def test_validate_scheduled_args_household_equal_and_custom_shares():
     }
 
 
+async def test_validate_scheduled_args_and_execute_omitted_keys_match_explicit_none():
+    omitted_one_time = {k: v for k, v in VALID_ONE_TIME_ARGS.items() if v is not None}
+    res_one_time = validate_scheduled_args(omitted_one_time, CONTEXT)
+    assert res_one_time == validate_scheduled_args(VALID_ONE_TIME_ARGS, CONTEXT)
+    assert res_one_time["status"] == "valid"
+
+    omitted_recurring = {k: v for k, v in VALID_RECURRING_ARGS.items() if v is not None}
+    res_recurring = validate_scheduled_args(omitted_recurring, CONTEXT)
+    assert res_recurring == validate_scheduled_args(VALID_RECURRING_ARGS, CONTEXT)
+    assert res_recurring["status"] == "valid"
+
+    omitted_missing = {
+        k: v for k, v in omitted_one_time.items() if k not in ("amount", "note")
+    }
+    explicit_none_missing = {**VALID_ONE_TIME_ARGS, "amount": None, "note": None}
+    res_missing = validate_scheduled_args(omitted_missing, CONTEXT)
+    assert res_missing == validate_scheduled_args(explicit_none_missing, CONTEXT)
+    assert res_missing["status"] == "invalid"
+    assert {"field": "amount", "code": "missing"} in res_missing["issues"]
+    assert {"field": "note", "code": "missing"} in res_missing["issues"]
+
+    persist = AsyncMock(return_value={"scheduledExpense": SCHED_ROW, "replayed": False})
+    tool = ScheduledExpenseTool(CONTEXT, persist)
+    exec_result = await tool.execute(**omitted_one_time)
+    assert exec_result["ok"] is True
+    persist.assert_awaited_once()
+
+
 def test_scheduled_tool_schema_has_no_owner_fields():
-    props = SCHEDULED_TOOL_SCHEMA["parameters"]["properties"]
-    assert SCHEDULED_TOOL_SCHEMA["parameters"]["additionalProperties"] is False
+    props = SCHEDULED_TOOL_SCHEMA["parametersJsonSchema"]["properties"]
+    assert (
+        SCHEDULED_TOOL_SCHEMA["parametersJsonSchema"]["additionalProperties"] is False
+    )
     for forbidden in (
         "owner_email",
         "ownerEmail",
@@ -421,8 +484,14 @@ async def test_v3_text_analyze_direct_json_behaves_as_today():
     assert result["status"] == "created"
     assert result["expenses"] == [ROW]
     assert len(bodies) == 1
-    decls = [d["name"] for d in bodies[0]["tools"][0]["functionDeclarations"]]
-    assert decls == [SCHEDULED_TOOL_NAME]
+    declarations = bodies[0]["tools"][0]["functionDeclarations"]
+    assert [d["name"] for d in declarations] == [SCHEDULED_TOOL_NAME]
+    for decl in declarations:
+        assert (
+            decl["parametersJsonSchema"]
+            == SCHEDULED_TOOL_SCHEMA["parametersJsonSchema"]
+        )
+        assert "parameters" not in decl
     adapter.persist_scheduled_expense.assert_not_awaited()
     adapter.persist_expense.assert_awaited_once()
 
@@ -520,6 +589,14 @@ async def test_history_then_scheduled_tool_uses_3_model_calls_and_2_tool_execs()
     assert [d["name"] for d in bodies[1]["tools"][0]["functionDeclarations"]] == [
         SCHEDULED_TOOL_NAME
     ]
+    expected_schemas = {
+        TOOL_NAME: TOOL_SCHEMA["parametersJsonSchema"],
+        SCHEDULED_TOOL_NAME: SCHEDULED_TOOL_SCHEMA["parametersJsonSchema"],
+    }
+    for body in bodies[:2]:
+        for decl in body["tools"][0]["functionDeclarations"]:
+            assert decl["parametersJsonSchema"] == expected_schemas[decl["name"]]
+            assert "parameters" not in decl
     assert "tools" not in bodies[2]
     adapter.find_recent_household_splits.assert_awaited_once()
     adapter.persist_scheduled_expense.assert_awaited_once()
@@ -740,9 +817,13 @@ async def test_image_and_revise_paths_do_not_declare_scheduled_tool():
         history_tool,
     )
     assert len(captured_configs) == 1
-    decls = [d.name for d in captured_configs[0].tools[0].function_declarations]
+    declarations = captured_configs[0].tools[0].function_declarations
+    decls = [d.name for d in declarations]
     assert decls == [TOOL_NAME]
     assert SCHEDULED_TOOL_NAME not in decls
+    dumped = declarations[0].model_dump(mode="json", by_alias=True, exclude_none=True)
+    assert dumped["parametersJsonSchema"] == TOOL_SCHEMA["parametersJsonSchema"]
+    assert "parameters" not in dumped
 
 
 # --- 4. SupabaseAdapter RPC, lookup, and status GET ---
@@ -866,9 +947,14 @@ def test_prompt_and_capabilities_rules():
     assert CAPABILITIES_VERSION == 2
     assert "單次未來與週期排程" in CAPABILITIES
     assert "不支援退款或外幣自動換算" in CAPABILITIES
-    assert PROMPT_VERSION == "semantic-entry-v15-scheduled"
+    assert PROMPT_VERSION == "semantic-entry-v16-scheduled-omit-null"
     prompt = system_prompt(CONTEXT)
     assert "create_scheduled_expense" in prompt
+    assert (
+        "工具參數只填使用者原文與 history 中明確提供的資訊，缺少或不確定的欄位直接省略，不填 null、不猜測。"
+        in prompt
+    )
+    assert "缺少的必要資訊填 null" not in prompt
     assert "只能使用後端提供的 find_recent_household_splits 唯讀查詢" not in prompt
     assert "【排程支出】" in prompt
     for mode in ("image", "revise"):
