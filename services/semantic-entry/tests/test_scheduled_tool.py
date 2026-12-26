@@ -18,6 +18,7 @@ from semantic_entry.graph import Dependencies
 from semantic_entry.graph_v3 import invoke_v3
 from semantic_entry.history_tool import (
     TOOL_NAME,
+    TOOL_SCHEMA,
     HistoryTool,
     bounded_tool_loop,
 )
@@ -301,9 +302,11 @@ def test_validate_scheduled_args_field_errors(patch, expected_issue):
     assert expected_issue in res["issues"]
 
 
-def test_scheduled_tool_schema_uses_openapi_nullable_without_type_arrays_or_null_enums():
-    def walk(node):
+def test_tool_schemas_use_parameters_json_schema_without_parameters_or_nullable():
+    def assert_clean_schema(node):
         if isinstance(node, dict):
+            assert "parameters" not in node, f"legacy parameters key found: {node}"
+            assert "nullable" not in node, f"OpenAPI nullable key found: {node}"
             if "type" in node:
                 assert isinstance(node["type"], str), f"type array found: {node}"
             if "enum" in node:
@@ -311,17 +314,47 @@ def test_scheduled_tool_schema_uses_openapi_nullable_without_type_arrays_or_null
                     f"non-string enum found: {node}"
                 )
             for value in node.values():
-                walk(value)
+                assert_clean_schema(value)
         elif isinstance(node, list):
             for item in node:
-                walk(item)
+                assert_clean_schema(item)
 
-    params = SCHEDULED_TOOL_SCHEMA["parameters"]
+    for schema in (TOOL_SCHEMA, SCHEDULED_TOOL_SCHEMA):
+        assert "parametersJsonSchema" in schema
+        assert_clean_schema(schema)
+
+    assert TOOL_SCHEMA["parametersJsonSchema"] == {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": False,
+    }
+
+    params = SCHEDULED_TOOL_SCHEMA["parametersJsonSchema"]
     assert params["type"] == "object"
     assert params["additionalProperties"] is False
-    walk(params)
-    for prop in params["properties"].values():
-        assert prop.get("nullable") is True
+    assert "required" not in params
+    expected_properties = {
+        "kind",
+        "note",
+        "amount",
+        "currency",
+        "date",
+        "recurrenceRule",
+        "recurrenceWeekday",
+        "recurrenceMonthDay",
+        "payerId",
+        "scope",
+        "splitMemberIds",
+        "categoryId",
+        "shares",
+        "splitRatio",
+        "splitDifference",
+        "amountBasis",
+        "unitAmount",
+        "participantCount",
+    }
+    assert set(params["properties"]) == expected_properties
+    assert len(params["properties"]) == 18
 
 
 def test_validate_scheduled_args_personal_with_split_ratio_or_difference_promotes_to_household():
@@ -389,8 +422,10 @@ def test_validate_scheduled_args_household_equal_and_custom_shares():
 
 
 def test_scheduled_tool_schema_has_no_owner_fields():
-    props = SCHEDULED_TOOL_SCHEMA["parameters"]["properties"]
-    assert SCHEDULED_TOOL_SCHEMA["parameters"]["additionalProperties"] is False
+    props = SCHEDULED_TOOL_SCHEMA["parametersJsonSchema"]["properties"]
+    assert (
+        SCHEDULED_TOOL_SCHEMA["parametersJsonSchema"]["additionalProperties"] is False
+    )
     for forbidden in (
         "owner_email",
         "ownerEmail",
@@ -421,8 +456,11 @@ async def test_v3_text_analyze_direct_json_behaves_as_today():
     assert result["status"] == "created"
     assert result["expenses"] == [ROW]
     assert len(bodies) == 1
-    decls = [d["name"] for d in bodies[0]["tools"][0]["functionDeclarations"]]
-    assert decls == [SCHEDULED_TOOL_NAME]
+    declarations = bodies[0]["tools"][0]["functionDeclarations"]
+    assert [d["name"] for d in declarations] == [SCHEDULED_TOOL_NAME]
+    for decl in declarations:
+        assert "parametersJsonSchema" in decl
+        assert "parameters" not in decl
     adapter.persist_scheduled_expense.assert_not_awaited()
     adapter.persist_expense.assert_awaited_once()
 
@@ -520,6 +558,10 @@ async def test_history_then_scheduled_tool_uses_3_model_calls_and_2_tool_execs()
     assert [d["name"] for d in bodies[1]["tools"][0]["functionDeclarations"]] == [
         SCHEDULED_TOOL_NAME
     ]
+    for body in bodies[:2]:
+        for decl in body["tools"][0]["functionDeclarations"]:
+            assert "parametersJsonSchema" in decl
+            assert "parameters" not in decl
     assert "tools" not in bodies[2]
     adapter.find_recent_household_splits.assert_awaited_once()
     adapter.persist_scheduled_expense.assert_awaited_once()
@@ -740,9 +782,13 @@ async def test_image_and_revise_paths_do_not_declare_scheduled_tool():
         history_tool,
     )
     assert len(captured_configs) == 1
-    decls = [d.name for d in captured_configs[0].tools[0].function_declarations]
+    declarations = captured_configs[0].tools[0].function_declarations
+    decls = [d.name for d in declarations]
     assert decls == [TOOL_NAME]
     assert SCHEDULED_TOOL_NAME not in decls
+    dumped = declarations[0].model_dump(mode="json", by_alias=True, exclude_none=True)
+    assert "parametersJsonSchema" in dumped
+    assert "parameters" not in dumped
 
 
 # --- 4. SupabaseAdapter RPC, lookup, and status GET ---

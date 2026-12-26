@@ -33,6 +33,24 @@ BLOCKED = {
     "SPII",
     "IMAGE_SAFETY",
 }
+_ALLOWLISTED_UPSTREAM_FIELDS = frozenset(
+    {
+        "generation_config.response_format.text.mime_type",
+        "generation_config.response_format.text.schema",
+        "generation_config.thinking_config.thinking_level",
+        "generation_config.max_output_tokens",
+    }
+)
+_TOOL_UPSTREAM_FIELD = re.compile(
+    r"tools\[\d+\]\.function_declarations\[\d+\](?:\.[a-z0-9_.\[\]]+)?"
+)
+_UPSTREAM_FIELD_MESSAGE = re.compile(
+    r'(?:Invalid value|Unknown name "[^"]*") at \'([^\']+)\''
+)
+_INVALID_JSON_PAYLOAD_FIELD = re.compile(
+    r"Invalid JSON payload received\b[^']*?\bat '([^']+)'"
+)
+_MAX_UPSTREAM_FIELD_LEN = 200
 
 
 class Provider:
@@ -107,14 +125,16 @@ class Provider:
                             diagnostics["upstreamCode"] = error["status"]
                         message = error.get("message")
                         if isinstance(message, str):
-                            match = re.search(r"Invalid value at '([^']+)'", message)
-                            if match and match[1] in {
-                                "generation_config.response_format.text.mime_type",
-                                "generation_config.response_format.text.schema",
-                                "generation_config.thinking_config.thinking_level",
-                                "generation_config.max_output_tokens",
-                            }:
-                                diagnostics["upstreamField"] = match[1]
+                            match = _UPSTREAM_FIELD_MESSAGE.search(
+                                message
+                            ) or _INVALID_JSON_PAYLOAD_FIELD.search(message)
+                            if match:
+                                field = match[1]
+                                if field in _ALLOWLISTED_UPSTREAM_FIELDS or (
+                                    len(field) <= _MAX_UPSTREAM_FIELD_LEN
+                                    and _TOOL_UPSTREAM_FIELD.fullmatch(field)
+                                ):
+                                    diagnostics["upstreamField"] = field
                 except (ValueError, TypeError, UnicodeError):
                     pass
         except httpx.HTTPError as error:

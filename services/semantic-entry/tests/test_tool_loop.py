@@ -118,7 +118,10 @@ async def test_text_tool_bodies_cap_quota_and_write(setup, second_call):
             {**REQUEST, "text": TEXT}, "synthetic-jwt", deps, on_analysis=AsyncMock()
         )
     assert len(bodies) == 2
-    assert bodies[0]["tools"][0]["functionDeclarations"][0]["name"] == TOOL_NAME
+    first_decl = bodies[0]["tools"][0]["functionDeclarations"][0]
+    assert first_decl["name"] == TOOL_NAME
+    assert "parametersJsonSchema" in first_decl
+    assert "parameters" not in first_decl
     assert "responseFormat" not in bodies[0]["generationConfig"]
     assert "tools" not in bodies[1]
     assert (
@@ -199,7 +202,11 @@ async def test_receipt_tool_cap_schema_images_and_unchanged_quota(mode, second_c
     calls = client.aio.models.generate_content.call_args_list
     assert len(calls) == 2
     first, final = [c.kwargs for c in calls]
-    assert first["config"].tools[0].function_declarations[0].name == TOOL_NAME
+    first_decl = first["config"].tools[0].function_declarations[0]
+    assert first_decl.name == TOOL_NAME
+    dumped_decl = first_decl.model_dump(mode="json", by_alias=True, exclude_none=True)
+    assert "parametersJsonSchema" in dumped_decl
+    assert "parameters" not in dumped_decl
     assert first["config"].response_json_schema is None
     assert (
         final["config"].response_json_schema == RECEIPT_SCHEMA

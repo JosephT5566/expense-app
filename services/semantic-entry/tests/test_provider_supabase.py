@@ -533,6 +533,102 @@ async def test_provider_does_not_log_unrecognized_upstream_message(message):
     assert exc.value.diagnostics == {"upstreamVia": "direct", "upstreamHttpStatus": 403}
 
 
+@pytest.mark.parametrize(
+    "message,expected_field",
+    [
+        (
+            "Invalid value at 'tools[0].function_declarations[0].parameters.additional_properties' "
+            "(TYPE_BOOL), false private-key a@example.test",
+            "tools[0].function_declarations[0].parameters.additional_properties",
+        ),
+        (
+            'Invalid JSON payload received. Unknown name "additionalProperties" at '
+            "'tools[0].function_declarations[0].parameters': Cannot find field.",
+            "tools[0].function_declarations[0].parameters",
+        ),
+        (
+            'Invalid JSON payload received. Unknown name "SECRET_PRIVATE_FIELD" at '
+            "'tools[0].function_declarations[0]': Cannot find field.",
+            "tools[0].function_declarations[0]",
+        ),
+        (
+            "Invalid JSON payload received. Unexpected token at "
+            "'tools[1].function_declarations[2].parameters_json_schema': private-user-input",
+            "tools[1].function_declarations[2].parameters_json_schema",
+        ),
+    ],
+)
+async def test_provider_error_captures_allowlisted_tool_schema_field_paths(
+    message, expected_field
+):
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                400,
+                json={"error": {"status": "INVALID_ARGUMENT", "message": message}},
+            )
+        )
+    ) as client:
+        with pytest.raises(SemanticError) as exc:
+            await Provider(client, "private-key")("private-user-input", CONTEXT)
+    assert exc.value.diagnostics == {
+        "upstreamVia": "direct",
+        "upstreamHttpStatus": 400,
+        "upstreamCode": "INVALID_ARGUMENT",
+        "upstreamField": expected_field,
+    }
+    diagnostics_text = str(exc.value.diagnostics)
+    for secret in (
+        "private-key",
+        "private-user-input",
+        "a@example.test",
+        "SECRET_PRIVATE_FIELD",
+        "additionalProperties",
+    ):
+        assert secret not in diagnostics_text
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Invalid value at 'tools[0].function_declarations[0].private note'",
+        "Invalid value at 'tools[0].function_declarations[0].a@example.test'",
+        "Invalid value at 'tools[0].function_declarations[0].PrivateUserText'",
+        "Invalid value at 'tools[0].function_declarations[0].\"quoted\"'",
+        "Invalid value at 'contents[0].parts[0].text'",
+        "Invalid JSON payload received. Unknown name \"private-key\" at 'contents[0].parts[0]': Cannot find field.",
+        f"Invalid value at 'tools[0].function_declarations[0].{'a' * 170}'",
+    ],
+)
+async def test_provider_error_rejects_private_or_invalid_upstream_field_paths(message):
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                400,
+                json={"error": {"status": "INVALID_ARGUMENT", "message": message}},
+            )
+        )
+    ) as client:
+        with pytest.raises(SemanticError) as exc:
+            await Provider(client, "private-key")("private-user-input", CONTEXT)
+    assert exc.value.diagnostics == {
+        "upstreamVia": "direct",
+        "upstreamHttpStatus": 400,
+        "upstreamCode": "INVALID_ARGUMENT",
+    }
+    assert "upstreamField" not in exc.value.diagnostics
+    diagnostics_text = str(exc.value.diagnostics)
+    for secret in (
+        "private note",
+        "a@example.test",
+        "PrivateUserText",
+        "quoted",
+        "private-key",
+        "contents[0]",
+    ):
+        assert secret not in diagnostics_text
+
+
 async def test_error_body_read_failure_preserves_known_http_status():
     class BrokenStream(httpx.AsyncByteStream):
         async def __aiter__(self):
