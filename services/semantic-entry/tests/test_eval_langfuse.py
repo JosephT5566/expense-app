@@ -967,7 +967,7 @@ def test_call_cap_violation_rejected_before_provider_calls(
     provider = AsyncMock(side_effect=AssertionError("provider must not be called"))
     client = FakeLangfuseClient(exists=True)
     _, cases, _ = load_model_cases()
-    assert len(cases) == 29
+    assert len(cases) == 37
 
     code = main(
         ["run", "--runs", str(runs), "--max-calls", str(max_calls)],
@@ -1280,3 +1280,151 @@ def test_upsert_pr_comment_ignores_third_party_and_quoted_markers(
     assert res["commentId"] == 400
     assert requests_log[-1][0] == "POST"
     assert requests_log[-1][1].endswith("/repos/owner/repo/issues/5/comments")
+
+
+def test_scheduled_correct_exported_to_langfuse_and_pr_comment() -> None:
+    base_summary = summarize(
+        [
+            {
+                **score_case(
+                    {"status": "valid", "fields": {"amount": 851}},
+                    RAW,
+                    {"status": "valid", "expense": {"amount": 851}},
+                ),
+                "inputTokens": 10,
+                "outputTokens": 5,
+                "elapsedMs": 100.0,
+            }
+        ]
+    )
+    assert extract_metrics(base_summary)["scheduledCorrect"] is None
+    comment_without = format_pr_comment(
+        {
+            "metadata": {
+                "gitSha": "abc1234",
+                "caseHash": "hash",
+                "model": "m",
+                "promptVersion": "v",
+                "runs": 1,
+            },
+            "metrics": extract_metrics(base_summary),
+            "experiment": {"url": None},
+            "comparison": {"baseline": None, "deltas": {}, "warnings": []},
+        }
+    )
+    assert "Scheduled Correct" not in comment_without
+
+    sched_summary = summarize(
+        [
+            {
+                "expectedEligible": False,
+                "baselineEligible": False,
+                "harnessEligible": False,
+                "baselineFields": 0,
+                "harnessFields": 0,
+                "commonFields": 0,
+                "derivedFields": 0,
+                "derivedTotal": 0,
+                "rejectionCorrect": False,
+                "scheduledCorrect": True,
+                "inputTokens": 20,
+                "outputTokens": 10,
+                "elapsedMs": 120.0,
+            },
+            {
+                "expectedEligible": False,
+                "baselineEligible": False,
+                "harnessEligible": False,
+                "baselineFields": 0,
+                "harnessFields": 0,
+                "commonFields": 0,
+                "derivedFields": 0,
+                "derivedTotal": 0,
+                "rejectionCorrect": False,
+                "scheduledCorrect": False,
+                "inputTokens": 20,
+                "outputTokens": 10,
+                "elapsedMs": 150.0,
+            },
+        ]
+    )
+    metrics = extract_metrics(sched_summary)
+    assert metrics["scheduledCorrect"] == 0.5
+    run_evals = make_run_evaluator(
+        {
+            "inputUsdPerMillion": None,
+            "outputUsdPerMillion": None,
+            "source": None,
+            "asOf": None,
+        }
+    )(
+        item_results=[
+            ExperimentItemResult(
+                item=FakeDatasetItem("1", "ds", "n", {}, {}, {}),
+                output={
+                    "observations": [
+                        {
+                            "score": {
+                                "expectedEligible": False,
+                                "baselineEligible": False,
+                                "harnessEligible": False,
+                                "baselineFields": 0,
+                                "harnessFields": 0,
+                                "commonFields": 0,
+                                "derivedFields": 0,
+                                "derivedTotal": 0,
+                                "rejectionCorrect": False,
+                                "scheduledCorrect": True,
+                                "inputTokens": 20,
+                                "outputTokens": 10,
+                                "elapsedMs": 120.0,
+                            }
+                        }
+                    ]
+                },
+                evaluations=[],
+                trace_id="t1",
+            )
+        ]
+    )
+    sched_scores = [e for e in run_evals if e.name == "scheduledCorrect"]
+    assert len(sched_scores) == 1
+    assert sched_scores[0].value == 1.0
+    assert sched_scores[0].comment == "1/1"
+
+    comment_with = format_pr_comment(
+        {
+            "metadata": {
+                "gitSha": "abc1234",
+                "caseHash": "hash",
+                "model": "m",
+                "promptVersion": "v",
+                "runs": 1,
+            },
+            "metrics": metrics,
+            "experiment": {"url": None},
+            "comparison": {"baseline": None, "deltas": {}, "warnings": []},
+        }
+    )
+    assert "| Scheduled Correct | 50.0% | — | — |" in comment_with
+
+
+def test_run_langfuse_experiment_rejects_over_cap_before_dataset_sync() -> None:
+    _, cases, case_hash = load_model_cases()
+
+    class GuardClient:
+        def get_dataset(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("dataset sync must not run when cap is exceeded")
+
+        def create_dataset(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("dataset sync must not run when cap is exceeded")
+
+    with pytest.raises(ValueError, match="120"):
+        run_langfuse_experiment(
+            GuardClient(),
+            cases,
+            case_hash,
+            runs=4,
+            max_calls=120,
+            provider=AsyncMock(),
+        )

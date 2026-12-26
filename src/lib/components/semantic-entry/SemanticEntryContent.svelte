@@ -24,18 +24,20 @@
 	import PendingTray from './PendingTray.svelte';
 	import FeedbackButtons from './FeedbackButtons.svelte';
 	import CreatedSummary from './CreatedSummary.svelte';
+	import ScheduledSummary from './ScheduledSummary.svelte';
 	import RestoredImages from './RestoredImages.svelte';
 	import DraftBlock from './DraftBlock.svelte';
 	import DraftEditDialog from './DraftEditDialog.svelte';
 	import { draftChanges, fromServerDrafts, isComplete, toClientDraft, issueText } from './drafts';
 	import type { SemanticResponseV3 } from '@jopie/semantic-entry-contract';
-	import type { ExpenseRow } from '$lib/types/expense';
+	import type { ExpenseRow, ScheduledExpenseRow } from '$lib/types/expense';
 	import Send from 'lucide-svelte/icons/send';
 	import { buildConversationExport } from './export';
 	import { allowedUsers, allowedUserInfo } from '$lib/stores/appSetting.store';
 	import { expenseOptions } from '$lib/stores/categories.store';
 	import { user } from '$lib/stores/session.store';
 	import * as expensesStore from '$lib/stores/expenses.store';
+	import * as scheduledExpensesStore from '$lib/stores/scheduled-expenses.store';
 	import { forceRefetchMonthlyExpenses } from '$lib/data/expenses.fetcher';
 	import { getTaiwanMonthKey } from '$lib/utils/dates';
 	import {
@@ -629,11 +631,33 @@
 				return null;
 			}
 			if (completed) {
+				const feedback = chat.completionFeedback(id);
+				if ('scheduledExpense' in completed) {
+					let note = '這是先前請求的完成結果，預定支出清單已重新整理。';
+					try {
+						await scheduledExpensesStore.loadPending({ force: true });
+					} catch {
+						note = '先前請求已完成，但預定支出清單更新失敗，請重新整理。';
+					}
+					if (!current()) {
+						return null;
+					}
+					clearPending(owner, id);
+					forgetPending(owner, id);
+					followLatest = true;
+					chat.conversation.push({
+						role: 'assistant',
+						text: note,
+						requestId: id,
+						...feedback,
+						scheduledExpense: completed.scheduledExpense
+					});
+					return 'completed';
+				}
 				const note = await applyCreated(completed, current);
 				if (note === null) {
 					return null;
 				}
-				const feedback = chat.completionFeedback(id);
 				clearPending(owner, id);
 				forgetPending(owner, id);
 				followLatest = true;
@@ -750,11 +774,16 @@
 		currency: '幣別',
 		categoryId: '分類',
 		intent: '需求',
-		extraction: '內容'
+		extraction: '內容',
+		kind: '排程類型',
+		recurrenceRule: '週期規則',
+		recurrenceWeekday: '星期',
+		recurrenceMonthDay: '每月日期'
 	};
 	const codes: Record<string, string> = {
 		missing: '缺少必要資訊',
 		invalid: '資訊無效',
+		not_future: '需要未來日期',
 		unknown_member: '找不到指定成員',
 		ambiguous_member: '無法確定成員',
 		unsupported: '暫不支援',
@@ -909,6 +938,63 @@
 			chat.attempt = null;
 			chat.phase = 'created';
 		}
+	}
+	async function acceptScheduled(
+		result: { scheduledExpense: ScheduledExpenseRow; replayed: boolean; reply?: string },
+		version: number,
+		owner: string
+	) {
+		if (!stillCurrent(version, owner)) {
+			return;
+		}
+		let refreshFailed = false;
+		try {
+			await scheduledExpensesStore.loadPending({ force: true });
+		} catch {
+			refreshFailed = true;
+		}
+		if (!stillCurrent(version, owner)) {
+			return;
+		}
+		const note = refreshFailed
+			? '已建立排程，但預定支出清單更新失敗，請重新整理。'
+			: result.replayed
+				? '這是先前請求的完成結果，預定支出清單已重新整理。'
+				: '';
+		const feedback = chat.lastRequestId ? chat.completionFeedback(chat.lastRequestId) : {};
+		clearPending(owner);
+		if (chat.focusedId) {
+			attempts.delete(chat.focusedId);
+		}
+		chat.failedAttempt = null;
+		chat.retainedCommit = null;
+		chat.focusedId = null;
+		chat.removeDraftCards();
+		chat.session = null;
+		editingDrafts = false;
+		chat.revised = false;
+		chat.serverDraftIssues = {};
+		chat.conversation.push({
+			role: 'assistant',
+			text: [note, result.reply].filter(Boolean).join('\n'),
+			analysis: chat.analysis,
+			...(chat.analysisCorrection ? { analysisCorrection: chat.analysisCorrection } : {}),
+			requestId: chat.lastRequestId ?? undefined,
+			...feedback,
+			scheduledExpense: result.scheduledExpense
+		});
+		clearImages();
+		chat.attempt = null;
+		chat.history = [];
+		chat.question = '';
+		chat.clarification = null;
+		chat.selectedOption = '';
+		chat.reply = '';
+		chat.text = '';
+		chat.analysis = '';
+		chat.analysisCorrection = '';
+		chat.message = '';
+		chat.phase = 'input';
 	}
 	// Apply a created result to the store (replays refresh the affected months). Returns the
 	// note to show, or null when the caller is no longer current.
@@ -1163,7 +1249,7 @@
 					...unmatched
 				].join('、');
 				chat.phase = 'drafts';
-			} else {
+			} else if (result.status === 'needs_input' || result.status === 'rejected') {
 				chat.conversation.push({
 					role: 'assistant',
 					text: [
@@ -1533,6 +1619,8 @@
 						: response;
 				if (result.status === 'created') {
 					await accept(result, version, owner);
+				} else if (result.status === 'scheduled_created') {
+					await acceptScheduled(result, version, owner);
 				} else if (hadUncertainty && !restoredResend) {
 					chat.phase = 'uncertain';
 					if (result.status === 'reply') {
@@ -1833,13 +1921,16 @@
 								已回答：{entry.answer}
 							</p>{/if}
 						{#if entry.expenses}<CreatedSummary expenses={entry.expenses} />{/if}
-						<p
-							aria-label={entry.role === 'user' ? '你的訊息' : '助手訊息'}
-							class="whitespace-pre-wrap break-words"
-						>
-							{entry.text}
-						</p>
-						{#if entry.expenses}<FeedbackButtons
+						{#if entry.scheduledExpense}<ScheduledSummary
+								scheduledExpense={entry.scheduledExpense}
+							/>{/if}
+						{#if entry.text}<p
+								aria-label={entry.role === 'user' ? '你的訊息' : '助手訊息'}
+								class="whitespace-pre-wrap break-words"
+							>
+								{entry.text}
+							</p>{/if}
+						{#if entry.expenses || entry.scheduledExpense}<FeedbackButtons
 								feedback={entry}
 								requestId={entry.requestId}
 							/>{/if}

@@ -550,12 +550,126 @@ def vectors():
     completed = dict(
         status="completed", requestId=REQUEST_ID, expenses=[ROW], replayed=True
     )
+    scheduled_one_time = {
+        "id": REQUEST_ID,
+        "owner_email": "a@example.test",
+        "payer_email": "a@example.test",
+        "note": "訂金",
+        "amount": 3000,
+        "currency": "TWD",
+        "scheduled_for": "2027-01-15T00:00:00+08:00",
+        "timezone": "Asia/Taipei",
+        "scope": "personal",
+        "shares_json": {"a@example.test": 3000},
+        "category_id": ROW["category_id"],
+        "kind": "one_time",
+        "recurrence_rule": None,
+        "recurrence_weekday": None,
+        "recurrence_month_day": None,
+        "status": "pending",
+        "created_expense_id": None,
+        "created_at": ROW["created_at"],
+        "updated_at": ROW["updated_at"],
+    }
+    scheduled_recurring = {
+        **scheduled_one_time,
+        "note": "房租",
+        "amount": 18000,
+        "shares_json": {"a@example.test": 18000},
+        "kind": "recurring",
+        "recurrence_rule": "monthly",
+        "recurrence_month_day": 5,
+    }
+    scheduled_weekly = {
+        **scheduled_one_time,
+        "kind": "recurring",
+        "recurrence_rule": "weekly",
+        "recurrence_weekday": 0,
+    }
+    scheduled_daily = {
+        **scheduled_one_time,
+        "kind": "recurring",
+        "recurrence_rule": "daily",
+    }
+    scheduled_created = {
+        "status": "scheduled_created",
+        "requestId": REQUEST_ID,
+        "scheduledExpense": scheduled_one_time,
+        "replayed": False,
+        "metadata": METADATA,
+    }
+    for body in (
+        scheduled_created,
+        {
+            **scheduled_created,
+            "scheduledExpense": scheduled_recurring,
+            "replayed": True,
+        },
+        {
+            **scheduled_created,
+            "scheduledExpense": scheduled_weekly,
+            "reply": "已建立每週排程。",
+        },
+        {**scheduled_created, "scheduledExpense": scheduled_daily},
+        {
+            "status": "needs_input",
+            "requestId": REQUEST_ID,
+            "question": "請提供未來日期。",
+            "issues": [{"field": "date", "code": "not_future"}],
+            "options": [],
+            "allowFreeText": True,
+        },
+    ):
+        add("scheduled-response", "response", body)
+        add("scheduled-stream", "stream", body, event="result")
+    for bad_row in (
+        {**scheduled_one_time, "status": "confirmed"},
+        {**scheduled_one_time, "timezone": "UTC"},
+        {**scheduled_one_time, "currency": "USD"},
+        {**scheduled_one_time, "recurrence_rule": "daily"},
+        {**scheduled_recurring, "recurrence_month_day": None},
+        {**scheduled_recurring, "recurrence_month_day": 32},
+        {**scheduled_weekly, "recurrence_weekday": 7},
+        {**scheduled_weekly, "recurrence_month_day": 5},
+        {**scheduled_daily, "recurrence_weekday": 1},
+        {**scheduled_one_time, "created_expense_id": REQUEST_ID},
+        {**scheduled_one_time, "extra": True},
+        {**scheduled_one_time, "shares_json": {"a@example.test": 2999}},
+    ):
+        add(
+            "bad-scheduled-response",
+            "response",
+            {**scheduled_created, "scheduledExpense": bad_row},
+            True,
+        )
+    add(
+        "bad-scheduled-metadata-null",
+        "response",
+        {**scheduled_created, "metadata": None},
+        True,
+    )
+    completed_scheduled = {
+        "status": "completed",
+        "requestId": REQUEST_ID,
+        "scheduledExpense": scheduled_one_time,
+        "replayed": True,
+    }
     for body, invalid in [
         (completed, False),
+        (completed_scheduled, False),
         ({"status": "not_found", "requestId": REQUEST_ID}, False),
         ({**completed, "replayed": False}, True),
         ({**completed, "expenses": []}, True),
         ({**completed, "expense": ROW}, True),
+        ({**completed, "scheduledExpense": scheduled_one_time}, True),
+        ({**completed_scheduled, "replayed": False}, True),
+        (
+            {
+                **completed_scheduled,
+                "scheduledExpense": {**scheduled_one_time, "timezone": "UTC"},
+            },
+            True,
+        ),
     ]:
         add("status", "status", body, invalid)
     for event, body, invalid in [

@@ -110,7 +110,7 @@ Text adapter errors raised after the request starts include allowlisted `upstrea
 
 ## Production migrations
 
-The chain is `20261011000000_existing_public_baseline.sql` → `202610120001_semantic_entry.sql` → `202610130001_semantic_trigger_citext.sql` → `202610280001_semantic_entry_batch.sql` → `202611140001_semantic_entry_custom_shares.sql`. The latest migration replaces both single and batch semantic RPCs so text and draft writes accept custom shares. Each share must be a non-negative integer for an allowed member, and the sum must equal the expense amount. Personal and household scope checks, caller authorization, definer search path, grants and replay semantics remain in place. Equal shares and their existing first-email remainder remain valid. The new migration has not been applied or verified against production. The baseline captures existing public schema without application data. Its older version establishes ordering; it was captured on 2026-10-13. On the designated project, baseline and existing semantic migration were recorded as applied after verification; only the trigger fix was executed. Never rerun adopted schema DDL or mark unverified changes applied.
+The chain is `20261011000000_existing_public_baseline.sql` → `202610120001_semantic_entry.sql` → `202610130001_semantic_trigger_citext.sql` → `202610280001_semantic_entry_batch.sql` → `202611140001_semantic_entry_custom_shares.sql` → `202611220001_add_sport_category.sql` → `202612260001_semantic_scheduled_expense.sql`. The latest migration adds `public.create_semantic_scheduled_expense(uuid,text,jsonb)` (`SECURITY DEFINER`, `search_path = ''`, execute granted only to `authenticated`) to validate and insert one `scheduled_expenses` row and record its idempotent snapshot in `semantic_entry_requests` in one transaction. Deployment order is strict: apply `202612260001_semantic_scheduled_expense.sql` before deploying the updated backend (missing RPC surfaces `502 database_error` and never falls back to direct insert), and deploy the updated frontend before the updated backend because older `parseResponseV3` rejects `scheduled_created`. Earlier in the chain, `202611140001_semantic_entry_custom_shares.sql` replaces both single and batch semantic RPCs so text and draft writes accept custom shares. The new migrations have not been applied or verified against production. The baseline captures existing public schema without application data. Its older version establishes ordering; it was captured on 2026-10-13. On the designated project, baseline and existing semantic migration were recorded as applied after verification; only the trigger fix was executed. Never rerun adopted schema DDL or mark unverified changes applied.
 
 The repository's `supabase/config.toml` remains the disposable test configuration. Production CLI operations use an initialized independent workdir with only the reviewed migration files. Compare `migration list`, review `db push --dry-run`, then apply pending changes with `db push --yes`. Future migrations must follow the adopted chain; do not edit applied files or run a remote reset.
 
@@ -144,6 +144,7 @@ docker exec -i supabase_db_jopie-semantic-entry-test psql -U postgres -v ON_ERRO
 docker exec -i supabase_db_jopie-semantic-entry-test psql -U postgres -v ON_ERROR_STOP=1 < supabase/migrations/202610120001_semantic_entry.sql
 docker exec -i supabase_db_jopie-semantic-entry-test psql -U postgres -v ON_ERROR_STOP=1 < supabase/migrations/202610280001_semantic_entry_batch.sql
 docker exec -i supabase_db_jopie-semantic-entry-test psql -U postgres -v ON_ERROR_STOP=1 < supabase/migrations/202611140001_semantic_entry_custom_shares.sql
+docker exec -i supabase_db_jopie-semantic-entry-test psql -U postgres -v ON_ERROR_STOP=1 < supabase/migrations/202612260001_semantic_scheduled_expense.sql
 supabase status -o env > /tmp/jopie-semantic-supabase.env
 set -a
 . /tmp/jopie-semantic-supabase.env
@@ -161,6 +162,7 @@ services/semantic-entry/scripts/local-db.sh
 docker exec -i jopie-semantic-test-db psql -U postgres -v ON_ERROR_STOP=1 < supabase/migrations/202610120001_semantic_entry.sql
 docker exec -i jopie-semantic-test-db psql -U postgres -v ON_ERROR_STOP=1 < supabase/migrations/202610280001_semantic_entry_batch.sql
 docker exec -i jopie-semantic-test-db psql -U postgres -v ON_ERROR_STOP=1 < supabase/migrations/202611140001_semantic_entry_custom_shares.sql
+docker exec -i jopie-semantic-test-db psql -U postgres -v ON_ERROR_STOP=1 < supabase/migrations/202612260001_semantic_scheduled_expense.sql
 TEST_SUPABASE_URL=http://127.0.0.1:55421 TEST_STANDALONE_POSTGREST=1 uv run --directory services/semantic-entry --locked pytest -o addopts="" tests/test_db_integration.py
 docker rm -f jopie-semantic-test-rest jopie-semantic-test-db
 ```

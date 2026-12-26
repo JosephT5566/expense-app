@@ -6,8 +6,10 @@ import hashlib
 import hmac
 import json
 import os
+from datetime import datetime, timedelta
 from urllib.parse import urlparse
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -117,8 +119,13 @@ async def db():
                     )
                 signed.raise_for_status()
                 tokens[letter] = signed.json()["access_token"]
-        for table in ("semantic_entry_requests", "semantic_entry_quota", "expenses"):
-            column = "id" if table == "expenses" else "user_id"
+        for table in (
+            "semantic_entry_requests",
+            "semantic_entry_quota",
+            "scheduled_expenses",
+            "expenses",
+        ):
+            column = "id" if table in ("expenses", "scheduled_expenses") else "user_id"
             result = await call(
                 "admin", "DELETE", f"/{table}", params={column: "not.is.null"}
             )
@@ -609,3 +616,92 @@ async def test_adapter_recent_household_reads_visible_rows_only(db):
         for r in rows
     )
     assert any(r["ts"].startswith("2026-03-03") for r in rows)
+
+
+def taipei_date_iso(days_offset: int) -> str:
+    target = datetime.now(ZoneInfo("Asia/Taipei")).date() + timedelta(days=days_offset)
+    return f"{target.isoformat()}T00:00:00+08:00"
+
+
+def scheduled_payload(email="a@example.test", **overrides):
+    return {
+        "note": "房租",
+        "amount": 18000,
+        "currency": "TWD",
+        "scheduled_for": taipei_date_iso(2),
+        "payer_email": email,
+        "scope": "personal",
+        "shares_json": {email: 18000},
+        "category_id": ROW["category_id"],
+        "kind": "one_time",
+        "recurrence_rule": None,
+        "recurrence_weekday": None,
+        "recurrence_month_day": None,
+        **overrides,
+    }
+
+
+async def create_scheduled(db, role, identifier, schedule=None, digest="d" * 64):
+    return await db(
+        role,
+        "POST",
+        "/rpc/create_semantic_scheduled_expense",
+        {
+            "p_request_id": identifier,
+            "p_input_hash": digest,
+            "p_schedule": schedule if schedule is not None else scheduled_payload(),
+        },
+    )
+
+
+async def test_scheduled_rpc_creates_replays_and_rejects_conflict(db):
+    identifier = str(uuid4())
+    first = await create_scheduled(db, "a", identifier)
+    assert first.is_success, first.text
+    body = first.json()
+    assert body["replayed"] is False
+    row = body["scheduledExpense"]
+    assert row["owner_email"] == "a@example.test"
+    assert row["status"] == "pending"
+    assert row["timezone"] == "Asia/Taipei"
+    assert row["created_expense_id"] is None
+
+    replay = await create_scheduled(db, "a", identifier)
+    assert replay.is_success, replay.text
+    assert replay.json() == {"scheduledExpense": row, "replayed": True}
+
+    conflict = await create_scheduled(db, "a", identifier, digest="e" * 64)
+    assert conflict.status_code == 409 and conflict.json()["code"] == "PT409"
+
+
+async def test_scheduled_rpc_auth_and_validation(db):
+    anon = await create_scheduled(db, "anon", str(uuid4()))
+    assert anon.status_code in (401, 403)
+
+    with_owner = await create_scheduled(
+        db, "a", str(uuid4()), scheduled_payload(owner_email="b@example.test")
+    )
+    assert with_owner.status_code == 422 and with_owner.json()["code"] == "PT422"
+
+    past = await create_scheduled(
+        db,
+        "a",
+        str(uuid4()),
+        scheduled_payload(scheduled_for=taipei_date_iso(-1)),
+    )
+    assert past.status_code == 422 and past.json()["code"] == "PT422"
+
+    recurring = await create_scheduled(
+        db,
+        "a",
+        str(uuid4()),
+        scheduled_payload(
+            scheduled_for=taipei_date_iso(0),
+            kind="recurring",
+            recurrence_rule="monthly",
+            recurrence_month_day=5,
+        ),
+    )
+    assert recurring.is_success, recurring.text
+    assert recurring.json()["scheduledExpense"]["recurrence_rule"] == "monthly"
+    assert recurring.json()["scheduledExpense"]["recurrence_month_day"] == 5

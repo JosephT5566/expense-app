@@ -22,6 +22,9 @@ vi.mock('$lib/data/semantic-entry.fetcher', () => ({
 vi.mock('$lib/data/expenses.fetcher', () => ({
 	forceRefetchMonthlyExpenses: vi.fn().mockResolvedValue(true)
 }));
+vi.mock('$lib/stores/scheduled-expenses.store', () => ({
+	loadPending: vi.fn().mockResolvedValue(undefined)
+}));
 import { getSemanticEntryStatus, sendFeedback } from '$lib/data/semantic-entry.fetcher';
 import {
 	saveConversation,

@@ -45,6 +45,7 @@ STEPS = NODES | {
     "system-one-routing",
     "system-one-model",
     "expense-history",
+    "create-scheduled-expense",
     "model",
     "tools",
     "final",
@@ -59,6 +60,7 @@ ENUMS = {
     "mode": {"on", "off", "shadow"},
     "result": {
         "created",
+        "scheduled_created",
         "drafts",
         "needs_input",
         "reply",
@@ -223,6 +225,29 @@ class Observation:
     span: Any = None
     outcome: str = "ok"
     usage: dict[str, int] | None = None
+    tool_metadata: dict[str, Any] | None = None
+
+    def set_tool_metadata(
+        self,
+        *,
+        outcome: str,
+        kind: str | None = None,
+        issues: list[dict[str, Any]] | None = None,
+    ) -> None:
+        if outcome not in ("created", "replayed", "validation_failed", "error"):
+            return
+        meta: dict[str, Any] = {"toolOutcome": outcome}
+        if kind in ("one_time", "recurring"):
+            meta["scheduleKind"] = kind
+        if issues:
+            meta["issues"] = [
+                {"field": str(i["field"]), "code": str(i["code"])}
+                for i in issues
+                if isinstance(i, dict)
+                and isinstance(i.get("field"), str)
+                and isinstance(i.get("code"), str)
+            ]
+        self.tool_metadata = meta
 
     def tokens(self, data: object) -> None:
         if not isinstance(data, dict):
@@ -286,6 +311,8 @@ def observe(
                 if model
                 else "retriever"
                 if kind == "retriever"
+                else "tool"
+                if kind == "tool"
                 else "span",
                 model=model,
             )
@@ -309,7 +336,11 @@ def observe(
                     item.span = root.start_observation(name=name, as_type="span")
         if item.span is not None:
             with suppress(Exception):
-                tags = mask_metadata(item.trace.tags) if item.trace else {}
+                tags: dict[str, Any] = (
+                    mask_metadata(item.trace.tags) if item.trace else {}
+                )
+                if item.tool_metadata:
+                    tags.update(item.tool_metadata)
                 if item.trace and item.trace.session:
                     # Langfuse 5.3 explicit (non-current) spans predate authentication.
                     # Set the OTel session attribute on each before it ends.

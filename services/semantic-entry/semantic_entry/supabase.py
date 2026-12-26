@@ -4,7 +4,13 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from .contracts import JSON, object_, parse_completed_result, parse_expense_row
+from .contracts import (
+    JSON,
+    object_,
+    parse_completed_result,
+    parse_expense_row,
+    parse_scheduled_expense_row,
+)
 from .errors import SemanticError
 
 
@@ -73,6 +79,8 @@ class SupabaseAdapter:
                         "conflict" if status == 409 else "rpc_rejected",
                         diagnostics=diagnostics,
                     )
+                if response.status_code == 404 and code == "PGRST202":
+                    raise SemanticError(502, "database_error", False)
                 raise SemanticError(
                     504 if uncertain else 502,
                     "persist_uncertain" if uncertain else "database_error",
@@ -167,9 +175,9 @@ class SupabaseAdapter:
             raise SemanticError(502, "database_invalid")
         if input_hash and data[0].get("input_hash") != input_hash:
             raise SemanticError(409, "conflict")
-        if (
-            isinstance(data[0].get("result"), dict)
-            and data[0]["result"].get("batch") is True
+        if isinstance(data[0].get("result"), dict) and (
+            data[0]["result"].get("batch") is True
+            or data[0]["result"].get("scheduled") is True
         ):
             raise SemanticError(409, "unsupported_version")
         try:
@@ -220,7 +228,9 @@ class SupabaseAdapter:
         )
         try:
             result = dict(object_(data))
-            if isinstance(result.get("expense"), dict) and "batch" in result["expense"]:
+            if isinstance(result.get("expense"), dict) and (
+                "batch" in result["expense"] or "scheduled" in result["expense"]
+            ):
                 raise SemanticError(409, "conflict")
             result["expense"] = database_expense(result.get("expense"))
             return parse_completed_result(result)
@@ -253,6 +263,15 @@ class SupabaseAdapter:
             raise SemanticError(409, "conflict")
         try:
             result = object_(data[0].get("result"))
+            if result.get("scheduled") is True:
+                if set(result) != {"scheduled", "scheduledExpense"}:
+                    raise ValueError("Invalid scheduled snapshot")
+                return {
+                    "scheduledExpense": parse_scheduled_expense_row(
+                        result["scheduledExpense"]
+                    ),
+                    "replayed": True,
+                }
             if result.get("batch") is True:
                 if set(result) != {"batch", "expenses"}:
                     raise ValueError("Invalid batch snapshot")
@@ -293,5 +312,30 @@ class SupabaseAdapter:
             if len(rows) != len(expenses):
                 raise ValueError("Batch length mismatch")
             return {"expenses": rows, "replayed": result["replayed"]}
+        except (ValueError, TypeError):
+            raise SemanticError(504, "persist_uncertain", True) from None
+
+    async def persist_scheduled_expense(
+        self, request_id: str, input_hash: str, schedule: JSON
+    ) -> JSON:
+        data = await self.call(
+            "POST",
+            "/rest/v1/rpc/create_semantic_scheduled_expense",
+            body={
+                "p_request_id": request_id,
+                "p_input_hash": input_hash,
+                "p_schedule": schedule,
+            },
+            uncertain=True,
+        )
+        try:
+            result = object_(data)
+            if (
+                set(result) != {"scheduledExpense", "replayed"}
+                or type(result["replayed"]) is not bool
+            ):
+                raise ValueError("Invalid scheduled response")
+            row = parse_scheduled_expense_row(result["scheduledExpense"])
+            return {"scheduledExpense": row, "replayed": result["replayed"]}
         except (ValueError, TypeError):
             raise SemanticError(504, "persist_uncertain", True) from None

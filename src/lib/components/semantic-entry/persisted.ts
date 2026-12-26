@@ -4,10 +4,12 @@ import {
 	parseResponseV3,
 	parseDraftV3,
 	parseExpenseRow,
+	parseScheduledExpenseRow,
 	type SemanticRequestV3,
 	type SemanticResponseV3,
 	type ClarificationTurn,
-	type ExpenseRow
+	type ExpenseRow,
+	type ScheduledExpenseRow
 } from '@jopie/semantic-entry-contract';
 import { toClientDraft, type DraftSession } from './drafts';
 export const FRESH_CONVERSATION_IDLE_MS = 600_000;
@@ -39,6 +41,7 @@ export type ConversationTurn = FeedbackState & {
 	imageCount?: number;
 	imagePaths?: string[];
 	expenses?: ExpenseRow[];
+	scheduledExpense?: ScheduledExpenseRow;
 	drafts?: boolean;
 	answer?: string;
 	options?: { id: string; label: string }[];
@@ -399,6 +402,33 @@ export function parseConversation(raw: unknown, now: number): PersistedConversat
 											'category_id'
 										])
 									)
+								)
+							}
+						: {}),
+					...('scheduledExpense' in t
+						? {
+								scheduledExpense: parseScheduledExpenseRow(
+									pick(t.scheduledExpense, [
+										'id',
+										'owner_email',
+										'payer_email',
+										'note',
+										'amount',
+										'currency',
+										'scheduled_for',
+										'timezone',
+										'scope',
+										'shares_json',
+										'category_id',
+										'kind',
+										'recurrence_rule',
+										'recurrence_weekday',
+										'recurrence_month_day',
+										'status',
+										'created_expense_id',
+										'created_at',
+										'updated_at'
+									])
 								)
 							}
 						: {}),

@@ -27,6 +27,7 @@ from .prompt import PROMPT_VERSION
 from .provider_stream import AnalysisCallback
 from .router import ROUTER_MODEL, ROUTER_PROMPT_VERSION, Mode, RouteResult
 from .same_split import history_applies, prepare_history
+from .scheduled_tool import ScheduledExpenseTool, fallback_scheduled_question
 from .tracing import (
     capture_categories,
     capture_request,
@@ -63,6 +64,9 @@ class Adapter(Protocol):
     async def consume_quota(self) -> bool: ...
     async def persist_expense(
         self, request_id: str, input_hash: str, expense: JSON
+    ) -> JSON: ...
+    async def persist_scheduled_expense(
+        self, request_id: str, input_hash: str, schedule: JSON
     ) -> JSON: ...
 
 
@@ -301,6 +305,10 @@ def _text_draft(item: JSON, context: JSON) -> JSON:
     return provenance(draft)
 
 
+def _has_method(obj: object, name: str) -> bool:
+    return hasattr(type(obj), name) or name in getattr(obj, "__dict__", {})
+
+
 async def invoke(
     request: JSON,
     token: str,
@@ -331,6 +339,8 @@ async def invoke(
         if references_history(request)
         else None
     )
+    scheduled_tool: ScheduledExpenseTool | None = None
+    scheduled_tool_offered = version3 and _has_method(deps.extract_entry, "with_tool")
     digest = input_hash(request)
     active_node = "authenticate"
     shadow: asyncio.Task[tuple[JSON, JSON]] | None = None
@@ -392,6 +402,27 @@ async def invoke(
     async def lookup(state: State) -> JSON:
         nonlocal active_node
         active_node = "lookup"
+        if version3 and _has_method(adapter, "lookup_completed_v3"):
+            saved = await adapter.lookup_completed_v3(request["requestId"], digest)
+            if saved is not None:
+                if "scheduledExpense" in saved:
+                    return {
+                        "result": {
+                            "status": "scheduled_created",
+                            "requestId": request["requestId"],
+                            **saved,
+                            "metadata": metadata(),
+                        }
+                    }
+                return {
+                    "result": {
+                        "status": "created",
+                        "requestId": request["requestId"],
+                        **saved,
+                        "metadata": metadata(),
+                    }
+                }
+            return {}
         saved = await adapter.lookup_completed(request["requestId"], digest)
         return (
             {
@@ -422,17 +453,41 @@ async def invoke(
         await on_analysis(text)
 
     async def extract(state: State) -> JSON:
-        nonlocal active_node
+        nonlocal active_node, scheduled_tool
         active_node = "extract"
         text = (
             conversation_payload(request) if request.get("history") else request["text"]
         )
-        if history_tool is not None and hasattr(deps.extract_entry, "with_tool"):
+        if scheduled_tool_offered:
+            with_tool = getattr(deps.extract_entry, "with_tool", None)
+            assert with_tool is not None
+
+            async def persist_schedule(schedule: JSON) -> JSON:
+                return await adapter.persist_scheduled_expense(
+                    request["requestId"], digest, schedule
+                )
+
+            async def notify_persisting() -> None:
+                if on_persisting is not None:
+                    await on_persisting(
+                        {"status": "persisting", "requestId": request["requestId"]}
+                    )
+
+            scheduled_tool = ScheduledExpenseTool(
+                state["context"], persist_schedule, on_persisting=notify_persisting
+            )
             return {
-                "extraction": await deps.extract_entry.with_tool(
-                    text, state["context"], history_tool
+                "extraction": await with_tool(
+                    text,
+                    state["context"],
+                    history_tool,
+                    scheduled_tool=scheduled_tool,
                 )
             }
+        if history_tool is not None and _has_method(deps.extract_entry, "with_tool"):
+            with_tool = getattr(deps.extract_entry, "with_tool", None)
+            assert with_tool is not None
+            return {"extraction": await with_tool(text, state["context"], history_tool)}
         if (
             history_tool is None
             and on_analysis is not None
@@ -449,8 +504,55 @@ async def invoke(
         }
 
     def validate_extraction(state: State) -> JSON:
+        extraction = state["extraction"]
+        if scheduled_tool is not None and scheduled_tool.written:
+            assert scheduled_tool.created is not None
+            return {
+                "validation": {"status": "scheduled_created"},
+                "result": {
+                    "status": "scheduled_created",
+                    "requestId": request["requestId"],
+                    **scheduled_tool.created,
+                    "metadata": metadata(extraction),
+                },
+            }
+        if scheduled_tool is not None and scheduled_tool.calls > 0:
+            tool_issues = scheduled_tool.issues or [
+                {"field": "extraction", "code": "invalid"}
+            ]
+            if len(request.get("history", [])) >= 3:
+                rejected = {"status": "rejected", "issues": tool_issues}
+                return {
+                    "validation": rejected,
+                    "result": {**rejected, "requestId": request["requestId"]},
+                }
+            model_reply = (
+                extraction.get("reply")
+                if extraction.get("intent") == "reply"
+                and isinstance(extraction.get("reply"), str)
+                and extraction["reply"].strip()
+                else None
+            )
+            question = (
+                model_reply.strip()[:300]
+                if model_reply
+                else fallback_scheduled_question(tool_issues)
+            )
+            return {
+                "validation": {
+                    "status": "scheduled_needs_input",
+                    "issues": tool_issues,
+                },
+                "result": {
+                    "status": "needs_input",
+                    "requestId": request["requestId"],
+                    "question": question,
+                    "issues": tool_issues,
+                    "options": [],
+                    "allowFreeText": True,
+                },
+            }
         try:
-            extraction = state["extraction"]
             if extraction.get("intent") == "reply":
                 if not version3:
                     rejected = {
@@ -688,6 +790,9 @@ async def invoke(
         if deps.router_mode == "shadow":
             shadow = asyncio.create_task(trial_route(state))
             return {}
+        if scheduled_tool_offered:
+            log("route", "llm", {"mode": deps.router_mode, "reason": "scheduled_tool"})
+            return {}
         candidate, details = await trial_route(state)
         log("route", "system_one" if candidate else "llm", details)
         return candidate
@@ -744,6 +849,11 @@ async def invoke(
             state["validation"]["status"] != "rejected"
             or not issues
             or state["extraction"].get("historyBlocked")
+            or (scheduled_tool is not None and scheduled_tool.calls > 0)
+            or (
+                scheduled_tool is not None
+                and state["extraction"].get("modelCalls", 0) >= 3
+            )
         ):
             return {}
         context = state["context"]
@@ -864,8 +974,14 @@ async def invoke(
             and state["result"]["status"]
             in (
                 "created",
+                "scheduled_created",
                 "drafts",
                 "needs_input",
+            )
+            and not (
+                scheduled_tool is not None
+                and scheduled_tool.calls > 0
+                and state["result"]["status"] == "needs_input"
             )
         ):
             return {"result": {**state["result"], "reply": reminder}}

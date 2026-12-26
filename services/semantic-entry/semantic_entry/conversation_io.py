@@ -164,6 +164,20 @@ def messages(
         data["expenses"] = [summary(row) for row in rows]
         data["replayed"] = result.get("replayed", False)
         lines.append(f"已建立 {len(rows)} 筆")
+    elif status == "scheduled_created":
+        row = result["scheduledExpense"]
+        item = summary(row)
+        item["kind"] = row.get("kind")
+        item["scheduled_for"] = row.get("scheduled_for")
+        if row.get("recurrence_rule") is not None:
+            item["recurrence_rule"] = row["recurrence_rule"]
+        if row.get("recurrence_weekday") is not None:
+            item["recurrence_weekday"] = row["recurrence_weekday"]
+        if row.get("recurrence_month_day") is not None:
+            item["recurrence_month_day"] = row["recurrence_month_day"]
+        data["scheduledExpense"] = item
+        data["replayed"] = result.get("replayed", False)
+        lines.append("已建立排程")
     elif status == "error":
         data["code"] = clean(result["error"]["code"])
         lines.append(data["code"])

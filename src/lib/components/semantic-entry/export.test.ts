@@ -239,6 +239,69 @@ it('links saved results to the corresponding analyze turn and strips clarificati
 		}
 	});
 });
+it('treats a scheduledExpense turn as ending an analyze turn so subsequent inputs become candidates', () => {
+	const out = buildConversationExport(
+		{
+			...record,
+			conversation: [
+				{ role: 'user', text: '10/25 訂金 3000' },
+				{
+					role: 'assistant',
+					text: '已建立排程',
+					scheduledExpense: {
+						id: 'sched-1',
+						owner_email: me,
+						payer_email: me,
+						note: '訂金',
+						amount: 3000,
+						currency: 'TWD',
+						scheduled_for: '2026-10-25T00:00:00+08:00',
+						timezone: 'Asia/Taipei',
+						scope: 'personal',
+						shares_json: { [me]: 3000 },
+						category_id: 'cat-1',
+						kind: 'one_time',
+						recurrence_rule: null,
+						recurrence_weekday: null,
+						recurrence_month_day: null,
+						status: 'pending',
+						created_expense_id: null,
+						created_at: 'date',
+						updated_at: 'date'
+					}
+				},
+				{ role: 'user', text: '午餐 150' },
+				{
+					role: 'assistant',
+					text: '完成',
+					expenses: [
+						{
+							id: 'exp-1',
+							payer_email: me,
+							shares_json: { [me]: 150 },
+							amount: 150,
+							note: '午餐',
+							currency: 'TWD',
+							scope: 'personal',
+							ts: 'date',
+							created_at: 'date',
+							updated_at: 'date',
+							meta: '',
+							is_settled: true
+						}
+					]
+				}
+			]
+		},
+		input
+	);
+	expect(out.candidates).toHaveLength(2);
+	expect(out.candidates[0].text).toBe('10/25 訂金 3000');
+	expect(out.candidates[1]).toMatchObject({
+		text: '午餐 150',
+		expected: { fields: { note: '午餐', amount: 150 } }
+	});
+});
 it('removes receipt paths even in nested notes and answers, retaining only image count', () => {
 	const path = 'private/receipt-one.jpg',
 		second = 'private/receipt-two.jpg';

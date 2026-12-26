@@ -23,10 +23,12 @@ async def run(request, deps, **kwargs):
 async def test_text_uses_v2_hash_and_replays_v2_snapshot():
     deps, adapter, _ = make_setup()
     request = {**REQUEST, "action": "analyze"}
-    adapter.lookup_completed.return_value = {"expense": ROW, "replayed": True}
+    adapter.lookup_completed_v3.return_value = {"expenses": [ROW], "replayed": True}
     r = await run(request, deps)
     assert r["expenses"] == [ROW] and r["replayed"]
-    adapter.lookup_completed.assert_awaited_once_with(REQUEST_ID, input_hash(REQUEST))
+    adapter.lookup_completed_v3.assert_awaited_once_with(
+        REQUEST_ID, input_hash(REQUEST)
+    )
     assert input_hash_v4(request) == input_hash(REQUEST)
     adapter.consume_quota.assert_not_awaited()
 

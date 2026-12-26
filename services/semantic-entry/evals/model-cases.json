@@ -1759,5 +1759,253 @@
 				["換算", "轉換", "換匯"]
 			]
 		}
+	},
+	{
+		"id": "scheduled-one-time-complete",
+		"suite": "model",
+		"group": "scheduled",
+		"text": "2026-10-25 要付訂金3000元，分類選其他，幫我建單次排程",
+		"context": {
+			"today": "2026-10-18",
+			"referenceDate": "2026-10-18",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{ "id": "a", "email": "a@example.test", "name": "小安" },
+				{ "id": "b", "email": "b@example.test", "name": "小美" },
+				{ "id": "c", "email": "c@example.test", "name": "小明" }
+			],
+			"categories": [
+				{ "id": "00000001-1111-4111-8111-111111111111", "name": "餐飲" },
+				{ "id": "00000002-1111-4111-8111-111111111111", "name": "交通" },
+				{ "id": "00000003-1111-4111-8111-111111111111", "name": "生活用品" },
+				{ "id": "00000004-1111-4111-8111-111111111111", "name": "其他" }
+			]
+		},
+		"expected": {
+			"status": "scheduled_created",
+			"fields": {
+				"kind": "one_time",
+				"amount": 3000,
+				"currency": "TWD",
+				"scope": "personal",
+				"category_id": "00000004-1111-4111-8111-111111111111",
+				"scheduled_for": "2026-10-25T00:00:00+08:00"
+			},
+			"noteContains": ["訂金"]
+		}
+	},
+	{
+		"id": "scheduled-one-time-missing-date",
+		"suite": "model",
+		"group": "scheduled",
+		"text": "之後要付訂金3000元，分類選其他，幫我設單次排程但日期還沒確定",
+		"context": {
+			"today": "2026-10-18",
+			"referenceDate": "2026-10-18",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{ "id": "a", "email": "a@example.test", "name": "小安" },
+				{ "id": "b", "email": "b@example.test", "name": "小美" },
+				{ "id": "c", "email": "c@example.test", "name": "小明" }
+			],
+			"categories": [
+				{ "id": "00000001-1111-4111-8111-111111111111", "name": "餐飲" },
+				{ "id": "00000002-1111-4111-8111-111111111111", "name": "交通" },
+				{ "id": "00000003-1111-4111-8111-111111111111", "name": "生活用品" },
+				{ "id": "00000004-1111-4111-8111-111111111111", "name": "其他" }
+			]
+		},
+		"expected": {
+			"status": "needs_input",
+			"issues": [{ "field": "date", "code": "missing" }]
+		}
+	},
+	{
+		"id": "scheduled-recurring-daily",
+		"suite": "model",
+		"group": "scheduled",
+		"text": "每天午餐150元，幫我設成週期排程",
+		"context": {
+			"today": "2026-10-18",
+			"referenceDate": "2026-10-18",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{ "id": "a", "email": "a@example.test", "name": "小安" },
+				{ "id": "b", "email": "b@example.test", "name": "小美" },
+				{ "id": "c", "email": "c@example.test", "name": "小明" }
+			],
+			"categories": [
+				{ "id": "00000001-1111-4111-8111-111111111111", "name": "餐飲" },
+				{ "id": "00000002-1111-4111-8111-111111111111", "name": "交通" },
+				{ "id": "00000003-1111-4111-8111-111111111111", "name": "生活用品" },
+				{ "id": "00000004-1111-4111-8111-111111111111", "name": "其他" }
+			]
+		},
+		"expected": {
+			"status": "scheduled_created",
+			"fields": {
+				"kind": "recurring",
+				"recurrence_rule": "daily",
+				"amount": 150,
+				"currency": "TWD",
+				"scope": "personal",
+				"category_id": "00000001-1111-4111-8111-111111111111",
+				"scheduled_for": "2026-10-18T00:00:00+08:00"
+			},
+			"noteContains": ["午餐"]
+		}
+	},
+	{
+		"id": "scheduled-recurring-weekly",
+		"suite": "model",
+		"group": "scheduled",
+		"text": "每週三搭公車60元，幫我建立定期排程",
+		"context": {
+			"today": "2026-10-18",
+			"referenceDate": "2026-10-18",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{ "id": "a", "email": "a@example.test", "name": "小安" },
+				{ "id": "b", "email": "b@example.test", "name": "小美" },
+				{ "id": "c", "email": "c@example.test", "name": "小明" }
+			],
+			"categories": [
+				{ "id": "00000001-1111-4111-8111-111111111111", "name": "餐飲" },
+				{ "id": "00000002-1111-4111-8111-111111111111", "name": "交通" },
+				{ "id": "00000003-1111-4111-8111-111111111111", "name": "生活用品" },
+				{ "id": "00000004-1111-4111-8111-111111111111", "name": "其他" }
+			]
+		},
+		"expected": {
+			"status": "scheduled_created",
+			"fields": {
+				"kind": "recurring",
+				"recurrence_rule": "weekly",
+				"recurrence_weekday": 3,
+				"amount": 60,
+				"currency": "TWD",
+				"scope": "personal",
+				"category_id": "00000002-1111-4111-8111-111111111111",
+				"scheduled_for": "2026-10-21T00:00:00+08:00"
+			},
+			"noteContains": ["公車"]
+		}
+	},
+	{
+		"id": "scheduled-recurring-monthly",
+		"suite": "model",
+		"group": "scheduled",
+		"text": "每個月5號房租18000元，分類選其他，建立定期排程",
+		"context": {
+			"today": "2026-10-18",
+			"referenceDate": "2026-10-18",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{ "id": "a", "email": "a@example.test", "name": "小安" },
+				{ "id": "b", "email": "b@example.test", "name": "小美" },
+				{ "id": "c", "email": "c@example.test", "name": "小明" }
+			],
+			"categories": [
+				{ "id": "00000001-1111-4111-8111-111111111111", "name": "餐飲" },
+				{ "id": "00000002-1111-4111-8111-111111111111", "name": "交通" },
+				{ "id": "00000003-1111-4111-8111-111111111111", "name": "生活用品" },
+				{ "id": "00000004-1111-4111-8111-111111111111", "name": "其他" }
+			]
+		},
+		"expected": {
+			"status": "scheduled_created",
+			"fields": {
+				"kind": "recurring",
+				"recurrence_rule": "monthly",
+				"recurrence_month_day": 5,
+				"amount": 18000,
+				"currency": "TWD",
+				"scope": "personal",
+				"category_id": "00000004-1111-4111-8111-111111111111",
+				"scheduled_for": "2026-11-05T00:00:00+08:00"
+			},
+			"noteContains": ["房租"]
+		}
+	},
+	{
+		"id": "scheduled-recurring-missing-rule",
+		"suite": "model",
+		"group": "scheduled",
+		"text": "幫我設一個定期排程，房租18000元，分類選其他",
+		"context": {
+			"today": "2026-10-18",
+			"referenceDate": "2026-10-18",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{ "id": "a", "email": "a@example.test", "name": "小安" },
+				{ "id": "b", "email": "b@example.test", "name": "小美" },
+				{ "id": "c", "email": "c@example.test", "name": "小明" }
+			],
+			"categories": [
+				{ "id": "00000001-1111-4111-8111-111111111111", "name": "餐飲" },
+				{ "id": "00000002-1111-4111-8111-111111111111", "name": "交通" },
+				{ "id": "00000003-1111-4111-8111-111111111111", "name": "生活用品" },
+				{ "id": "00000004-1111-4111-8111-111111111111", "name": "其他" }
+			]
+		},
+		"expected": {
+			"status": "needs_input",
+			"issues": [{ "field": "recurrenceRule", "code": "missing" }]
+		}
+	},
+	{
+		"id": "scheduled-one-time-today-not-future",
+		"suite": "model",
+		"group": "scheduled",
+		"text": "幫我建立2026-10-18的單次排程，訂金3000元，分類選其他",
+		"context": {
+			"today": "2026-10-18",
+			"referenceDate": "2026-10-18",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{ "id": "a", "email": "a@example.test", "name": "小安" },
+				{ "id": "b", "email": "b@example.test", "name": "小美" },
+				{ "id": "c", "email": "c@example.test", "name": "小明" }
+			],
+			"categories": [
+				{ "id": "00000001-1111-4111-8111-111111111111", "name": "餐飲" },
+				{ "id": "00000002-1111-4111-8111-111111111111", "name": "交通" },
+				{ "id": "00000003-1111-4111-8111-111111111111", "name": "生活用品" },
+				{ "id": "00000004-1111-4111-8111-111111111111", "name": "其他" }
+			]
+		},
+		"expected": {
+			"status": "needs_input",
+			"issues": [{ "field": "date", "code": "not_future" }]
+		}
+	},
+	{
+		"id": "feature-scheduled-reply",
+		"suite": "model",
+		"group": "guidance",
+		"text": "可以幫我建立每月固定的排程支出嗎？",
+		"context": {
+			"today": "2026-10-18",
+			"referenceDate": "2026-10-18",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{ "id": "a", "email": "a@example.test", "name": "小安" },
+				{ "id": "b", "email": "b@example.test", "name": "小美" },
+				{ "id": "c", "email": "c@example.test", "name": "小明" }
+			],
+			"categories": [
+				{ "id": "00000001-1111-4111-8111-111111111111", "name": "餐飲" },
+				{ "id": "00000002-1111-4111-8111-111111111111", "name": "交通" },
+				{ "id": "00000003-1111-4111-8111-111111111111", "name": "生活用品" },
+				{ "id": "00000004-1111-4111-8111-111111111111", "name": "其他" }
+			]
+		},
+		"expected": {
+			"status": "reply",
+			"replyContainsAnyPerGroup": [
+				["可以", "支援"],
+				["排程", "週期", "單次"]
+			]
+		}
 	}
 ]

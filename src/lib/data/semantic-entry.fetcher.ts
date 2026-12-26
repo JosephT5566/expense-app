@@ -22,6 +22,7 @@ import {
 	type UploadTarget,
 	type DraftFieldName,
 	type ExpenseRow,
+	type ScheduledExpenseRow,
 	type SemanticRequestV3,
 	type SemanticResponseV3
 } from '@jopie/semantic-entry-contract';
@@ -230,7 +231,11 @@ async function call(
 							writing = true;
 							onPersisting?.();
 						} else {
-							if (writing && event.result.status !== 'created') {
+							if (
+								writing &&
+								event.result.status !== 'created' &&
+								event.result.status !== 'scheduled_created'
+							) {
 								throw new SemanticEntryError('invalid_response', writing, writing);
 							}
 							terminalResult = event.result;
@@ -312,19 +317,26 @@ export async function submitSemanticEntry(
 		throw new SemanticEntryError('invalid_response', persisting, persisting);
 	}
 }
+export type CompletedStatusResult =
+	| { expenses: ExpenseRow[]; replayed: true }
+	| { scheduledExpense: ScheduledExpenseRow; replayed: true };
+
 export async function getSemanticEntryStatus(
 	requestId: string,
 	signal?: AbortSignal,
 	trace?: TraceContext
-): Promise<{ expenses: ExpenseRow[]; replayed: true } | null> {
+): Promise<CompletedStatusResult | null> {
 	const result = await call(`/${encodeURIComponent(requestId)}`, 'GET', undefined, signal, trace);
 	try {
 		const response = parseStatusResponseV3(result);
 		if (response.requestId !== requestId) {
 			throw new Error('Request mismatch');
 		}
-		return response.status === 'not_found'
-			? null
+		if (response.status === 'not_found') {
+			return null;
+		}
+		return 'scheduledExpense' in response
+			? { scheduledExpense: response.scheduledExpense, replayed: true }
 			: { expenses: response.expenses, replayed: true };
 	} catch {
 		throw new SemanticEntryError('invalid_response', true);

@@ -220,10 +220,10 @@ async def test_v3_stream_schema_correction(setup):
         deps.stream_entry = deps.extract_entry.stream
         response = await client_response(
             deps,
-            json={**REQUEST, "action": "analyze"},
+            json=REQUEST,
             headers={
                 "Authorization": "Bearer t",
-                "Accept": "text/event-stream; semantic-version=3",
+                "Accept": "text/event-stream; semantic-version=2",
             },
         )
     assert len(bodies) == 2
@@ -546,10 +546,10 @@ async def test_stream_markers_do_not_leak(setup, case, gateway):
         deps.stream_entry = deps.extract_entry.stream
         response = await client_response(
             deps,
-            json={**REQUEST, "action": "analyze"},
+            json=REQUEST,
             headers={
                 "Authorization": "Bearer t",
-                "Accept": "text/event-stream; semantic-version=3",
+                "Accept": "text/event-stream; semantic-version=2",
             },
         )
     expected_status = "created" if case == "success" else "rejected"

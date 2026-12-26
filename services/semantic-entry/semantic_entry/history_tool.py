@@ -15,6 +15,11 @@ from langgraph.prebuilt import ToolNode
 from langsmith import tracing_context
 
 from .contracts import JSON, safe_integer, timestamp
+from .scheduled_tool import (
+    SCHEDULED_TOOL_NAME,
+    SCHEDULED_TOOL_SCHEMA,
+    ScheduledExpenseTool,
+)
 from .tracing import observe
 
 TOOL_NAME = "find_recent_household_splits"
@@ -128,48 +133,51 @@ class LoopState(TypedDict, total=False):
     exchange: list[JSON]
     result: JSON | None
     route: str
+    model_calls: int
+    tool_calls: int
+    history_used: bool
+    scheduled_used: bool
+    last_tool: str
 
 
 async def bounded_tool_loop(
-    call: Callable[[bool, list[JSON]], Awaitable[JSON]],
+    call: Callable[..., Awaitable[JSON]],
     parse: Callable[[JSON], JSON],
-    tool: HistoryTool,
+    tool: HistoryTool | None = None,
+    scheduled_tool: ScheduledExpenseTool | None = None,
 ) -> JSON | None:
-    """One tool-capable call, at most one ToolNode execution, schema-only final call."""
+    """Strictly bounded ToolNode loop: max 3 model calls, max 2 tool executions.
 
-    async def model(state: LoopState) -> JSON:
-        candidate = await call(False, [])
-        parts = candidate.get("content", {}).get("parts", [])
-        calls = [p for p in parts if "functionCall" in p]
-        if calls:
-            if (
-                len(calls) != 1
-                or calls[0]["functionCall"].get("name") != TOOL_NAME
-                or calls[0]["functionCall"].get("args") != {}
-            ):
-                return {"route": "done", "result": None}
-            # Preserve Gemini's thought signature on the validated function part.
-            part = {
-                k: v
-                for k, v in calls[0].items()
-                if k in ("functionCall", "thoughtSignature")
-            }
-            return {
-                "route": "tools",
-                "exchange": [{"role": "model", "parts": [part]}],
-                "messages": [
-                    AIMessage(
-                        content="",
-                        tool_calls=[{"id": "history-1", "name": TOOL_NAME, "args": {}}],
-                    )
-                ],
-            }
-        try:
-            return {"route": "done", "result": parse(candidate)}
-        except (ValueError, TypeError, KeyError):
-            return {"route": "final", "exchange": []}
+    Allowed sequences:
+      - JSON directly
+      - history -> JSON
+      - history -> create_scheduled_expense -> JSON
+      - create_scheduled_expense -> JSON
+    No tool calls are permitted after create_scheduled_expense.
+    """
+    if tool is None and scheduled_tool is None:
+        raise ValueError("At least one tool is required")
 
-    async def final(state: LoopState) -> JSON:
+    def allowed_declarations(state: LoopState) -> list[JSON]:
+        decls: list[JSON] = []
+        if (
+            tool is not None
+            and not state.get("history_used")
+            and not state.get("scheduled_used")
+        ):
+            decls.append(TOOL_SCHEMA)
+        if scheduled_tool is not None and not state.get("scheduled_used"):
+            decls.append(SCHEDULED_TOOL_SCHEMA)
+        return decls
+
+    async def invoke_call(
+        final: bool, exchange: list[JSON], declarations: list[JSON] | None = None
+    ) -> JSON:
+        if scheduled_tool is None:
+            return await call(final, exchange)
+        return await call(final, exchange, declarations or [])
+
+    def append_tool_response(state: LoopState) -> list[JSON]:
         exchange = list(state.get("exchange", []))
         if state.get("messages") and isinstance(state["messages"][-1], ToolMessage):
             content = state["messages"][-1].content
@@ -180,26 +188,123 @@ async def bounded_tool_loop(
                     "parts": [
                         {
                             "functionResponse": {
-                                "name": TOOL_NAME,
+                                "name": state.get("last_tool", TOOL_NAME),
                                 "response": json.loads(content),
                             }
                         }
                     ],
                 }
             )
-        candidate = await call(True, exchange)
+        return exchange
+
+    async def model(state: LoopState) -> JSON:
+        model_calls = state.get("model_calls", 0)
+        tool_calls = state.get("tool_calls", 0)
+        history_used = state.get("history_used", False)
+        scheduled_used = state.get("scheduled_used", False)
+        exchange = append_tool_response(state)
+        declarations = allowed_declarations(state)
+        if not declarations or model_calls >= 2:
+            return {"route": "final", "exchange": exchange, "messages": []}
+        candidate = await invoke_call(False, exchange, declarations)
+        model_calls += 1
+        parts = candidate.get("content", {}).get("parts", [])
+        calls = [p for p in parts if "functionCall" in p]
+        if calls:
+            if len(calls) != 1 or tool_calls >= 2:
+                return {"route": "done", "result": None, "model_calls": model_calls}
+            fc = calls[0]["functionCall"]
+            name = fc.get("name")
+            args = fc.get("args")
+            if not isinstance(args, dict):
+                return {"route": "done", "result": None, "model_calls": model_calls}
+            if name == TOOL_NAME:
+                if tool is None or history_used or scheduled_used or args != {}:
+                    return {"route": "done", "result": None, "model_calls": model_calls}
+                history_used = True
+            elif name == SCHEDULED_TOOL_NAME:
+                if scheduled_tool is None or scheduled_used:
+                    return {"route": "done", "result": None, "model_calls": model_calls}
+                scheduled_used = True
+            else:
+                return {"route": "done", "result": None, "model_calls": model_calls}
+            # Preserve Gemini's thought signature on the validated function part.
+            part = {
+                k: v
+                for k, v in calls[0].items()
+                if k in ("functionCall", "thoughtSignature")
+            }
+            tool_calls += 1
+            return {
+                "route": "tools",
+                "exchange": [*exchange, {"role": "model", "parts": [part]}],
+                "messages": [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": f"{name}-{tool_calls}",
+                                "name": name,
+                                "args": (
+                                    {"payload": args}
+                                    if name == SCHEDULED_TOOL_NAME
+                                    else args
+                                ),
+                            }
+                        ],
+                    )
+                ],
+                "model_calls": model_calls,
+                "tool_calls": tool_calls,
+                "history_used": history_used,
+                "scheduled_used": scheduled_used,
+                "last_tool": name,
+            }
+        try:
+            return {
+                "route": "done",
+                "result": parse(candidate),
+                "model_calls": model_calls,
+            }
+        except (ValueError, TypeError, KeyError):
+            return {
+                "route": "final",
+                "exchange": exchange,
+                "messages": [],
+                "model_calls": model_calls,
+            }
+
+    async def final(state: LoopState) -> JSON:
+        exchange = append_tool_response(state)
+        candidate = await invoke_call(True, exchange, [])
         if any(
             "functionCall" in p for p in candidate.get("content", {}).get("parts", [])
         ):
             return {"result": None}
         return {"result": parse(candidate)}
 
-    registered = StructuredTool.from_function(
-        coroutine=tool.execute,
-        name=TOOL_NAME,
-        description=TOOL_SCHEMA["description"],
-    )
-    tool_node = ToolNode([registered], handle_tool_errors=False)
+    registered_tools: list[StructuredTool] = []
+    if tool is not None:
+        registered_tools.append(
+            StructuredTool.from_function(
+                coroutine=tool.execute,
+                name=TOOL_NAME,
+                description=TOOL_SCHEMA["description"],
+            )
+        )
+    if scheduled_tool is not None:
+
+        async def _run_scheduled(payload: dict[str, Any]) -> JSON:
+            return await scheduled_tool.execute(**payload)
+
+        registered_tools.append(
+            StructuredTool.from_function(
+                coroutine=_run_scheduled,
+                name=SCHEDULED_TOOL_NAME,
+                description=SCHEDULED_TOOL_SCHEMA["description"],
+            )
+        )
+    tool_node = ToolNode(registered_tools, handle_tool_errors=False)
 
     async def tools(state: LoopState, config: RunnableConfig) -> JSON:
         with observe("tools"):
@@ -213,6 +318,17 @@ async def bounded_tool_loop(
         with observe("final"):
             return await final(state)
 
+    def after_tools(state: LoopState) -> str:
+        # After create_scheduled_expense, always proceed directly to schema-only final.
+        # After history, allow one more model call only if scheduled_tool is available.
+        if (
+            scheduled_tool is not None
+            and not state.get("scheduled_used")
+            and state.get("model_calls", 0) < 2
+        ):
+            return "model"
+        return "final"
+
     graph = StateGraph(LoopState)
     graph.add_node("model", traced_model)
     graph.add_node("tools", tools)
@@ -221,7 +337,9 @@ async def bounded_tool_loop(
     graph.add_conditional_edges(
         "model", lambda s: s["route"], {"tools": "tools", "final": "final", "done": END}
     )
-    graph.add_edge("tools", "final")
+    graph.add_conditional_edges(
+        "tools", after_tools, {"model": "model", "final": "final"}
+    )
     graph.add_edge("final", END)
     with tracing_context(enabled=False):
         result = await graph.compile().ainvoke({}, config={"callbacks": []})

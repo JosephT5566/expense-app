@@ -49,6 +49,7 @@ RATIO_METRICS = (
     ("rejectionCorrect", "Rejection Correct"),
     ("invalidPayloadBlocked", "Invalid Payload Blocked"),
     ("replyCorrect", "Reply Correct"),
+    ("scheduledCorrect", "Scheduled Correct"),
 )
 
 LATENCY_METRICS = (
@@ -266,6 +267,9 @@ def extract_metrics(summary: JSON, estimated_cost_usd: float | None = None) -> J
         "replyCorrect": summary["replyCorrect"]["value"]
         if "replyCorrect" in summary
         else None,
+        "scheduledCorrect": summary["scheduledCorrect"]["value"]
+        if "scheduledCorrect" in summary
+        else None,
         "observations": summary["observations"],
         "qualityObservations": summary["qualityObservations"],
         "failures": summary["failures"],
@@ -299,6 +303,7 @@ def _summary_to_evaluations(
         "rejectionCorrect": summary["rejectionCorrect"],
         "invalidPayloadBlocked": summary["invalidPayloadBlocked"],
         "replyCorrect": summary.get("replyCorrect"),
+        "scheduledCorrect": summary.get("scheduledCorrect"),
     }
     for key, _label in RATIO_METRICS:
         value = metrics[key]
@@ -723,7 +728,7 @@ def run_langfuse_experiment(
     """Sync dataset, run bounded live evaluation, record Langfuse Experiment, compare baseline."""
     if ref_type not in ("master", "pr"):
         raise ValueError("ref_type must be 'master' or 'pr'")
-    validate_options("live", runs, max_calls, len(cases))
+    validate_options("live", runs, max_calls, len(cases), cases=cases)
     effective_pricing = pricing or {
         "inputUsdPerMillion": None,
         "outputUsdPerMillion": None,
@@ -748,7 +753,7 @@ def run_langfuse_experiment(
             f"No active dataset items matched repo cases in dataset '{dataset_name}'"
         )
 
-    validate_options("live", runs, max_calls, len(active_cases))
+    validate_options("live", runs, max_calls, len(active_cases), cases=active_cases)
 
     async def _execute_live() -> JSON:
         if provider is not None:
@@ -995,6 +1000,12 @@ def format_pr_comment(report: JSON) -> str:
     )
 
     for key, label in RATIO_METRICS:
+        if (
+            key == "scheduledCorrect"
+            and metrics.get(key) is None
+            and baseline_metrics.get(key) is None
+        ):
+            continue
         lines.append(
             f"| {label} | {_fmt_ratio(metrics.get(key))} | "
             f"{_fmt_ratio(baseline_metrics.get(key)) if baseline else '—'} | "
@@ -1237,7 +1248,7 @@ def main(
                 or DEFAULT_DATASET_NAME
             )
             case_path, cases, case_hash = load_model_cases()
-            validate_options("live", args.runs, args.max_calls, len(cases))
+            validate_options("live", args.runs, args.max_calls, len(cases), cases=cases)
             pricing = parse_pricing_from_env(effective_env)
             if client is None or provider is None:
                 require_env_config(effective_env, require_gemini=(provider is None))

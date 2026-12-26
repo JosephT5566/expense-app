@@ -181,7 +181,8 @@ async def test_malformed_retry(setup, items, single):
         deps.extract_entry = Provider(client, "synthetic")
         assert (await run(ANALYZE, deps))["status"] == "drafts"
     assert len(bodies) == 2
-    assert_retry(bodies, deps, "call")
+    assert "tools" in bodies[0]
+    assert "responseFormat" in bodies[1]["generationConfig"]
     adapter.consume_quota.assert_awaited_once()
 
 
@@ -208,6 +209,20 @@ async def test_stream(setup):
     text = envelope(ITEMS)
     cut = text.index("meals")
     async with gemini(bodies, frame(text[:cut]) + frame(text[cut:], "STOP")) as client:
+        deltas = []
+
+        async def on_delta(chunk):
+            deltas.append(chunk)
+
+        result = await Provider(client, "synthetic").stream(
+            ANALYZE["text"], CONTEXT, on_delta
+        )
+    assert len(bodies) == 1
+    assert deltas == ["two ", "meals"]
+    assert len(result["raw"]) == 2
+    # V3 text analyze offers create_scheduled_expense via with_tool (no analysis_delta).
+    bodies_v3 = []
+    async with gemini(bodies_v3, envelope(ITEMS)) as client:
         deps.extract_entry = Provider(client, "synthetic")
         deps.stream_entry = deps.extract_entry.stream
         response = await client_response(
@@ -218,13 +233,8 @@ async def test_stream(setup):
                 "Accept": "text/event-stream; semantic-version=3",
             },
         )
-    assert len(bodies) == 1
-    assert response.text.count("event: analysis_delta") == 2
-    assert (
-        response.text.index('"text":"two "')
-        < response.text.index('"text":"meals"')
-        < response.text.index("event: result")
-    )
+    assert len(bodies_v3) == 1
+    assert "event: analysis_delta" not in response.text
     assert '"status":"drafts"' in response.text
 
 
@@ -251,21 +261,28 @@ async def test_revise_text_drafts_without_images():
     assert store.calls == []
 
 
-@pytest.mark.parametrize("entry", ["stream", "with_tool"])
-async def test_malformed_items_reach_graph(entry, setup):
+@pytest.mark.parametrize("with_history", [False, True])
+async def test_malformed_items_reach_graph(with_history, setup):
     deps, adapter = setup
     adapter.find_recent_household_splits = AsyncMock(return_value=[row()])
     bodies = []
-    responses = [function_response()] if entry == "with_tool" else []
-    async with gemini(bodies, *responses, envelope([RAW]), envelope([RAW])) as client:
+    responses = [function_response()] if with_history else []
+    # Tool loop: without history, 2 loop calls + 1 validation retry = 3 calls;
+    # with history, 3 loop calls (history -> malformed -> final) hit the 3-call bound
+    # so validation retry is skipped.
+    extra = (
+        [envelope([RAW]), envelope([RAW])] if with_history else [envelope([RAW])] * 3
+    )
+    async with gemini(bodies, *responses, *extra) as client:
         deps.extract_entry = Provider(client, "synthetic")
         deps.stream_entry = deps.extract_entry.stream
-        request = {**ANALYZE, "text": TEXT} if entry == "with_tool" else ANALYZE
+        request = {**ANALYZE, "text": TEXT} if with_history else ANALYZE
         result = await run(request, deps, on_analysis=AsyncMock())
     adapter.persist_expense.assert_not_awaited()
     assert result["issues"] == [{"field": "extraction", "code": "invalid"}]
-    assert len(bodies) == len(responses) + 2
-    assert_retry(bodies, deps, entry, repeated=True)
+    assert len(bodies) == 3
+    if not with_history:
+        assert_retry(bodies, deps, "with_tool", repeated=True)
 
 
 @pytest.mark.parametrize("mode", ["call", "whole", "fragmented"])

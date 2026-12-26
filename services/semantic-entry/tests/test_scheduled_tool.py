@@ -1,0 +1,1077 @@
+"""Comprehensive mocked tests for scheduled expense tool, loop, adapter, and tracing."""
+
+from __future__ import annotations
+
+import json
+from copy import deepcopy
+from unittest.mock import AsyncMock, Mock
+
+import httpx
+import pytest
+from conftest import CONTEXT, RAW, REQUEST, REQUEST_ID, ROW
+
+from semantic_entry.capabilities import CAPABILITIES, CAPABILITIES_VERSION
+from semantic_entry.conversation_io import messages as io_messages
+from semantic_entry.draft_provider import DraftProvider
+from semantic_entry.errors import SemanticError
+from semantic_entry.graph import Dependencies
+from semantic_entry.graph_v3 import invoke_v3
+from semantic_entry.history_tool import (
+    TOOL_NAME,
+    HistoryTool,
+    bounded_tool_loop,
+)
+from semantic_entry.prompt import (
+    PROMPT_VERSION,
+    receipt_system_prompt,
+    system_prompt,
+)
+from semantic_entry.provider import Provider
+from semantic_entry.scheduled_tool import (
+    SCHEDULED_TOOL_NAME,
+    SCHEDULED_TOOL_SCHEMA,
+    ScheduledExpenseTool,
+    compute_scheduled_date,
+    fallback_scheduled_question,
+    validate_scheduled_args,
+)
+from semantic_entry.server import create_app
+from semantic_entry.supabase import SupabaseAdapter
+from semantic_entry.tracing import ENUMS, STEPS, observe, record_result
+
+SCHED_ROW = {
+    "id": "22222222-2222-4222-8222-222222222222",
+    "owner_email": "a@example.test",
+    "payer_email": "a@example.test",
+    "note": "訂金",
+    "amount": 3000,
+    "currency": "TWD",
+    "scheduled_for": "2026-10-25T00:00:00+08:00",
+    "timezone": "Asia/Taipei",
+    "scope": "personal",
+    "shares_json": {"a@example.test": 3000},
+    "category_id": CONTEXT["categories"][0]["id"],
+    "kind": "one_time",
+    "recurrence_rule": None,
+    "recurrence_weekday": None,
+    "recurrence_month_day": None,
+    "status": "pending",
+    "created_expense_id": None,
+    "created_at": ROW["created_at"],
+    "updated_at": ROW["updated_at"],
+}
+
+VALID_ONE_TIME_ARGS = {
+    "kind": "one_time",
+    "note": "訂金",
+    "amount": 3000,
+    "currency": "TWD",
+    "date": "2026-10-25",
+    "recurrenceRule": None,
+    "recurrenceWeekday": None,
+    "recurrenceMonthDay": None,
+    "payerId": None,
+    "scope": "personal",
+    "splitMemberIds": None,
+    "categoryId": CONTEXT["categories"][0]["id"],
+    "shares": None,
+    "splitRatio": None,
+    "splitDifference": None,
+    "amountBasis": None,
+    "unitAmount": None,
+    "participantCount": None,
+}
+
+VALID_RECURRING_ARGS = {
+    **VALID_ONE_TIME_ARGS,
+    "kind": "recurring",
+    "note": "房租",
+    "amount": 18000,
+    "date": None,
+    "recurrenceRule": "monthly",
+    "recurrenceMonthDay": 5,
+}
+
+
+def gemini_response(parts: list[dict], *, prompt_tokens: int = 10, out_tokens: int = 5):
+    return {
+        "candidates": [
+            {"content": {"role": "model", "parts": parts}, "finishReason": "STOP"}
+        ],
+        "usageMetadata": {
+            "promptTokenCount": prompt_tokens,
+            "candidatesTokenCount": out_tokens,
+            "thoughtsTokenCount": 0,
+        },
+    }
+
+
+def json_part(payload: dict) -> dict:
+    return {"text": json.dumps(payload, ensure_ascii=False)}
+
+
+def fc_part(name: str, args: dict, thought_sig: str | None = None) -> dict:
+    part: dict = {"functionCall": {"name": name, "args": args}}
+    if thought_sig is not None:
+        part["thoughtSignature"] = thought_sig
+    return part
+
+
+def make_client(bodies: list[dict], responses: list[dict]) -> httpx.AsyncClient:
+    queue = list(responses)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content.decode()))
+        if not queue:
+            raise AssertionError("Unexpected extra model call")
+        return httpx.Response(200, json=queue.pop(0))
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+def make_adapter(
+    *,
+    scheduled_row: dict | None = None,
+    replayed: bool = False,
+    history_rows: list[dict] | None = None,
+):
+    adapter = AsyncMock()
+    adapter.authenticate.return_value = {"id": "user-a", "email": "a@example.test"}
+    adapter.load_context.return_value = deepcopy(CONTEXT)
+    adapter.lookup_completed.return_value = None
+    adapter.lookup_completed_v3.return_value = None
+    adapter.consume_quota.return_value = True
+    adapter.find_recent_household_splits.return_value = history_rows or []
+    adapter.persist_expense.return_value = {"expense": ROW, "replayed": False}
+    adapter.persist_scheduled_expense.return_value = {
+        "scheduledExpense": scheduled_row or deepcopy(SCHED_ROW),
+        "replayed": replayed,
+    }
+    return adapter
+
+
+# --- 1. Date calculation table tests matching /scheduled getScheduledISO ---
+
+
+@pytest.mark.parametrize(
+    "kind,today,date_str,rule,weekday,month_day,expected",
+    [
+        # one_time: strictly future
+        ("one_time", "2026-10-18", "2026-10-19", None, None, None, "2026-10-19"),
+        ("one_time", "2026-12-31", "2027-01-01", None, None, None, "2027-01-01"),
+        # recurring daily: base = today unless explicit future start date
+        ("recurring", "2026-10-18", None, "daily", None, None, "2026-10-18"),
+        ("recurring", "2026-10-18", "2026-10-20", "daily", None, None, "2026-10-20"),
+        # recurring weekly: 2026-10-18 is Sunday (JS weekday 0)
+        ("recurring", "2026-10-18", None, "weekly", 0, None, "2026-10-18"),
+        ("recurring", "2026-10-18", None, "weekly", 1, None, "2026-10-19"),
+        ("recurring", "2026-10-18", None, "weekly", 6, None, "2026-10-24"),
+        # 2026-10-21 is Wednesday (JS weekday 3); asking for Monday (1) -> next Monday 10-26
+        ("recurring", "2026-10-21", None, "weekly", 1, None, "2026-10-26"),
+        ("recurring", "2026-10-21", None, "weekly", 3, None, "2026-10-21"),
+        ("recurring", "2026-10-18", "2026-10-22", "weekly", 0, None, "2026-10-25"),
+        # recurring monthly: same month, next month, month-end clamping, year rollover, leap year
+        ("recurring", "2026-10-18", None, "monthly", None, 18, "2026-10-18"),
+        ("recurring", "2026-10-18", None, "monthly", None, 25, "2026-10-25"),
+        ("recurring", "2026-10-18", None, "monthly", None, 5, "2026-11-05"),
+        ("recurring", "2026-12-26", None, "monthly", None, 5, "2027-01-05"),
+        ("recurring", "2026-01-31", None, "monthly", None, 31, "2026-01-31"),
+        ("recurring", "2026-02-01", None, "monthly", None, 31, "2026-02-28"),
+        ("recurring", "2028-02-01", None, "monthly", None, 31, "2028-02-29"),
+        ("recurring", "2026-03-31", None, "monthly", None, 30, "2026-04-30"),
+        ("recurring", "2026-10-18", "2026-11-01", "monthly", None, 5, "2026-11-05"),
+    ],
+)
+def test_compute_scheduled_date_matches_scheduled_page(
+    kind, today, date_str, rule, weekday, month_day, expected
+):
+    actual = compute_scheduled_date(
+        kind,
+        today,
+        date_str=date_str,
+        recurrence_rule=rule,
+        recurrence_weekday=weekday,
+        recurrence_month_day=month_day,
+    )
+    assert actual.isoformat() == expected
+
+
+# --- 2. Server-side validation ---
+
+
+def test_validate_scheduled_args_rejects_owner_and_extra_keys():
+    for bad in (
+        {**VALID_ONE_TIME_ARGS, "owner_email": "b@example.test"},
+        {**VALID_ONE_TIME_ARGS, "ownerEmail": "b@example.test"},
+        {**VALID_ONE_TIME_ARGS, "unknownField": 1},
+        "not-a-dict",
+    ):
+        res = validate_scheduled_args(bad, CONTEXT)
+        assert res["status"] == "invalid"
+        assert {"field": "extraction", "code": "invalid"} in res["issues"]
+
+
+def test_validate_scheduled_args_uses_server_today_not_reference_date():
+    ctx = {**CONTEXT, "today": "2026-10-20", "referenceDate": "2026-10-18"}
+    # 2026-10-19 is after referenceDate (10-18) but before server today (10-20) -> not_future!
+    res = validate_scheduled_args({**VALID_ONE_TIME_ARGS, "date": "2026-10-19"}, ctx)
+    assert res["status"] == "invalid"
+    assert {"field": "date", "code": "not_future"} in res["issues"]
+    # 2026-10-20 == today -> not_future for one_time
+    res_today = validate_scheduled_args(
+        {**VALID_ONE_TIME_ARGS, "date": "2026-10-20"}, ctx
+    )
+    assert res_today["status"] == "invalid"
+    assert {"field": "date", "code": "not_future"} in res_today["issues"]
+    # 2026-10-21 > today -> valid
+    res_tomorrow = validate_scheduled_args(
+        {**VALID_ONE_TIME_ARGS, "date": "2026-10-21"}, ctx
+    )
+    assert res_tomorrow["status"] == "valid"
+    assert res_tomorrow["schedule"]["scheduled_for"] == "2026-10-21T00:00:00+08:00"
+
+
+@pytest.mark.parametrize(
+    "patch,expected_issue",
+    [
+        ({"note": None}, {"field": "note", "code": "missing"}),
+        ({"note": "   "}, {"field": "note", "code": "missing"}),
+        ({"amount": None}, {"field": "amount", "code": "missing"}),
+        ({"amount": 0}, {"field": "amount", "code": "invalid"}),
+        ({"amount": 10.5}, {"field": "amount", "code": "invalid"}),
+        ({"amount": 10_000_000_000}, {"field": "amount", "code": "invalid"}),
+        ({"currency": "USD"}, {"field": "currency", "code": "unsupported"}),
+        ({"categoryId": None}, {"field": "categoryId", "code": "missing"}),
+        ({"categoryId": "unknown-cat"}, {"field": "categoryId", "code": "invalid"}),
+        ({"kind": None}, {"field": "kind", "code": "missing"}),
+        ({"kind": "weekly"}, {"field": "kind", "code": "invalid"}),
+        ({"date": None}, {"field": "date", "code": "missing"}),
+        ({"date": "2026-02-30"}, {"field": "date", "code": "invalid"}),
+        ({"date": "2026-03-01"}, {"field": "date", "code": "not_future"}),
+        ({"date": "2026-02-28"}, {"field": "date", "code": "not_future"}),
+        ({"recurrenceRule": "daily"}, {"field": "recurrenceRule", "code": "invalid"}),
+        (
+            {"kind": "recurring", "date": None, "recurrenceRule": None},
+            {"field": "recurrenceRule", "code": "missing"},
+        ),
+        (
+            {"kind": "recurring", "date": None, "recurrenceRule": "weekly"},
+            {"field": "recurrenceWeekday", "code": "missing"},
+        ),
+        (
+            {
+                "kind": "recurring",
+                "date": None,
+                "recurrenceRule": "weekly",
+                "recurrenceWeekday": 7,
+            },
+            {"field": "recurrenceWeekday", "code": "invalid"},
+        ),
+        (
+            {"kind": "recurring", "date": None, "recurrenceRule": "monthly"},
+            {"field": "recurrenceMonthDay", "code": "missing"},
+        ),
+        (
+            {
+                "kind": "recurring",
+                "date": None,
+                "recurrenceRule": "monthly",
+                "recurrenceMonthDay": 32,
+            },
+            {"field": "recurrenceMonthDay", "code": "invalid"},
+        ),
+        (
+            {
+                "kind": "recurring",
+                "date": "2026-02-28",
+                "recurrenceRule": "daily",
+            },
+            {"field": "date", "code": "not_future"},
+        ),
+        ({"payerId": "nobody"}, {"field": "payerId", "code": "unknown_member"}),
+        (
+            {"scope": "household", "splitMemberIds": None},
+            {"field": "splitMemberIds", "code": "missing"},
+        ),
+    ],
+)
+def test_validate_scheduled_args_field_errors(patch, expected_issue):
+    res = validate_scheduled_args({**VALID_ONE_TIME_ARGS, **patch}, CONTEXT)
+    assert res["status"] == "invalid"
+    assert expected_issue in res["issues"]
+
+
+def test_scheduled_tool_schema_uses_openapi_nullable_without_type_arrays_or_null_enums():
+    def walk(node):
+        if isinstance(node, dict):
+            if "type" in node:
+                assert isinstance(node["type"], str), f"type array found: {node}"
+            if "enum" in node:
+                assert all(isinstance(v, str) for v in node["enum"]), (
+                    f"non-string enum found: {node}"
+                )
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    params = SCHEDULED_TOOL_SCHEMA["parameters"]
+    assert params["type"] == "object"
+    assert params["additionalProperties"] is False
+    walk(params)
+    for prop in params["properties"].values():
+        assert prop.get("nullable") is True
+
+
+def test_validate_scheduled_args_personal_with_split_ratio_or_difference_promotes_to_household():
+    # Without splitMemberIds, promoting to household surfaces splitMemberIds/missing
+    # rather than silently dropping splitRatio or splitDifference.
+    ratio_missing_members = validate_scheduled_args(
+        {
+            **VALID_ONE_TIME_ARGS,
+            "scope": "personal",
+            "splitRatio": {"a": 1, "b": 2},
+        },
+        CONTEXT,
+    )
+    assert ratio_missing_members["status"] == "invalid"
+    assert {"field": "splitMemberIds", "code": "missing"} in ratio_missing_members[
+        "issues"
+    ]
+
+    diff_missing_members = validate_scheduled_args(
+        {
+            **VALID_ONE_TIME_ARGS,
+            "scope": "personal",
+            "splitDifference": 200,
+        },
+        CONTEXT,
+    )
+    assert diff_missing_members["status"] == "invalid"
+    assert {"field": "splitMemberIds", "code": "missing"} in diff_missing_members[
+        "issues"
+    ]
+
+    # With splitMemberIds, promoting to household applies the split ratio.
+    ratio_valid = validate_scheduled_args(
+        {
+            **VALID_ONE_TIME_ARGS,
+            "scope": "personal",
+            "splitMemberIds": ["a", "b"],
+            "splitRatio": {"a": 1, "b": 2},
+        },
+        CONTEXT,
+    )
+    assert ratio_valid["status"] == "valid"
+    assert ratio_valid["schedule"]["scope"] == "household"
+    assert ratio_valid["schedule"]["shares_json"] == {
+        "a@example.test": 1000,
+        "b@example.test": 2000,
+    }
+
+
+def test_validate_scheduled_args_household_equal_and_custom_shares():
+    res = validate_scheduled_args(
+        {
+            **VALID_RECURRING_ARGS,
+            "amount": 101,
+            "scope": "household",
+            "splitMemberIds": ["a", "b"],
+        },
+        CONTEXT,
+    )
+    assert res["status"] == "valid"
+    assert res["schedule"]["shares_json"] == {
+        "a@example.test": 51,
+        "b@example.test": 50,
+    }
+
+
+def test_scheduled_tool_schema_has_no_owner_fields():
+    props = SCHEDULED_TOOL_SCHEMA["parameters"]["properties"]
+    assert SCHEDULED_TOOL_SCHEMA["parameters"]["additionalProperties"] is False
+    for forbidden in (
+        "owner_email",
+        "ownerEmail",
+        "userId",
+        "user_id",
+        "requestId",
+        "request_id",
+    ):
+        assert forbidden not in props
+
+
+# --- 3. Bounded loop and graph_v3 integration ---
+
+
+async def test_v3_text_analyze_direct_json_behaves_as_today():
+    bodies: list[dict] = []
+    adapter = make_adapter()
+    direct = {
+        "analysis": "今日午餐",
+        "intent": "expense",
+        "reply": None,
+        "extraction": RAW,
+        "items": None,
+    }
+    async with make_client(bodies, [gemini_response([json_part(direct)])]) as client:
+        deps = Dependencies(Mock(return_value=adapter), Provider(client, "synthetic"))
+        result = await invoke_v3({**REQUEST, "action": "analyze"}, "tok", deps)
+    assert result["status"] == "created"
+    assert result["expenses"] == [ROW]
+    assert len(bodies) == 1
+    decls = [d["name"] for d in bodies[0]["tools"][0]["functionDeclarations"]]
+    assert decls == [SCHEDULED_TOOL_NAME]
+    adapter.persist_scheduled_expense.assert_not_awaited()
+    adapter.persist_expense.assert_awaited_once()
+
+
+async def test_v3_text_analyze_creates_scheduled_expense_and_preserves_thought_sig():
+    bodies: list[dict] = []
+    adapter = make_adapter()
+    persisting_events: list[dict] = []
+
+    async def on_persisting(payload):
+        persisting_events.append(payload)
+
+    final_reply = {
+        "analysis": "已建立單次排程",
+        "intent": "reply",
+        "reply": "已建立 10/25 訂金排程。",
+        "extraction": None,
+        "items": None,
+    }
+    async with make_client(
+        bodies,
+        [
+            gemini_response(
+                [fc_part(SCHEDULED_TOOL_NAME, VALID_ONE_TIME_ARGS, "sig-123")]
+            ),
+            gemini_response([json_part(final_reply)]),
+        ],
+    ) as client:
+        deps = Dependencies(Mock(return_value=adapter), Provider(client, "synthetic"))
+        result = await invoke_v3(
+            {**REQUEST, "action": "analyze", "text": "10/25 要付訂金 3000"},
+            "tok",
+            deps,
+            on_persisting=on_persisting,
+        )
+    assert result["status"] == "scheduled_created"
+    assert result["scheduledExpense"] == SCHED_ROW
+    assert result["replayed"] is False
+    assert len(persisting_events) == 1
+    assert len(bodies) == 2
+    assert "tools" not in bodies[1]
+    assert "responseFormat" in bodies[1]["generationConfig"]
+    # Verify thoughtSignature was preserved in exchange
+    model_turn = bodies[1]["contents"][1]
+    assert model_turn["parts"][0]["thoughtSignature"] == "sig-123"
+    # Verify tool response does not contain emails or raw DB errors
+    tool_resp = bodies[1]["contents"][2]["parts"][0]["functionResponse"]["response"]
+    assert tool_resp["ok"] is True
+    assert "a@example.test" not in json.dumps(tool_resp)
+
+
+async def test_history_then_scheduled_tool_uses_3_model_calls_and_2_tool_execs():
+    bodies: list[dict] = []
+    adapter = make_adapter(
+        history_rows=[
+            {
+                "ts": "2026-10-10T00:00:00+08:00",
+                "amount": 100,
+                "scope": "household",
+                "shares_json": {"a@example.test": 60, "b@example.test": 40},
+            }
+        ]
+    )
+    final_reply = {
+        "analysis": "已建立排程",
+        "intent": "reply",
+        "reply": "已建立排程。",
+        "extraction": None,
+        "items": None,
+    }
+    async with make_client(
+        bodies,
+        [
+            gemini_response([fc_part(TOOL_NAME, {})]),
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, VALID_ONE_TIME_ARGS)]),
+            gemini_response([json_part(final_reply)]),
+        ],
+    ) as client:
+        deps = Dependencies(Mock(return_value=adapter), Provider(client, "synthetic"))
+        result = await invoke_v3(
+            {
+                **REQUEST,
+                "action": "analyze",
+                "text": "10/25 訂金 3000 跟上次一樣分",
+            },
+            "tok",
+            deps,
+        )
+    assert result["status"] == "scheduled_created"
+    assert len(bodies) == 3
+    assert [d["name"] for d in bodies[0]["tools"][0]["functionDeclarations"]] == [
+        TOOL_NAME,
+        SCHEDULED_TOOL_NAME,
+    ]
+    assert [d["name"] for d in bodies[1]["tools"][0]["functionDeclarations"]] == [
+        SCHEDULED_TOOL_NAME
+    ]
+    assert "tools" not in bodies[2]
+    adapter.find_recent_household_splits.assert_awaited_once()
+    adapter.persist_scheduled_expense.assert_awaited_once()
+
+
+async def test_validation_failure_converts_reply_to_needs_input_and_respects_history_cap():
+    bodies: list[dict] = []
+    adapter = make_adapter()
+    bad_args = {**VALID_ONE_TIME_ARGS, "date": "2026-03-01"}
+    followup = {
+        "analysis": "日期不是未來",
+        "intent": "reply",
+        "reply": "請問要改哪一天？或改記為今天的已發生支出？",
+        "extraction": None,
+        "items": None,
+    }
+    async with make_client(
+        bodies,
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, bad_args)]),
+            gemini_response([json_part(followup)]),
+        ],
+    ) as client:
+        deps = Dependencies(Mock(return_value=adapter), Provider(client, "synthetic"))
+        result = await invoke_v3(
+            {**REQUEST, "action": "analyze", "text": "今天排程訂金 3000"},
+            "tok",
+            deps,
+        )
+    assert result["status"] == "needs_input"
+    assert result["question"] == "請問要改哪一天？或改記為今天的已發生支出？"
+    assert result["issues"] == [{"field": "date", "code": "not_future"}]
+    assert result["options"] == []
+    assert result["allowFreeText"] is True
+    adapter.persist_scheduled_expense.assert_not_awaited()
+
+    # When history already has 3 turns, return rejected instead of needs_input
+    bodies2: list[dict] = []
+    async with make_client(
+        bodies2,
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, bad_args)]),
+            gemini_response([json_part(followup)]),
+        ],
+    ) as client:
+        deps = Dependencies(Mock(return_value=adapter), Provider(client, "synthetic"))
+        result2 = await invoke_v3(
+            {
+                **REQUEST,
+                "action": "analyze",
+                "text": "今天排程訂金 3000",
+                "history": [{"question": "q", "answer": "a"}] * 3,
+                "conversationStartedAt": "2026-12-26T03:00:00Z",
+            },
+            "tok",
+            deps,
+        )
+    assert result2["status"] == "rejected"
+    assert result2["issues"] == [{"field": "date", "code": "not_future"}]
+
+
+async def test_validation_failure_with_unusable_model_reply_uses_fallback_question():
+    bodies: list[dict] = []
+    adapter = make_adapter()
+    bad_args = {**VALID_ONE_TIME_ARGS, "date": None}
+    async with make_client(
+        bodies,
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, bad_args)]),
+            gemini_response([{"text": "not json"}]),
+        ],
+    ) as client:
+        deps = Dependencies(Mock(return_value=adapter), Provider(client, "synthetic"))
+        result = await invoke_v3(
+            {**REQUEST, "action": "analyze", "text": "下個月訂金 3000"},
+            "tok",
+            deps,
+        )
+    assert result["status"] == "needs_input"
+    assert result["question"] == fallback_scheduled_question(
+        [{"field": "date", "code": "missing"}]
+    )
+    assert "已建立" not in result["question"]
+
+
+async def test_already_written_still_returns_scheduled_created_if_final_call_violates_bound():
+    bodies: list[dict] = []
+    adapter = make_adapter()
+    async with make_client(
+        bodies,
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, VALID_ONE_TIME_ARGS)]),
+            # Model illegally tries to call a tool again on the final call
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, VALID_ONE_TIME_ARGS)]),
+        ],
+    ) as client:
+        deps = Dependencies(Mock(return_value=adapter), Provider(client, "synthetic"))
+        result = await invoke_v3(
+            {**REQUEST, "action": "analyze", "text": "10/25 訂金 3000"},
+            "tok",
+            deps,
+        )
+    assert result["status"] == "scheduled_created"
+    assert result["scheduledExpense"] == SCHED_ROW
+    adapter.persist_scheduled_expense.assert_awaited_once()
+
+
+async def test_model_claiming_creation_without_tool_call_never_returns_scheduled_created():
+    bodies: list[dict] = []
+    adapter = make_adapter()
+    fake_claim = {
+        "analysis": "宣稱建立",
+        "intent": "reply",
+        "reply": "已幫您建立排程！",
+        "extraction": None,
+        "items": None,
+    }
+    async with make_client(
+        bodies, [gemini_response([json_part(fake_claim)])]
+    ) as client:
+        deps = Dependencies(Mock(return_value=adapter), Provider(client, "synthetic"))
+        result = await invoke_v3(
+            {**REQUEST, "action": "analyze", "text": "10/25 訂金 3000"},
+            "tok",
+            deps,
+        )
+    assert result["status"] != "scheduled_created"
+    adapter.persist_scheduled_expense.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        # Two parallel function calls
+        [
+            fc_part(SCHEDULED_TOOL_NAME, VALID_ONE_TIME_ARGS),
+            fc_part(SCHEDULED_TOOL_NAME, VALID_ONE_TIME_ARGS),
+        ],
+        # Unknown tool name
+        [fc_part("invented_tool", {})],
+        # Non-object args
+        [{"functionCall": {"name": SCHEDULED_TOOL_NAME, "args": ["bad"]}}],
+    ],
+)
+async def test_invalid_function_calls_execute_nothing_and_do_not_write(parts):
+    persist = AsyncMock()
+    scheduled_tool = ScheduledExpenseTool(CONTEXT, persist)
+
+    async def call(final, exchange, declarations=None):
+        return {"content": {"parts": parts}}
+
+    res = await bounded_tool_loop(
+        call, lambda c: c, None, scheduled_tool=scheduled_tool
+    )
+    assert res is None
+    assert scheduled_tool.calls == 0
+    persist.assert_not_awaited()
+
+
+async def test_per_request_guard_blocks_second_execute_without_calling_rpc():
+    persist = AsyncMock(return_value={"scheduledExpense": SCHED_ROW, "replayed": False})
+    tool = ScheduledExpenseTool(CONTEXT, persist)
+    first = await tool.execute(**VALID_ONE_TIME_ARGS)
+    assert first["ok"] is True
+    second = await tool.execute(**VALID_ONE_TIME_ARGS)
+    assert second == {"ok": False, "written": True}
+    persist.assert_awaited_once()
+
+    # Also when first call failed validation
+    persist2 = AsyncMock()
+    tool2 = ScheduledExpenseTool(CONTEXT, persist2)
+    bad = await tool2.execute(**{**VALID_ONE_TIME_ARGS, "amount": None})
+    assert bad["ok"] is False and bad["written"] is False
+    second2 = await tool2.execute(**VALID_ONE_TIME_ARGS)
+    assert second2 == {"ok": False, "written": False}
+    persist2.assert_not_awaited()
+
+
+async def test_image_and_revise_paths_do_not_declare_scheduled_tool():
+    # DraftProvider only declares TOOL_SCHEMA (history), never SCHEDULED_TOOL_SCHEMA.
+    captured_configs = []
+
+    class FakeModels:
+        async def generate_content(self, *, model, contents, config):
+            captured_configs.append(config)
+
+            class FakeResp:
+                def model_dump(self, **_kwargs):
+                    return gemini_response(
+                        [
+                            json_part(
+                                {
+                                    "intent": "reply",
+                                    "reply": "ok",
+                                    "drafts": [],
+                                    "nonReceiptImages": [],
+                                }
+                            )
+                        ]
+                    )
+
+            return FakeResp()
+
+    class FakeClient:
+        aio = type("Aio", (), {"models": FakeModels()})()
+
+    dp = DraftProvider("synthetic", client=FakeClient())
+    history_tool = HistoryTool(AsyncMock(return_value=[]))
+    await dp.with_tool(
+        {
+            "mode": "image",
+            "text": "跟上次一樣分",
+            "history": [],
+            "images": [],
+            "drafts": [],
+        },
+        CONTEXT,
+        history_tool,
+    )
+    assert len(captured_configs) == 1
+    decls = [d.name for d in captured_configs[0].tools[0].function_declarations]
+    assert decls == [TOOL_NAME]
+    assert SCHEDULED_TOOL_NAME not in decls
+
+
+# --- 4. SupabaseAdapter RPC, lookup, and status GET ---
+
+
+async def test_adapter_persist_scheduled_expense_and_error_cases():
+    responses = [
+        httpx.Response(200, json={"scheduledExpense": SCHED_ROW, "replayed": False}),
+        httpx.Response(200, json={"scheduledExpense": SCHED_ROW, "replayed": True}),
+        httpx.Response(409, json={"code": "PT409", "message": "conflict"}),
+        httpx.Response(422, json={"code": "PT422", "message": "invalid"}),
+        httpx.Response(404, json={"code": "PGRST202", "message": "not found"}),
+        httpx.Response(500, json={"message": "boom"}),
+    ]
+    requests_seen: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        requests_seen.append(req)
+        return responses.pop(0)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = SupabaseAdapter(
+            client, "https://example.supabase.co", "anon-key", {}, "jwt-tok"
+        )
+        schedule_body = validate_scheduled_args(VALID_ONE_TIME_ARGS, CONTEXT)[
+            "schedule"
+        ]
+        res = await adapter.persist_scheduled_expense(
+            REQUEST_ID, "a" * 64, schedule_body
+        )
+        assert res == {"scheduledExpense": SCHED_ROW, "replayed": False}
+        assert (
+            requests_seen[0].url.path
+            == "/rest/v1/rpc/create_semantic_scheduled_expense"
+        )
+        assert requests_seen[0].headers["authorization"] == "Bearer jwt-tok"
+
+        replayed = await adapter.persist_scheduled_expense(
+            REQUEST_ID, "a" * 64, schedule_body
+        )
+        assert replayed["replayed"] is True
+
+        with pytest.raises(SemanticError) as conflict:
+            await adapter.persist_scheduled_expense(REQUEST_ID, "b" * 64, schedule_body)
+        assert conflict.value.status == 409 and conflict.value.code == "conflict"
+
+        with pytest.raises(SemanticError) as rejected:
+            await adapter.persist_scheduled_expense(REQUEST_ID, "a" * 64, schedule_body)
+        assert rejected.value.status == 422 and rejected.value.code == "rpc_rejected"
+
+        # Missing RPC surfaces 502 database_error (never fallback insert, not uncertain)
+        with pytest.raises(SemanticError) as missing_rpc:
+            await adapter.persist_scheduled_expense(REQUEST_ID, "a" * 64, schedule_body)
+        assert (
+            missing_rpc.value.status == 502
+            and missing_rpc.value.code == "database_error"
+            and missing_rpc.value.uncertain is False
+        )
+
+        # 500 during RPC is uncertain
+        with pytest.raises(SemanticError) as uncertain:
+            await adapter.persist_scheduled_expense(REQUEST_ID, "a" * 64, schedule_body)
+        assert (
+            uncertain.value.status == 504
+            and uncertain.value.code == "persist_uncertain"
+            and uncertain.value.uncertain is True
+        )
+
+
+async def test_lookup_completed_and_status_get_for_scheduled_snapshot():
+    snapshot = {"scheduled": True, "scheduledExpense": SCHED_ROW}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[{"input_hash": "a" * 64, "result": snapshot}])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = SupabaseAdapter(
+            client, "https://example.supabase.co", "anon-key", {}, "jwt-tok"
+        )
+        adapter.verified = {"id": "user-a", "email": "a@example.test"}
+
+        # v3 lookup returns scheduledExpense
+        v3 = await adapter.lookup_completed_v3(REQUEST_ID, "a" * 64)
+        assert v3 == {"scheduledExpense": SCHED_ROW, "replayed": True}
+
+        # legacy single lookup raises 409 unsupported_version
+        with pytest.raises(SemanticError) as exc:
+            await adapter.lookup_completed(REQUEST_ID, "a" * 64)
+        assert exc.value.status == 409 and exc.value.code == "unsupported_version"
+
+    # HTTP GET /semantic-entry/:requestId with v3 Accept returns scheduledExpense
+    fake = make_adapter()
+    fake.lookup_completed_v3.return_value = {
+        "scheduledExpense": SCHED_ROW,
+        "replayed": True,
+    }
+    deps = Dependencies(Mock(return_value=fake), AsyncMock())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app(deps)), base_url="http://localhost"
+    ) as client:
+        resp = await client.get(
+            f"/semantic-entry/{REQUEST_ID}",
+            headers={
+                "Authorization": "Bearer tok",
+                "Accept": "application/json; semantic-version=3",
+            },
+        )
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "status": "completed",
+        "requestId": REQUEST_ID,
+        "scheduledExpense": SCHED_ROW,
+        "replayed": True,
+    }
+
+
+# --- 5. Prompt, capabilities, tracing, and conversation_io ---
+
+
+def test_prompt_and_capabilities_rules():
+    assert CAPABILITIES_VERSION == 2
+    assert "單次未來與週期排程" in CAPABILITIES
+    assert "不支援退款或外幣自動換算" in CAPABILITIES
+    assert PROMPT_VERSION == "semantic-entry-v15-scheduled"
+    prompt = system_prompt(CONTEXT)
+    assert "create_scheduled_expense" in prompt
+    assert "只能使用後端提供的 find_recent_household_splits 唯讀查詢" not in prompt
+    assert "【排程支出】" in prompt
+    for mode in ("image", "revise"):
+        receipt_prompt = receipt_system_prompt(CONTEXT, mode)
+        assert "【排程支出】" not in receipt_prompt
+        assert "create_scheduled_expense" not in receipt_prompt
+
+
+def test_tracing_and_conversation_io_for_scheduled_created():
+    assert "create-scheduled-expense" in STEPS
+    assert "scheduled_created" in ENUMS["result"]
+    assert observe("create-scheduled-expense", kind="tool") is not None
+    record_result("scheduled_created")
+
+    inputs, outputs = io_messages(
+        {"action": "analyze", "text": "10/25 訂金 3000"},
+        {
+            "status": "scheduled_created",
+            "requestId": REQUEST_ID,
+            "scheduledExpense": SCHED_ROW,
+            "replayed": False,
+        },
+        {CONTEXT["categories"][0]["id"]: "餐飲"},
+    )
+    rendered = json.dumps({"inputs": inputs, "outputs": outputs}, ensure_ascii=False)
+    assert "已建立排程" in rendered
+    assert "a@example.test" not in rendered
+    assert SCHED_ROW["id"] not in rendered
+    assert "member_1" in rendered
+
+
+# --- 6. Review-fix regressions: H3 duplicate functionResponse, H4 3-call bound, M4 router ---
+
+
+async def test_history_then_malformed_json_then_final_has_single_function_response():
+    bodies: list[dict] = []
+    responses = [
+        gemini_response([fc_part(TOOL_NAME, {})]),
+        gemini_response([{"text": "not valid json"}]),
+        gemini_response(
+            [
+                json_part(
+                    {
+                        "analysis": "done",
+                        "intent": "reply",
+                        "reply": "完成",
+                        "extraction": None,
+                    }
+                )
+            ]
+        ),
+    ]
+    adapter = make_adapter(
+        history_rows=[
+            {
+                "ts": "2026-03-01T00:00:00Z",
+                "amount": 100,
+                "scope": "household",
+                "shares_json": {"a@example.test": 50, "b@example.test": 50},
+            }
+        ]
+    )
+    async with make_client(bodies, responses) as client:
+        deps = Dependencies(Mock(return_value=adapter), Provider(client, "synthetic"))
+        result = await invoke_v3(
+            {"requestId": REQUEST_ID, "action": "analyze", "text": "跟上次一樣分"},
+            "tok",
+            deps,
+        )
+    assert result["status"] == "reply"
+    assert len(bodies) == 3
+    fr_parts = [
+        p
+        for turn in bodies[2]["contents"]
+        for p in turn.get("parts", [])
+        if "functionResponse" in p
+    ]
+    assert len(fr_parts) == 1
+    assert fr_parts[0]["functionResponse"]["name"] == TOOL_NAME
+
+
+async def test_scheduled_tool_failure_at_history_cap_does_not_retry_validation():
+    bodies: list[dict] = []
+    # Retryable issue (categoryId/invalid) at 3-turn history cap must NOT trigger retry_validation.
+    bad_args = {**VALID_ONE_TIME_ARGS, "categoryId": "bad-cat"}
+    responses = [
+        gemini_response([fc_part(SCHEDULED_TOOL_NAME, bad_args)]),
+        gemini_response(
+            [
+                json_part(
+                    {
+                        "analysis": "ask",
+                        "intent": "reply",
+                        "reply": "請問分類？",
+                        "extraction": None,
+                    }
+                )
+            ]
+        ),
+    ]
+    adapter = make_adapter()
+    history = [
+        {
+            "questionId": f"00000000-0000-4000-8000-00000000000{i}",
+            "question": "q",
+            "answer": "a",
+        }
+        for i in range(3)
+    ]
+    async with make_client(bodies, responses) as client:
+        deps = Dependencies(Mock(return_value=adapter), Provider(client, "synthetic"))
+        result = await invoke_v3(
+            {
+                "requestId": REQUEST_ID,
+                "action": "analyze",
+                "text": "10/25 訂金 3000",
+                "history": history,
+                "conversationStartedAt": "2026-03-01T00:00:00Z",
+            },
+            "tok",
+            deps,
+        )
+    assert result["status"] == "rejected"
+    assert len(bodies) == 2
+    adapter.persist_scheduled_expense.assert_not_awaited()
+
+
+async def test_v3_router_on_skips_system_one_fast_path_but_shadow_stays_unchanged():
+    # router_mode="on" with scheduled tool offered skips route_expense and reaches model.
+    bodies_on: list[dict] = []
+    responses_on = [
+        gemini_response([fc_part(SCHEDULED_TOOL_NAME, VALID_ONE_TIME_ARGS)]),
+        gemini_response(
+            [
+                json_part(
+                    {
+                        "analysis": "ok",
+                        "intent": "reply",
+                        "reply": "已建立",
+                        "extraction": None,
+                    }
+                )
+            ]
+        ),
+    ]
+    adapter_on = make_adapter()
+    route_on = AsyncMock(return_value=("matched", {"raw": RAW, "model": "router"}, {}))
+    async with make_client(bodies_on, responses_on) as client:
+        deps_on = Dependencies(
+            Mock(return_value=adapter_on),
+            Provider(client, "synthetic"),
+            router_mode="on",
+            route_expense=route_on,
+        )
+        result_on = await invoke_v3(
+            {"requestId": REQUEST_ID, "action": "analyze", "text": "明天訂金 3000"},
+            "tok",
+            deps_on,
+        )
+    assert result_on["status"] == "scheduled_created"
+    route_on.assert_not_awaited()
+    adapter_on.persist_expense.assert_not_awaited()
+    adapter_on.persist_scheduled_expense.assert_awaited_once()
+
+    # router_mode="shadow" remains observation-only and still invokes route_expense.
+    bodies_shadow: list[dict] = []
+    responses_shadow = [
+        gemini_response([json_part({"analysis": "ok", "extraction": RAW})])
+    ]
+    adapter_shadow = make_adapter()
+    route_shadow = AsyncMock(return_value=("no_match", None, {}))
+    async with make_client(bodies_shadow, responses_shadow) as client:
+        deps_shadow = Dependencies(
+            Mock(return_value=adapter_shadow),
+            Provider(client, "synthetic"),
+            router_mode="shadow",
+            route_expense=route_shadow,
+        )
+        result_shadow = await invoke_v3(
+            {"requestId": REQUEST_ID, "action": "analyze", "text": "午餐 851"},
+            "tok",
+            deps_shadow,
+        )
+    assert result_shadow["status"] == "created"
+    route_shadow.assert_awaited_once()
+
+
+async def test_persist_expense_scheduled_snapshot_collision_is_certain_409():
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "expense": {"scheduled": True, "scheduledExpense": SCHED_ROW},
+                "replayed": True,
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        adapter = SupabaseAdapter(
+            client, "https://db.example.test", "pub-key", {}, "tok"
+        )
+        with pytest.raises(SemanticError) as exc:
+            await adapter.persist_expense(REQUEST_ID, "a" * 64, {"note": "午餐"})
+    assert exc.value.status == 409
+    assert exc.value.code == "conflict"
+    assert exc.value.uncertain is False

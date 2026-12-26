@@ -36,7 +36,7 @@ GUIDANCE = {"intent": "reply", "reply": ANSWER}
 
 
 def test_capability_limits_and_version():
-    assert (CAPABILITIES_VERSION, MAX_IMAGES, MAX_DRAFTS, MAX_REPLY) == (1, 4, 20, 500)
+    assert (CAPABILITIES_VERSION, MAX_IMAGES, MAX_DRAFTS, MAX_REPLY) == (2, 4, 20, 500)
     for fact in ("4 張", "20 筆", "不重讀原圖", "退款", "排程", "外幣自動換算"):
         assert fact in CAPABILITIES
     for prompt in (
@@ -145,10 +145,15 @@ async def test_model_cases_score_replies_separately_from_refusals():
         side_effect=[
             {"raw": None, **GUIDANCE},
             {"raw": None, "intent": "reply", "reply": "可以自動換算。"},
+            {"raw": None, "intent": "reply", "reply": "可以支援每月固定排程支出。"},
         ]
     )
-    result = await run_evaluation("live", 1, 2, questions, provider)
-    assert result["summary"]["replyCorrect"]["value"] == 0.5
+    result = await run_evaluation("live", 1, len(questions), questions, provider)
+    assert result["summary"]["replyCorrect"] == {
+        "numerator": 2,
+        "denominator": 3,
+        "value": 2 / 3,
+    }
     assert result["summary"]["rejectionCorrect"]["denominator"] == 0
 
 

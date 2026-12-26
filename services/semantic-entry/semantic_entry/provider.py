@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+from collections.abc import Callable
 
 import httpx
 
@@ -17,6 +18,7 @@ from .gateway import resolve_gateway
 from .history_tool import TOOL_SCHEMA, HistoryTool, bounded_tool_loop
 from .prompt import PROVIDER_SCHEMA, system_prompt
 from .provider_stream import AnalysisCallback, AnalysisDecoder, iter_sse_data
+from .scheduled_tool import ScheduledExpenseTool
 from .tracing import observe
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
@@ -253,22 +255,39 @@ class Provider:
                 },
             ) from None
 
-    async def with_tool(self, text: str, context: JSON, tool: HistoryTool) -> JSON:
+    async def with_tool(
+        self,
+        text: str,
+        context: JSON,
+        tool: HistoryTool | None = None,
+        *,
+        scheduled_tool: ScheduledExpenseTool | None = None,
+        on_model_call: Callable[[], None] | None = None,
+    ) -> JSON:
         base, headers = resolve_gateway(
             self.gateway_url, self.gateway_token, self.api_key, "text-tool"
         )
         via = "ai_gateway" if self.gateway_url else "direct"
         usage: JSON = {}
+        model_calls = 0
 
         final_call = False
 
-        async def call(final: bool, exchange: list[JSON]) -> JSON:
-            nonlocal final_call
+        async def call(
+            final: bool,
+            exchange: list[JSON],
+            declarations: list[JSON] | None = None,
+        ) -> JSON:
+            nonlocal final_call, model_calls
+            if on_model_call is not None:
+                on_model_call()
             final_call = final
+            model_calls += 1
             body = self.request_body(text, context)
             if not final:
                 body["generationConfig"].pop("responseFormat")
-                body["tools"] = [{"functionDeclarations": [TOOL_SCHEMA]}]
+                decls = declarations if declarations is not None else [TOOL_SCHEMA]
+                body["tools"] = [{"functionDeclarations": decls}]
             body["contents"].extend(exchange)
             with observe(
                 "gemini-final" if final else "gemini-text", model=self.model
@@ -309,24 +328,71 @@ class Provider:
                 raise ValueError("Invalid extraction")
             return envelope
 
+        def usage_meta() -> JSON:
+            output = usage.get("candidatesTokenCount")
+            thoughts = usage.get("thoughtsTokenCount", 0)
+            return {
+                "model": self.model,
+                "inputTokens": usage.get("promptTokenCount")
+                if safe_integer(usage.get("promptTokenCount"))
+                else None,
+                "outputTokens": output + thoughts
+                if safe_integer(output)
+                and safe_integer(thoughts)
+                and safe_integer(output + thoughts)
+                else None,
+            }
+
         try:
             async with asyncio.timeout(self.deadline):
-                envelope = await bounded_tool_loop(call, parse, tool)
+                envelope = await bounded_tool_loop(
+                    call, parse, tool, scheduled_tool=scheduled_tool
+                )
                 if envelope is None:
-                    return {"raw": {}, "model": self.model, "historyBlocked": True}
-                return self.result(envelope, usage, "with_tool")
+                    if scheduled_tool is not None and scheduled_tool.written:
+                        return {
+                            "raw": None,
+                            "modelCalls": model_calls,
+                            **usage_meta(),
+                        }
+                    if scheduled_tool is not None and scheduled_tool.calls > 0:
+                        return {
+                            "raw": None,
+                            "modelCalls": model_calls,
+                            **usage_meta(),
+                        }
+                    return {
+                        "raw": {},
+                        "model": self.model,
+                        "historyBlocked": True,
+                        "modelCalls": model_calls,
+                    }
+                return {
+                    **self.result(envelope, usage, "with_tool"),
+                    "modelCalls": model_calls,
+                }
         except SemanticError as error:
+            if scheduled_tool is not None and scheduled_tool.written:
+                return {"raw": None, **usage_meta()}
             error.diagnostics["upstreamVia"] = via
             raise
         except (TimeoutError, httpx.TimeoutException):
+            if scheduled_tool is not None and scheduled_tool.written:
+                return {"raw": None, **usage_meta()}
             raise SemanticError(
                 504, "provider_timeout", diagnostics={"upstreamVia": via}
             ) from None
         except httpx.HTTPError:
+            if scheduled_tool is not None and scheduled_tool.written:
+                return {"raw": None, **usage_meta()}
             raise SemanticError(
                 502, "provider_error", diagnostics={"upstreamVia": via}
             ) from None
         except (ValueError, TypeError, AttributeError, KeyError, UnicodeError):
+            if scheduled_tool is not None and scheduled_tool.written:
+                return {"raw": None, **usage_meta()}
+            if scheduled_tool is not None and scheduled_tool.calls > 0:
+                return {"raw": None, **usage_meta()}
             raise SemanticError(
                 502, "provider_invalid", diagnostics={"upstreamVia": via}
             ) from None
