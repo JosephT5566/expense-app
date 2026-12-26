@@ -967,7 +967,7 @@ def test_call_cap_violation_rejected_before_provider_calls(
     provider = AsyncMock(side_effect=AssertionError("provider must not be called"))
     client = FakeLangfuseClient(exists=True)
     _, cases, _ = load_model_cases()
-    assert len(cases) == 29
+    assert len(cases) == 37
 
     code = main(
         ["run", "--runs", str(runs), "--max-calls", str(max_calls)],

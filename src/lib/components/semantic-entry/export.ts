@@ -120,6 +120,13 @@ export function buildConversationExport(record: PersistedConversation, input: Ex
 		member(expense.payer_email);
 		Object.keys(expense.shares_json).forEach(member);
 	}
+	for (const scheduled of record.conversation.flatMap((turn) =>
+		turn.scheduledExpense ? [turn.scheduledExpense] : []
+	)) {
+		member(scheduled.owner_email);
+		member(scheduled.payer_email);
+		Object.keys(scheduled.shares_json).forEach(member);
+	}
 	const replacements = new Map([
 		...names,
 		...emails,
@@ -213,6 +220,7 @@ export function buildConversationExport(record: PersistedConversation, input: Ex
 			optionId,
 			drafts: hasDrafts,
 			expenses,
+			scheduledExpense,
 			imageCount,
 			imagePaths
 		} = turn;
@@ -227,6 +235,7 @@ export function buildConversationExport(record: PersistedConversation, input: Ex
 			optionId,
 			drafts: hasDrafts,
 			expenses: expenses?.map(savedFields),
+			...(scheduledExpense ? { scheduledExpense } : {}),
 			imageCount: imageCount ?? imagePaths?.length
 		};
 	});

@@ -14,6 +14,7 @@ import {
 import { getSemanticEntryStatus, sendFeedback } from '$lib/data/semantic-entry.fetcher';
 import * as pending from './pending';
 import { forceRefetchMonthlyExpenses } from '$lib/data/expenses.fetcher';
+import * as scheduledExpensesStore from '$lib/stores/scheduled-expenses.store';
 import { getTaiwanMonthKey } from '$lib/utils/dates';
 import { SvelteMap } from 'svelte/reactivity';
 import { browser } from '$app/environment';
@@ -170,7 +171,9 @@ function traceContext(requestId?: string) {
 }
 
 function completionFeedback(id: string): FeedbackState {
-	const previous = conversation.find((turn) => turn.expenses && turn.requestId === id);
+	const previous = conversation.find(
+		(turn) => (turn.expenses || turn.scheduledExpense) && turn.requestId === id
+	);
 	if (previous?.feedbackTargetRequestId) {
 		return {
 			feedbackTargetRequestId: previous.feedbackTargetRequestId,
@@ -879,7 +882,8 @@ function snapshotConversation(): PersistedConversation | null {
 		phase:
 			phase === 'input' && pendingItems.some((item) => item.requestId === lastRequestId)
 				? 'uncertain'
-				: phase === 'input' && conversation.at(-1)?.expenses
+				: phase === 'input' &&
+					  (conversation.at(-1)?.expenses || conversation.at(-1)?.scheduledExpense)
 					? 'created'
 					: phase,
 		requestId: lastRequestId,
@@ -1059,13 +1063,15 @@ async function lookupRestored() {
 			phase = 'created';
 			const feedback = completionFeedback(id);
 			const priorText = conversation.find(
-				(turn) => turn.expenses && turn.requestId === id
+				(turn) => (turn.expenses || turn.scheduledExpense) && turn.requestId === id
 			)?.text;
 			const completion = '已完成，請開新對話';
 			session = null;
 			clarification = null;
 			removeDraftCards();
-			conversation = conversation.filter((turn) => !(turn.expenses && turn.requestId === id));
+			conversation = conversation.filter(
+				(turn) => !((turn.expenses || turn.scheduledExpense) && turn.requestId === id)
+			);
 			conversation.push({
 				role: 'assistant',
 				text: priorText?.startsWith(completion)
@@ -1075,7 +1081,9 @@ async function lookupRestored() {
 				...(analysisCorrection ? { analysisCorrection } : {}),
 				requestId: id,
 				...feedback,
-				expenses: result.expenses
+				...('scheduledExpense' in result
+					? { scheduledExpense: result.scheduledExpense }
+					: { expenses: result.expenses })
 			});
 			message = '';
 			directFeedback = {};
@@ -1089,10 +1097,16 @@ async function lookupRestored() {
 				/* Retry storage on next load. */
 			}
 			persistCurrent();
-			for (const month of new Set(result.expenses.map((row) => getTaiwanMonthKey(row.ts)))) {
-				await forceRefetchMonthlyExpenses(month, undefined, current);
-				if (!current()) {
-					return;
+			if ('scheduledExpense' in result) {
+				await scheduledExpensesStore.loadPending({ force: true });
+			} else {
+				for (const month of new Set(
+					result.expenses.map((row) => getTaiwanMonthKey(row.ts))
+				)) {
+					await forceRefetchMonthlyExpenses(month, undefined, current);
+					if (!current()) {
+						return;
+					}
 				}
 			}
 		} else {

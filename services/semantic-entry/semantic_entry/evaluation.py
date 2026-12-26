@@ -21,6 +21,7 @@ from .graph import conversation_payload
 from .normalize import normalize_extraction
 from .prompt import PROMPT_VERSION, RECEIPT_PROMPT_VERSION
 from .provider import DEFAULT_MODEL
+from .scheduled_tool import ScheduledExpenseTool, fallback_scheduled_question
 
 COMMON = ("note", "amount", "currency", "scope", "category_id")
 DERIVED = ("ts", "payer_email", "shares_json", "is_settled")
@@ -97,8 +98,13 @@ def summarize(scores: list[JSON]) -> JSON:
         }
 
     replies = [s for s in quality if "replyCorrect" in s]
+    scheduled = [s for s in quality if "scheduledCorrect" in s]
     rejected = [
-        s for s in quality if not s["expectedEligible"] and "replyCorrect" not in s
+        s
+        for s in quality
+        if not s["expectedEligible"]
+        and "replyCorrect" not in s
+        and "scheduledCorrect" not in s
     ]
     invalid = [s for s in rejected if s["baselineEligible"]]
 
@@ -131,6 +137,15 @@ def summarize(scores: list[JSON]) -> JSON:
                 )
             }
             if replies
+            else {}
+        ),
+        **(
+            {
+                "scheduledCorrect": metric(
+                    sum(s["scheduledCorrect"] for s in scheduled), len(scheduled)
+                )
+            }
+            if scheduled
             else {}
         ),
         "rejectionCorrect": metric(
@@ -176,14 +191,36 @@ def estimate_cost(usage: JSON, pricing: JSON) -> float | None:
     ) / 1_000_000
 
 
-def validate_options(mode: str, runs: int, max_calls: int, count: int) -> None:
+def case_max_calls(case: JSON) -> int:
+    """Conservative upper bound on model calls per observation for a case."""
+    expected_status = case.get("expected", {}).get("status")
+    if case.get("group") == "scheduled" or expected_status in (
+        "scheduled_created",
+        "needs_input",
+    ):
+        return 2
+    return 1
+
+
+def validate_options(
+    mode: str,
+    runs: int,
+    max_calls: int,
+    count: int,
+    cases: list[JSON] | None = None,
+) -> None:
+    estimated = (
+        sum(case_max_calls(c) for c in cases) * runs
+        if cases is not None and mode == "live"
+        else count * runs
+    )
     if (
         mode not in ("fixture", "live")
         or type(runs) is not int
         or runs < 1
         or type(max_calls) is not int
         or not 1 <= max_calls <= 120
-        or count * runs > max_calls
+        or estimated > max_calls
     ):
         raise ValueError(
             "Evaluation requires fixture/live mode and at most 120 observations/calls"
@@ -201,12 +238,13 @@ def load_cases(mode: str) -> tuple[Path, list[JSON]]:
 async def run_evaluation(
     mode: str, runs: int, max_calls: int, cases: list[JSON], provider: Any = None
 ) -> JSON:
-    validate_options(mode, runs, max_calls, len(cases))
+    validate_options(mode, runs, max_calls, len(cases), cases=cases)
     if len({c["id"] for c in cases}) != len(cases) or any(
         not c.get("id")
         or not c.get("text")
         or not c.get("context")
-        or c.get("expected", {}).get("status") not in ("valid", "rejected", "reply")
+        or c.get("expected", {}).get("status")
+        not in ("valid", "rejected", "reply", "scheduled_created", "needs_input")
         for c in cases
     ):
         raise ValueError("Invalid evaluation cases")
@@ -237,37 +275,159 @@ async def run_evaluation(
             extracted: JSON = {}
             error = None
             try:
+                is_scheduled_case = case.get("group") == "scheduled" or case[
+                    "expected"
+                ]["status"] in ("scheduled_created", "needs_input")
                 if mode == "live":
-                    paid_calls += 1
-                    candidate = await provider(payload, case["context"])
-                    if candidate.get("extractionSchemaInvalid"):
-                        raise ValueError("Invalid extraction")
-                    extracted = candidate
-                    raw = extracted["raw"]
-                enriched = (
-                    enrich_extraction(
-                        raw, case["text"], case["context"], case.get("history")
+                    if is_scheduled_case and hasattr(provider, "with_tool"):
+                        owner_email = case["context"]["currentUserEmail"]
+
+                        async def mock_persist(
+                            schedule: JSON, _owner: str = owner_email
+                        ) -> JSON:
+                            return {
+                                "scheduledExpense": {
+                                    "id": "00000000-0000-4000-8000-000000000001",
+                                    "owner_email": _owner,
+                                    **schedule,
+                                    "timezone": "Asia/Taipei",
+                                    "status": "pending",
+                                    "created_expense_id": None,
+                                    "created_at": "2026-10-18T00:00:00Z",
+                                    "updated_at": "2026-10-18T00:00:00Z",
+                                },
+                                "replayed": False,
+                            }
+
+                        tool = ScheduledExpenseTool(case["context"], mock_persist)
+                        paid_calls += 1
+                        candidate = await provider.with_tool(
+                            payload, case["context"], scheduled_tool=tool
+                        )
+                        if tool.calls > 0:
+                            paid_calls += 1
+                        extracted = candidate
+                        if tool.written and tool.created is not None:
+                            result = {
+                                "status": "scheduled_created",
+                                "scheduledExpense": tool.created["scheduledExpense"],
+                            }
+                            raw = tool.created["scheduledExpense"]
+                        elif tool.calls > 0:
+                            result = {
+                                "status": "needs_input",
+                                "issues": tool.issues,
+                                "question": extracted.get("reply")
+                                or fallback_scheduled_question(tool.issues),
+                            }
+                            raw = None
+                        else:
+                            if candidate.get("extractionSchemaInvalid"):
+                                raise ValueError("Invalid extraction")
+                            raw = extracted["raw"]
+                            enriched = (
+                                enrich_extraction(
+                                    raw,
+                                    case["text"],
+                                    case["context"],
+                                    case.get("history"),
+                                )
+                                if isinstance(raw, dict)
+                                else raw
+                            )
+                            result = (
+                                {"status": "reply"}
+                                if extracted.get("intent") == "reply"
+                                else normalize_extraction(enriched, case["context"])
+                            )
+                    else:
+                        paid_calls += 1
+                        candidate = await provider(payload, case["context"])
+                        if candidate.get("extractionSchemaInvalid"):
+                            raise ValueError("Invalid extraction")
+                        extracted = candidate
+                        raw = extracted["raw"]
+                        enriched = (
+                            enrich_extraction(
+                                raw, case["text"], case["context"], case.get("history")
+                            )
+                            if isinstance(raw, dict)
+                            else raw
+                        )
+                        result = (
+                            {"status": "reply"}
+                            if extracted.get("intent") == "reply"
+                            else normalize_extraction(enriched, case["context"])
+                        )
+                else:
+                    enriched = (
+                        enrich_extraction(
+                            raw, case["text"], case["context"], case.get("history")
+                        )
+                        if isinstance(raw, dict)
+                        else raw
                     )
-                    if isinstance(raw, dict)
-                    else raw
-                )
-                result = (
-                    {"status": "reply"}
-                    if extracted.get("intent") == "reply"
-                    else normalize_extraction(enriched, case["context"])
-                )
+                    result = (
+                        {"status": "reply"}
+                        if extracted.get("intent") == "reply"
+                        else normalize_extraction(enriched, case["context"])
+                    )
             except Exception:
                 error = "provider_error"
                 raw = None
                 result = {"status": "rejected", "issues": []}
-            score = {
-                **score_case(
-                    case["expected"], raw, result, semantic_rejection=mode == "live"
-                ),
-                "inputTokens": extracted.get("inputTokens"),
-                "outputTokens": extracted.get("outputTokens"),
-                "elapsedMs": (time.monotonic() - start) * 1000,
-            }
+            if case["expected"]["status"] in ("scheduled_created", "needs_input"):
+                expected = case["expected"]
+                if expected["status"] == "scheduled_created":
+                    row = result.get("scheduledExpense") or {}
+                    expected_fields = expected.get("fields", {})
+                    note_words = expected.get("noteContains", [])
+                    matched = (
+                        result["status"] == "scheduled_created"
+                        and all(row.get(k) == v for k, v in expected_fields.items())
+                        and (
+                            not note_words
+                            or (
+                                isinstance(row.get("note"), str)
+                                and all(w in row["note"] for w in note_words)
+                            )
+                        )
+                    )
+                else:
+                    actual_issues = {
+                        f"{i['field']}:{i['code']}" for i in result.get("issues", [])
+                    }
+                    expected_issues = {
+                        f"{i['field']}:{i['code']}" for i in expected.get("issues", [])
+                    }
+                    matched = (
+                        result["status"] == "needs_input"
+                        and expected_issues <= actual_issues
+                    )
+                score = {
+                    "expectedEligible": False,
+                    "baselineEligible": False,
+                    "harnessEligible": False,
+                    "baselineFields": 0,
+                    "harnessFields": 0,
+                    "commonFields": 0,
+                    "derivedFields": 0,
+                    "derivedTotal": 0,
+                    "rejectionCorrect": False,
+                    "scheduledCorrect": matched,
+                    "inputTokens": extracted.get("inputTokens"),
+                    "outputTokens": extracted.get("outputTokens"),
+                    "elapsedMs": (time.monotonic() - start) * 1000,
+                }
+            else:
+                score = {
+                    **score_case(
+                        case["expected"], raw, result, semantic_rejection=mode == "live"
+                    ),
+                    "inputTokens": extracted.get("inputTokens"),
+                    "outputTokens": extracted.get("outputTokens"),
+                    "elapsedMs": (time.monotonic() - start) * 1000,
+                }
             if case["expected"]["status"] == "reply":
                 score["replyCorrect"] = result["status"] == "reply" and all(
                     any(term in extracted["reply"] for term in group)
@@ -455,7 +615,7 @@ async def main() -> None:
     root = (await asyncio.to_thread(Path(__file__).resolve)).parent.parent
     case_path, cases = load_cases(args.mode)
     case_text = case_path.read_text()
-    validate_options(args.mode, args.runs, args.max_calls, len(cases))
+    validate_options(args.mode, args.runs, args.max_calls, len(cases), cases=cases)
 
     def price(name: str) -> float | None:
         return float(os.environ[name]) if os.environ.get(name) else None

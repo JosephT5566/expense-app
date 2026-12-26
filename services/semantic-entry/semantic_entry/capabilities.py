@@ -2,12 +2,12 @@
 
 from .contracts import MAX_DRAFTS, MAX_IMAGES, MAX_REPLY
 
-CAPABILITIES_VERSION = 1
+CAPABILITIES_VERSION = 2
 CAPABILITIES = (
     f"【JoPie AI 記帳】支援單筆或多筆文字支出、每次最多 {MAX_IMAGES} 張收據圖片，收據預設按品項拆分。"
     f"單筆完整支出可直接記帳；資料不足時可能追問，多筆或未完成的支出可產生最多 {MAX_DRAFTS} 筆草稿。"
     "草稿可手動編輯或連續對話修訂，修訂不重讀原圖，確認後才記帳。支援個人與家庭分攤。"
-    "AI 記帳限已發生的正整數新臺幣支出，不支援退款、建立排程或外幣自動換算。\n"
+    "支援已發生的正整數新臺幣支出，也支援建立單次未來與週期排程支出；不支援退款或外幣自動換算。\n"
 )
 GUIDANCE = CAPABILITIES + (
     "【意圖】依最新使用者文字（追問時為 history 最後的回答）的主要意圖決定，混合需求亦同。"

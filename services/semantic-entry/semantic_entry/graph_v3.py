@@ -113,7 +113,7 @@ async def invoke_v3(
             on_correction,
             version3=True,
         )
-        if result["status"] == "created":
+        if result["status"] == "created" and "expense" in result:
             result = {k: v for k, v in result.items() if k != "expense"} | {
                 "expenses": [result["expense"]]
             }

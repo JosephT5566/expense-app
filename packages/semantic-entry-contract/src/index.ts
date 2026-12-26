@@ -1,5 +1,5 @@
-import type { ExpenseRow } from '../../../src/lib/types/expense';
-export type { ExpenseRow };
+import type { ExpenseRow, ScheduledExpenseRow } from '../../../src/lib/types/expense';
+export type { ExpenseRow, ScheduledExpenseRow };
 export interface ClarificationTurn {
 	question: string;
 	answer: string;
@@ -41,6 +41,7 @@ export interface ModelExtraction {
 export type IssueCode =
 	| 'missing'
 	| 'invalid'
+	| 'not_future'
 	| 'unknown_member'
 	| 'ambiguous_member'
 	| 'unsupported'
@@ -97,6 +98,7 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const codes: IssueCode[] = [
 	'missing',
 	'invalid',
+	'not_future',
 	'unknown_member',
 	'ambiguous_member',
 	'unsupported',
@@ -578,6 +580,14 @@ export type SemanticResponseV3 =
 	  }
 	| {
 			reply?: string;
+			status: 'scheduled_created';
+			requestId: string;
+			scheduledExpense: ScheduledExpenseRow;
+			replayed: boolean;
+			metadata: Metadata;
+	  }
+	| {
+			reply?: string;
 			status: 'drafts';
 			requestId: string;
 			drafts: Draft[];
@@ -593,6 +603,12 @@ export type SemanticResponseV3 =
 	| (Extract<SemanticResponse, { status: 'needs_input' }> & { reply?: string });
 export type StatusResponseV3 =
 	| { status: 'completed'; requestId: string; expenses: ExpenseRow[]; replayed: true }
+	| {
+			status: 'completed';
+			requestId: string;
+			scheduledExpense: ScheduledExpenseRow;
+			replayed: true;
+	  }
 	| Extract<StatusResponse, { status: 'not_found' }>;
 export type SemanticStreamEventV3 =
 	| Exclude<SemanticStreamEvent, { type: 'result' }>
@@ -875,6 +891,100 @@ function parseReply(raw: unknown): string {
 	}
 	return value;
 }
+export function parseScheduledExpenseRow(raw: unknown): ScheduledExpenseRow {
+	const r = object(raw);
+	exactKeys(
+		r,
+		[
+			'id',
+			'owner_email',
+			'payer_email',
+			'note',
+			'amount',
+			'currency',
+			'scheduled_for',
+			'timezone',
+			'scope',
+			'shares_json',
+			'kind',
+			'status',
+			'created_at',
+			'updated_at'
+		],
+		[
+			'category_id',
+			'recurrence_rule',
+			'recurrence_weekday',
+			'recurrence_month_day',
+			'created_expense_id'
+		]
+	);
+	requestId(r.id);
+	emailV3(r.owner_email);
+	emailV3(r.payer_email);
+	string(r.note);
+	const amount = integer(r.amount, 1);
+	if (r.currency !== 'TWD' || r.timezone !== 'Asia/Taipei' || r.status !== 'pending') {
+		throw new Error('Invalid scheduled expense');
+	}
+	if (r.scope !== 'personal' && r.scope !== 'household') {
+		throw new Error('Invalid scope');
+	}
+	timestamp(r.scheduled_for);
+	timestamp(r.created_at);
+	timestamp(r.updated_at);
+	const shares = object(r.shares_json);
+	const shareEntries = Object.entries(shares);
+	if (
+		!shareEntries.length ||
+		(r.scope === 'personal' && shareEntries.length !== 1) ||
+		(r.scope === 'household' && shareEntries.length < 2) ||
+		shareEntries.some(([email, share]) => {
+			emailV3(email);
+			return integer(share) < 0;
+		})
+	) {
+		throw new Error('Invalid shares');
+	}
+	if (shareEntries.reduce((sum, [, share]) => sum + Number(share), 0) !== amount) {
+		throw new Error('Invalid share sum');
+	}
+	if (r.category_id !== undefined && r.category_id !== null) {
+		string(r.category_id);
+	}
+	if (r.created_expense_id !== undefined && r.created_expense_id !== null) {
+		throw new Error('Invalid created expense id');
+	}
+	const rule = r.recurrence_rule ?? null;
+	const weekday = r.recurrence_weekday ?? null;
+	const monthDay = r.recurrence_month_day ?? null;
+	if (r.kind === 'one_time') {
+		if (rule !== null || weekday !== null || monthDay !== null) {
+			throw new Error('Invalid one_time recurrence');
+		}
+	} else if (r.kind === 'recurring') {
+		if (rule === 'daily') {
+			if (weekday !== null || monthDay !== null) {
+				throw new Error('Invalid daily recurrence');
+			}
+		} else if (rule === 'weekly') {
+			const w = integer(weekday, 0);
+			if (w > 6 || monthDay !== null) {
+				throw new Error('Invalid weekly recurrence');
+			}
+		} else if (rule === 'monthly') {
+			const d = integer(monthDay, 1);
+			if (d > 31 || weekday !== null) {
+				throw new Error('Invalid monthly recurrence');
+			}
+		} else {
+			throw new Error('Invalid recurrence rule');
+		}
+	} else {
+		throw new Error('Invalid kind');
+	}
+	return r as unknown as ScheduledExpenseRow;
+}
 export function parseResponseV3(raw: unknown): SemanticResponseV3 {
 	const r = object(raw);
 	const id = requestId(r.requestId);
@@ -908,6 +1018,24 @@ export function parseResponseV3(raw: unknown): SemanticResponseV3 {
 			expenses: listV3(r.expenses, MAX_DRAFTS, parseExpenseRow),
 			replayed: r.replayed,
 			metadata: r.metadata === null ? null : metadataV3(r.metadata)
+		};
+	}
+	if (r.status === 'scheduled_created') {
+		exactKeys(
+			r,
+			['status', 'requestId', 'scheduledExpense', 'replayed', 'metadata'],
+			['reply']
+		);
+		if (typeof r.replayed !== 'boolean') {
+			throw new Error('Invalid replay');
+		}
+		return {
+			status: 'scheduled_created',
+			requestId: id,
+			...reminder,
+			scheduledExpense: parseScheduledExpenseRow(r.scheduledExpense),
+			replayed: r.replayed,
+			metadata: metadataV3(r.metadata)
 		};
 	}
 	if (r.status === 'drafts') {
@@ -959,10 +1087,19 @@ export function parseStatusResponseV3(raw: unknown): StatusResponseV3 {
 	if (r.status === 'not_found') {
 		return parseStatusResponse(r) as Extract<StatusResponse, { status: 'not_found' }>;
 	}
-	exactKeys(r, ['status', 'requestId', 'expenses', 'replayed']);
 	if (r.status !== 'completed' || r.replayed !== true) {
 		throw new Error('Invalid completed');
 	}
+	if (Object.hasOwn(r, 'scheduledExpense')) {
+		exactKeys(r, ['status', 'requestId', 'scheduledExpense', 'replayed']);
+		return {
+			status: 'completed',
+			requestId: requestId(r.requestId),
+			scheduledExpense: parseScheduledExpenseRow(r.scheduledExpense),
+			replayed: true
+		};
+	}
+	exactKeys(r, ['status', 'requestId', 'expenses', 'replayed']);
 	return {
 		status: 'completed',
 		requestId: requestId(r.requestId),

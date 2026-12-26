@@ -224,3 +224,63 @@ def test_model_note_keywords_allow_harmless_wording_but_require_description():
         assert score["harnessFields"] == matched
         assert score["baselineFields"] == matched
         assert score["commonFields"] == 2
+
+
+async def test_scheduled_eval_cap_enforced_before_provider_calls():
+    from semantic_entry.evaluation import load_cases
+
+    _, models = load_cases("live")
+    assert len(models) == 37
+    # 29 non-scheduled * 1 + 8 scheduled * 2 = 45 calls per run -> 3 runs = 135 > 120
+    provider = AsyncMock(side_effect=AssertionError("provider must not be called"))
+    with pytest.raises(ValueError, match="120"):
+        await run_evaluation("live", 3, 120, models, provider)
+    provider.assert_not_awaited()
+
+
+async def test_scheduled_eval_uses_mock_tool_with_no_db_writes():
+    from semantic_entry.evaluation import load_cases
+
+    _, models = load_cases("live")
+    one_time = next(c for c in models if c["id"] == "scheduled-one-time-complete")
+
+    class FakeToolProvider:
+        async def with_tool(self, payload, context, tool=None, *, scheduled_tool=None):
+            assert scheduled_tool is not None
+            res = await scheduled_tool.execute(
+                kind="one_time",
+                note="訂金",
+                amount=3000,
+                currency="TWD",
+                date="2026-10-25",
+                recurrenceRule=None,
+                recurrenceWeekday=None,
+                recurrenceMonthDay=None,
+                payerId=None,
+                scope="personal",
+                splitMemberIds=None,
+                categoryId="00000004-1111-4111-8111-111111111111",
+                shares=None,
+                splitRatio=None,
+                splitDifference=None,
+                amountBasis=None,
+                unitAmount=None,
+                participantCount=None,
+            )
+            assert res["ok"] is True
+            return {
+                "raw": None,
+                "intent": "reply",
+                "reply": "已建立排程。",
+                "model": "synthetic",
+                "inputTokens": 10,
+                "outputTokens": 5,
+            }
+
+    result = await run_evaluation("live", 1, 120, [one_time], FakeToolProvider())
+    assert result["paidCalls"] == 2
+    assert result["summary"]["scheduledCorrect"] == {
+        "numerator": 1,
+        "denominator": 1,
+        "value": 1.0,
+    }

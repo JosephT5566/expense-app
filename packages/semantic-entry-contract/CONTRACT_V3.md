@@ -43,6 +43,7 @@ state 區分 recognized、unrecognized、missing、explicit_null。
 
 response 都包含 `status`、`requestId`。
 `created` 回傳 1–20 筆 `expenses`、`replayed`、可為 null 的 `metadata`；
+`scheduled_created` 回傳單筆 `scheduledExpense`（`ScheduledExpenseRow`，`status: "pending"`、`timezone: "Asia/Taipei"`、`currency: "TWD"`、`created_expense_id: null`、鍵集合與 `kind`／週期欄位組合須合法）、`replayed`、`metadata` 與可選 `reply`；
 `drafts` 回傳草稿、`reason: multiple | incomplete` 與 metadata。
 `needs_input` 包含 question／issues，可附 UUID `questionId`、最多 100 個 `{id,label}` 的 `options`、
 布林 `allowFreeText` 與 `purpose`。label 為 1–80 字元，不可重複 option id；空 options 必須搭配 `allowFreeText:true`。
@@ -53,10 +54,10 @@ response 都包含 `status`、`requestId`。
 帶有 token 的請求須有非空 `history`。請求與回應的 token 均限 1–4096 個字元，僅允許 `[A-Za-z0-9_.-]`。
 通過格式檢查後，只有 System One 模式為 `on` 且已設定簽章金鑰與版本時才使用 token，其餘情況忽略。
 
-`rejected` 包含 issues，可附逐草稿 draftIssues。
-狀態查詢為 `completed`（expenses、replayed:true）或 `not_found`。
+`rejected` 包含 issues（可含 `not_future`），可附逐草稿 draftIssues。
+狀態查詢為 `completed`（`expenses` 或 `scheduledExpense` 二擇一，搭配 `replayed:true`）或 `not_found`。
 SSE `result` 使用上述 v3 response；其餘事件為 `analysis_delta`、
-`persisting`、`error`。analysis_delta 包含 requestId／非負整數 seq／1–200 字元 text；
+`persisting`、`error`。純文字 `analyze` 提供排程工具時不走串流分析（不送 `analysis_delta`）；
 persisting 包含 status／requestId；error 包含 `{error:{code,uncertain}}`。
 
 ## v4 input_hash
@@ -93,6 +94,18 @@ household 接受自訂整數分攤，成員須屬於當下 allowed members；平
 直接回原 expenses 並帶 `replayed:true`，不會重新驗證 p_expenses。
 已知限制：單筆 RPC 對格式錯誤的 ts、category_id 或超大金額會拋出原生錯誤。
 
+## 排程支出 RPC
+
+簽章：`public.create_semantic_scheduled_expense(p_request_id uuid, p_input_hash text, p_schedule jsonb) returns jsonb`。
+成功回傳 `{scheduledExpense, replayed}`；寫入 `scheduled_expenses` 並將 `{"scheduled": true, "scheduledExpense": <row>}` 存進 `semantic_entry_requests.result`（`expense_id` 維持 `null`）。
+`owner_email` 一律取自已驗證 JWT email，拒絕 `p_schedule` 含 `owner_email`/`ownerEmail`（PT422）；強制 `timezone='Asia/Taipei'`、`status='pending'`、`created_expense_id=null`、`currency='TWD'`。
+新增 migration `202612260001_semantic_scheduled_expense.sql`（草稿，需由 operator 套用並確認正式環境 schema/RLS）。
+
+部署順序：
+
+1. 先由 operator 套用 migration `202612260001_semantic_scheduled_expense.sql`，再部署新後端（RPC 不存在時後端回資料庫錯誤，不退回直接 insert）。
+2. 先部署能解析 `scheduled_created` 與排程狀態查詢的前端，再部署會回傳 `scheduled_created` 的後端（舊版 `parseResponseV3` 會拒絕新 status）。
+
 ## HTTP 協商、期限與 requestId
 
 `POST /semantic-entry` 使用 `Authorization: Bearer <Supabase session access token>` 與 JSON body。
@@ -115,7 +128,8 @@ Cloud Run 設定 90s／1Gi；圖片 analyze 的服務 deadline 目前是 85s（�
 
 `GET /semantic-entry/:requestId` 使用同一 Bearer，並以
 `Accept: application/json; semantic-version=3` 協商陣列回應。
-完成時為 `{status:"completed",requestId,expenses,replayed:true}`；
+完成時為 `{status:"completed",requestId,expenses,replayed:true}` 或 `{status:"completed",requestId,scheduledExpense,replayed:true}`；
+舊版單筆查詢遇到排程快照時回 HTTP 409 `unsupported_version`。
 查無快照為 `{status:"not_found",requestId}`，不代表已取消或未寫入。
 草稿與續談不是已完成 ledger 紀錄；status 不回傳草稿。查詢不呼叫模型或消耗 quota。
 瀏覽器以帳號範圍內的 localStorage 保存 chat page 對話、history、當前 needs_input、草稿、完整重試 payload 與 GCS 物件路徑，自首次送出起保存 1 日（24 小時）；不保存 blob 預覽或未上傳的本機檔案。是否完成只由狀態 GET 判定，已完成對話唯讀。

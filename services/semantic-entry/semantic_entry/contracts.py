@@ -304,6 +304,7 @@ DRAFT_CODES = (
 ISSUE_CODES = (
     "missing",
     "invalid",
+    "not_future",
     "unknown_member",
     "ambiguous_member",
     "unsupported",
@@ -593,6 +594,98 @@ def issues_v3(raw: Any, extended: bool = True) -> list[JSON]:
     return list_v3(raw, MAX_SAFE_INTEGER, issue)
 
 
+def parse_scheduled_expense_row(raw: Any) -> JSON:
+    r = object_(raw)
+    exact_keys(
+        r,
+        [
+            "id",
+            "owner_email",
+            "payer_email",
+            "note",
+            "amount",
+            "currency",
+            "scheduled_for",
+            "timezone",
+            "scope",
+            "shares_json",
+            "kind",
+            "status",
+            "created_at",
+            "updated_at",
+        ],
+        [
+            "category_id",
+            "recurrence_rule",
+            "recurrence_weekday",
+            "recurrence_month_day",
+            "created_expense_id",
+        ],
+    )
+    request_id(r["id"])
+    email_v3(r["owner_email"])
+    email_v3(r["payer_email"])
+    string(r["note"])
+    if not safe_integer(r["amount"], 1):
+        raise ValueError("Invalid amount")
+    if (
+        r["currency"] != "TWD"
+        or r["timezone"] != "Asia/Taipei"
+        or r["status"] != "pending"
+    ):
+        raise ValueError("Invalid scheduled expense")
+    if r["scope"] not in ("personal", "household"):
+        raise ValueError("Invalid scope")
+    for key in ("scheduled_for", "created_at", "updated_at"):
+        timestamp(r[key])
+    shares = object_(r["shares_json"])
+    if (
+        not shares
+        or (r["scope"] == "personal" and len(shares) != 1)
+        or (r["scope"] == "household" and len(shares) < 2)
+    ):
+        raise ValueError("Invalid shares")
+    for email, value in shares.items():
+        email_v3(email)
+        if not safe_integer(value):
+            raise ValueError("Invalid shares")
+    if sum(shares.values()) != r["amount"]:
+        raise ValueError("Invalid share sum")
+    if r.get("category_id") is not None:
+        string(r["category_id"])
+    if r.get("created_expense_id") is not None:
+        raise ValueError("Invalid created expense id")
+    rule = r.get("recurrence_rule")
+    weekday = r.get("recurrence_weekday")
+    month_day = r.get("recurrence_month_day")
+    if r["kind"] == "one_time":
+        if rule is not None or weekday is not None or month_day is not None:
+            raise ValueError("Invalid one_time recurrence")
+    elif r["kind"] == "recurring":
+        if rule == "daily":
+            if weekday is not None or month_day is not None:
+                raise ValueError("Invalid daily recurrence")
+        elif rule == "weekly":
+            if (
+                not safe_integer(weekday, 0)
+                or int(weekday) > 6  # type: ignore[arg-type]
+                or month_day is not None
+            ):
+                raise ValueError("Invalid weekly recurrence")
+        elif rule == "monthly":
+            if (
+                not safe_integer(month_day, 1)
+                or int(month_day) > 31  # type: ignore[arg-type]
+                or weekday is not None
+            ):
+                raise ValueError("Invalid monthly recurrence")
+        else:
+            raise ValueError("Invalid recurrence rule")
+    else:
+        raise ValueError("Invalid kind")
+    return r
+
+
 def parse_response_v3(raw: Any) -> JSON:
     r = object_(raw)
     result: JSON = {
@@ -614,6 +707,19 @@ def parse_response_v3(raw: Any) -> JSON:
             expenses=list_v3(r["expenses"], MAX_DRAFTS, parse_expense_row),
             replayed=r["replayed"],
             metadata=None if r["metadata"] is None else metadata_v3(r["metadata"]),
+        )
+    elif r.get("status") == "scheduled_created":
+        exact_keys(
+            r,
+            ["status", "requestId", "scheduledExpense", "replayed", "metadata"],
+            ["reply"],
+        )
+        if type(r["replayed"]) is not bool:
+            raise ValueError("Invalid replay")
+        result.update(
+            scheduledExpense=parse_scheduled_expense_row(r["scheduledExpense"]),
+            replayed=r["replayed"],
+            metadata=metadata_v3(r["metadata"]),
         )
     elif r.get("status") == "drafts":
         exact_keys(
@@ -697,9 +803,17 @@ def parse_status_response_v3(raw: Any) -> JSON:
     if r.get("status") == "not_found":
         exact_keys(r, ["status", "requestId"])
         return {"status": "not_found", "requestId": identifier}
-    exact_keys(r, ["status", "requestId", "expenses", "replayed"])
-    if r["status"] != "completed" or r["replayed"] is not True:
+    if r.get("status") != "completed" or r.get("replayed") is not True:
         raise ValueError("Invalid completed")
+    if "scheduledExpense" in r:
+        exact_keys(r, ["status", "requestId", "scheduledExpense", "replayed"])
+        return {
+            "status": "completed",
+            "requestId": identifier,
+            "scheduledExpense": parse_scheduled_expense_row(r["scheduledExpense"]),
+            "replayed": True,
+        }
+    exact_keys(r, ["status", "requestId", "expenses", "replayed"])
     return {
         "status": "completed",
         "requestId": identifier,
