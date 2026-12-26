@@ -198,10 +198,11 @@ def validate_scheduled_args(
             or any(not isinstance(i, str) for i in r["splitMemberIds"])
         ):
             raise ValueError("Invalid splitMemberIds")
+        custom_shares = False
         if request is not None:
             from .clarification import apply_answers
 
-            r, trusted, _ = apply_answers(r, request, ctx, scheduled=True)
+            r, trusted, custom_shares = apply_answers(r, request, ctx, scheduled=True)
             if not trusted:
                 return {
                     "status": "invalid",
@@ -328,21 +329,25 @@ def validate_scheduled_args(
             if len(resolved_members) == len(ids) and len(set(emails)) != len(ids):
                 issue("splitMemberIds", "invalid")
             elif len(resolved_members) == len(ids) and safe_integer(r["amount"], 1):
-                computed, code = split_shares(r, r["amount"], emails, ctx)
-                if code:
-                    issue(
-                        "members"
-                        if code in ("unknown_member", "ambiguous_member")
-                        else "shares",
-                        code,
-                    )
-                    split_context = {
-                        "amount": int(r["amount"]),
-                        "emails": emails,
-                        "difference": r.get("splitDifference"),
-                    }
-                elif computed is not None:
-                    shares = computed
+                if custom_shares and r.get("shares") is None:
+                    issue("shares", "custom_required")
+                else:
+                    computed, code = split_shares(r, r["amount"], emails, ctx)
+                    if code:
+                        issue(
+                            "members"
+                            if code in ("unknown_member", "ambiguous_member")
+                            else "shares",
+                            code,
+                        )
+                        if not custom_shares:
+                            split_context = {
+                                "amount": int(r["amount"]),
+                                "emails": emails,
+                                "difference": r.get("splitDifference"),
+                            }
+                    elif computed is not None:
+                        shares = computed
 
     # Kind, recurrence, and date (always using server context.today, never referenceDate)
     today_str = ctx.get("today", "")
@@ -449,41 +454,6 @@ def validate_scheduled_args(
         "schedule": schedule,
         "scheduledDate": scheduled_day.isoformat(),
     }
-
-
-_FIELD_LABELS = {
-    "kind": "排程類型（單次或週期）",
-    "date": "預定日期",
-    "recurrenceRule": "重複週期（每天、每週或每月）",
-    "recurrenceWeekday": "每週的星期幾",
-    "recurrenceMonthDay": "每月的幾號",
-    "note": "支出內容",
-    "amount": "金額",
-    "currency": "幣別（目前僅支援新臺幣）",
-    "categoryId": "分類",
-    "payerId": "付款人",
-    "splitMemberIds": "分攤成員",
-    "shares": "分攤金額",
-    "members": "成員",
-    "sharedIntent": "是否為共同分攤",
-    "amountBasis": "總額或單價",
-}
-
-
-def fallback_scheduled_question(issues: list[JSON]) -> str:
-    """Generate a concise Traditional Chinese follow-up when model reply is unusable."""
-    if any(i["field"] == "date" and i["code"] == "not_future" for i in issues):
-        return "單次排程需要未來的日期，請提供明天以後的日期，或改記為一般已發生支出。"
-    if any(i["field"] == "currency" and i["code"] == "unsupported" for i in issues):
-        return "目前排程僅支援新臺幣（TWD），請提供新臺幣金額。"
-    labels = []
-    for item in issues:
-        label = _FIELD_LABELS.get(item["field"])
-        if label and label not in labels:
-            labels.append(label)
-    if labels:
-        return f"請補充或確認這筆排程的{'、'.join(labels[:3])}。"
-    return "請補充這筆排程的必要資訊（日期、金額、內容與分類）。"
 
 
 class ScheduledExpenseTool:

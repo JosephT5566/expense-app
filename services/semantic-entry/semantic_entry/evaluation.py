@@ -361,6 +361,7 @@ async def run_evaluation(
                             if not tool.trusted:
                                 result = {
                                     "status": "rejected",
+                                    "requestId": request["requestId"],
                                     "issues": [{"field": "history", "code": "invalid"}],
                                 }
                             else:
