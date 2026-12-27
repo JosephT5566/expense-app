@@ -33,6 +33,33 @@ QUESTIONS = {
     "shares": "請確認每人的整數分攤金額。",
 }
 ENTITY_FIELDS = ("payerId", "members", "splitMemberIds", "categoryId")
+SCHEDULED_QUESTIONS = {
+    **QUESTIONS,
+    "kind": "這筆排程是單次未來支出，還是週期排程？",
+    "recurrenceRule": "這筆週期排程要多久重複一次？",
+    "recurrenceWeekday": "這筆每週排程要在星期幾執行？",
+    "recurrenceMonthDay": "這筆每月排程要在每月的幾號執行？請輸入 1 到 31 的整數。",
+    "date": "這筆排程預定在哪一天執行？請提供未來的完整年月日。",
+}
+SCHEDULED_KIND_OPTIONS = (
+    ("kind:one_time", "單次未來支出"),
+    ("kind:recurring", "週期排程"),
+)
+RECURRENCE_RULE_OPTIONS = (
+    ("recurrence:daily", "每天"),
+    ("recurrence:weekly", "每週"),
+    ("recurrence:monthly", "每月"),
+)
+RECURRENCE_WEEKDAY_OPTIONS = (
+    ("weekday:0", "週日"),
+    ("weekday:1", "週一"),
+    ("weekday:2", "週二"),
+    ("weekday:3", "週三"),
+    ("weekday:4", "週四"),
+    ("weekday:5", "週五"),
+    ("weekday:6", "週六"),
+)
+SCHEDULED_OPTION_FIELDS = ("kind", "recurrenceRule", "recurrenceWeekday")
 SHARED_INTENT_OPTIONS = (
     ("shared:together", "是，兩人分攤（{name}付款）"),
     ("shared:more", "還有其他人一起分攤"),
@@ -148,13 +175,29 @@ def amount_basis_options(amount: int) -> list[JSON]:
     ]
 
 
+def scheduled_options(field: str) -> list[JSON]:
+    pairs = (
+        SCHEDULED_KIND_OPTIONS
+        if field == "kind"
+        else RECURRENCE_RULE_OPTIONS
+        if field == "recurrenceRule"
+        else RECURRENCE_WEEKDAY_OPTIONS
+        if field == "recurrenceWeekday"
+        else ()
+    )
+    return [{"id": option_id, "label": label} for option_id, label in pairs]
+
+
 def contextual_question(
     field: str,
     context: JSON,
     split: JSON | None = None,
     extraction: JSON | None = None,
+    *,
+    scheduled: bool = False,
+    issue_code: str | None = None,
 ) -> str:
-    question = QUESTIONS[field]
+    question = (SCHEDULED_QUESTIONS if scheduled else QUESTIONS)[field]
     if field == "sharedIntent":
         name = _payer_display_name(context, extraction)
         question = f"{name}付了這筆錢。這是你和{name}一起的支出嗎？"
@@ -166,9 +209,27 @@ def contextual_question(
         amount = int(amount) if amount else 0
         question = f"{amount} 元是每人還是總額？"
     if field == "date":
-        baseline = context.get("referenceDate", context.get("today"))
-        if baseline:
-            question = f"這筆支出實際發生在哪一天？本次「今天」固定為 {baseline}（台灣日期）；也可提供完整年月日。"
+        if scheduled:
+            today = context.get("today")
+            if issue_code == "not_future":
+                if (extraction or {}).get("kind") == "recurring":
+                    question = (
+                        f"排程開始日期不能早於今天（{today}，台灣日期），請提供今天或未來的完整年月日。"
+                        if today
+                        else "排程開始日期不能早於今天，請提供今天或未來的完整年月日。"
+                    )
+                else:
+                    question = (
+                        f"排程日期必須晚於今天（{today}，台灣日期），請提供未來的完整年月日。"
+                        if today
+                        else "排程日期必須晚於今天，請提供未來的完整年月日。"
+                    )
+            elif today:
+                question = f"這筆排程預定在哪一天執行？請提供晚於今天（{today}，台灣日期）的完整年月日。"
+        else:
+            baseline = context.get("referenceDate", context.get("today"))
+            if baseline:
+                question = f"這筆支出實際發生在哪一天？本次「今天」固定為 {baseline}（台灣日期）；也可提供完整年月日。"
     if field == "shares" and split is not None:
         difference = split.get("difference")
         question = f"總額 {int(split['amount'])} 元"
@@ -195,6 +256,8 @@ def make_question(
     turn: int | None = None,
     split: JSON | None = None,
     extraction: JSON | None = None,
+    scheduled: bool = False,
+    issue_code: str | None = None,
 ) -> JSON:
     index = len(request.get("history", [])) if turn is None else turn
     if field == "amountBasis":
@@ -217,9 +280,18 @@ def make_question(
         if field == "sharedIntent"
         else amount_basis_options(basis_amount)
         if field == "amountBasis"
+        else scheduled_options(field)
+        if scheduled and field in SCHEDULED_OPTION_FIELDS
         else []
     )
-    question = contextual_question(field, context, split, extraction)
+    question = contextual_question(
+        field,
+        context,
+        split,
+        extraction,
+        scheduled=scheduled,
+        issue_code=issue_code,
+    )
     if 0 < len(options) <= 4:
         # Four labels of at most 80 characters must also fit the legacy 300-character question.
         budget = max(1, (300 - len(question) - 20) // len(options))
@@ -284,11 +356,16 @@ def log_truncation(result: JSON, context: JSON) -> None:
 
 
 def clarification_result(
-    validation: JSON, request: JSON, context: JSON | None = None
+    validation: JSON,
+    request: JSON,
+    context: JSON | None = None,
+    *,
+    scheduled: bool = False,
 ) -> JSON:
     issues = validation["issues"]
+    allowed_questions = SCHEDULED_QUESTIONS if scheduled else QUESTIONS
     repairable = bool(issues) and all(
-        i["field"] in QUESTIONS and i["code"] != "configuration" for i in issues
+        i["field"] in allowed_questions and i["code"] != "configuration" for i in issues
     )
     if repairable and len(request.get("history", [])) < 3:
         first = first_issue(issues)
@@ -301,16 +378,34 @@ def clarification_result(
                 "requestId": request["requestId"],
                 "issues": issues,
             }
+        field = first["field"]
+        extraction = validation.get("extraction")
+        if scheduled and isinstance(extraction, dict):
+            kind = extraction.get("kind")
+            rule = extraction.get("recurrenceRule")
+            if kind == "one_time" and field in (
+                "recurrenceRule",
+                "recurrenceWeekday",
+                "recurrenceMonthDay",
+            ):
+                field = "kind"
+            elif kind == "recurring" and (
+                (field == "recurrenceWeekday" and rule != "weekly")
+                or (field == "recurrenceMonthDay" and rule != "monthly")
+            ):
+                field = "recurrenceRule"
         return {
             "status": "needs_input",
             "requestId": request["requestId"],
             "issues": issues,
             **make_question(
-                first["field"],
+                field,
                 request,
                 context or {},
                 split=validation.get("splitContext"),
-                extraction=validation.get("extraction"),
+                extraction=extraction,
+                scheduled=scheduled,
+                issue_code=first["code"] if field == first["field"] else None,
             ),
         }
     return {"status": "rejected", "requestId": request["requestId"], "issues": issues}
@@ -344,7 +439,12 @@ def split_context(raw: JSON, context: JSON, question: str = "") -> JSON | None:
 
 
 def apply_answers(
-    raw: JSON, request: JSON, context: JSON, *, historical: JSON | None = None
+    raw: JSON,
+    request: JSON,
+    context: JSON,
+    *,
+    historical: JSON | None = None,
+    scheduled: bool = False,
 ) -> tuple[JSON, bool, bool]:
     """Validate option IDs against fresh options; apply trusted IDs without model guessing.
 
@@ -361,14 +461,32 @@ def apply_answers(
         # Keep those protected even if a new extraction changes the payer,
         # amount or split and we can no longer reproduce the original labels.
         option_only = "\n1. " in turn["question"]
-        candidates: list[tuple[str, JSON | None]] = [
-            (field, None) for field in (*ENTITY_FIELDS, "sharedIntent", "amountBasis")
+        candidates: list[tuple[str, JSON | None, JSON | None]] = [
+            (field, None, None)
+            for field in (
+                *ENTITY_FIELDS,
+                "sharedIntent",
+                "amountBasis",
+                *(SCHEDULED_OPTION_FIELDS if scheduled else ()),
+            )
         ]
+        if scheduled:
+            caller_email = context.get("currentUserEmail")
+            for member in context.get("members", []):
+                if member.get("email") != caller_email and member.get("id"):
+                    candidates.append(("sharedIntent", None, {"payerId": member["id"]}))
+            basis_match = re.match(r"^(\d+) 元是每人還是總額？", turn["question"])
+            if basis_match:
+                basis_amount = int(basis_match[1])
+                if basis_amount > 0:
+                    candidates.append(
+                        ("amountBasis", None, {"unitAmount": basis_amount})
+                    )
         original_split = split_context(result, context, turn["question"])
         if historical is not None:
-            candidates.append(("shares", historical))
+            candidates.append(("shares", historical, None))
         if original_split is not None:
-            candidates.append(("shares", original_split))
+            candidates.append(("shares", original_split, None))
         # Monetary data can be restated by a client, but participants must come
         # from fresh context. Rebuild prior split questions independently of the
         # model's latest interpretation, which may already include the answer.
@@ -391,11 +509,20 @@ def apply_answers(
                                 if difference_match
                                 else None,
                             },
+                            None,
                         )
                     )
-        for field, split in candidates:
+        for field, split, candidate_extraction in candidates:
             expected = make_question(
-                field, request, context, turn=index, split=split, extraction=result
+                field,
+                request,
+                context,
+                turn=index,
+                split=split,
+                extraction=candidate_extraction
+                if candidate_extraction is not None
+                else result,
+                scheduled=scheduled,
             )
             if expected["question"] != turn["question"]:
                 continue
@@ -423,6 +550,10 @@ def apply_answers(
                     continue
             matched = True
             if field == "sharedIntent":
+                if candidate_extraction is not None and candidate_extraction.get(
+                    "payerId"
+                ):
+                    result["payerId"] = candidate_extraction["payerId"]
                 if chosen["id"] == "shared:together":
                     result["sharedIntentConfirmed"] = "together"
                     result["scope"] = "household"
@@ -445,7 +576,16 @@ def apply_answers(
                     result["hasSharedIntent"] = False
                     result["splitMemberIds"] = None
             elif field == "amountBasis":
-                amount = result.get("unitAmount") or result.get("amount")
+                matched_basis_amount = (
+                    candidate_extraction.get("unitAmount")
+                    if candidate_extraction is not None
+                    else None
+                )
+                amount = (
+                    matched_basis_amount
+                    if matched_basis_amount is not None
+                    else (result.get("unitAmount") or result.get("amount"))
+                )
                 if chosen["id"] == "amount-basis:per_person":
                     result["amountBasis"] = "per_person"
                     result["amountBasisConfirmed"] = "per_person"
@@ -455,6 +595,12 @@ def apply_answers(
                         and amount > 0
                     ):
                         result["unitAmount"] = int(amount)
+                    if (
+                        scheduled
+                        and not result.get("participantCount")
+                        and not result.get("splitMemberIds")
+                    ):
+                        result["scope"] = "household"
                 else:
                     result["amountBasis"] = "total"
                     result["amountBasisConfirmed"] = "total"
@@ -464,6 +610,8 @@ def apply_answers(
                         and amount > 0
                     ):
                         result["amount"] = int(amount)
+                    if scheduled and matched_basis_amount is not None:
+                        result["unitAmount"] = None
             elif field == "categoryId":
                 result["categoryId"] = chosen["id"]
             elif field == "payerId":
@@ -521,6 +669,32 @@ def apply_answers(
                 elif not replaced and chosen["id"] not in resolved:
                     resolved.append(chosen["id"])
                 result["splitMemberIds"] = list(dict.fromkeys(resolved))
+                if scheduled:
+                    result["scope"] = "household"
+            elif field == "kind":
+                if chosen["id"] == "kind:one_time":
+                    result["kind"] = "one_time"
+                    result["recurrenceRule"] = None
+                    result["recurrenceWeekday"] = None
+                    result["recurrenceMonthDay"] = None
+                elif chosen["id"] == "kind:recurring":
+                    result["kind"] = "recurring"
+            elif field == "recurrenceRule":
+                rule = chosen["id"].split(":", 1)[1]
+                result["recurrenceRule"] = rule
+                result["kind"] = "recurring"
+                if rule == "daily":
+                    result["recurrenceWeekday"] = None
+                    result["recurrenceMonthDay"] = None
+                elif rule == "weekly":
+                    result["recurrenceMonthDay"] = None
+                elif rule == "monthly":
+                    result["recurrenceWeekday"] = None
+            elif field == "recurrenceWeekday":
+                result["recurrenceWeekday"] = int(chosen["id"].split(":", 1)[1])
+                result["kind"] = "recurring"
+                result["recurrenceRule"] = "weekly"
+                result["recurrenceMonthDay"] = None
             else:
                 assert split is not None
                 emails = split["emails"]
@@ -530,17 +704,27 @@ def apply_answers(
                     splitMemberIds=emails,
                     scope="household",
                     hasSharedIntent=True,
-                    shares=None,
                     splitDifference=None,
                     splitRatio=None,
                 )
+                if not (scheduled and identifier == "custom"):
+                    result["shares"] = None
                 if identifier.startswith("history:"):
                     assert historical is not None
                     shares, code = historical_shares(
                         historical["historicalRelation"], amount, emails, context
                     )
                     result["shares"] = shares if not code else {}
-                elif identifier in ("custom", "equal"):
+                elif identifier == "custom":
+                    if not scheduled and (
+                        isinstance(amount, (int, float))
+                        and math.isfinite(amount)
+                        and amount > 0
+                        and int(amount) == amount
+                    ):
+                        result["shares"] = equal_shares(int(amount), emails)
+                    custom = True
+                elif identifier == "equal":
                     if (
                         isinstance(amount, (int, float))
                         and math.isfinite(amount)
@@ -548,7 +732,6 @@ def apply_answers(
                         and int(amount) == amount
                     ):
                         result["shares"] = equal_shares(int(amount), emails)
-                    custom = identifier == "custom"
                 else:
                     _, own, other = identifier.split(":")
                     # Apply the confirmed relation to every receipt item, without
@@ -569,8 +752,10 @@ def apply_answers(
     # A sole category is unambiguous. An explicit unresolved payer must never
     # silently become the caller, even when that is the only allowed member.
     options = context.get("categories", [])
-    if len(options) == 1 and not any(
-        c["id"] == result.get("categoryId") for c in context["categories"]
+    if (
+        not scheduled
+        and len(options) == 1
+        and not any(c["id"] == result.get("categoryId") for c in context["categories"])
     ):
         result["categoryId"] = options[0]["id"]
     return result, True, custom

@@ -11,6 +11,7 @@ import pytest
 from conftest import CONTEXT, RAW, REQUEST, REQUEST_ID, ROW
 
 from semantic_entry.capabilities import CAPABILITIES, CAPABILITIES_VERSION
+from semantic_entry.contracts import parse_response_v3
 from semantic_entry.conversation_io import messages as io_messages
 from semantic_entry.draft_provider import DraftProvider
 from semantic_entry.errors import SemanticError
@@ -33,7 +34,6 @@ from semantic_entry.scheduled_tool import (
     SCHEDULED_TOOL_SCHEMA,
     ScheduledExpenseTool,
     compute_scheduled_date,
-    fallback_scheduled_question,
     validate_scheduled_args,
 )
 from semantic_entry.server import create_app
@@ -627,10 +627,15 @@ async def test_validation_failure_converts_reply_to_needs_input_and_respects_his
             deps,
         )
     assert result["status"] == "needs_input"
-    assert result["question"] == "請問要改哪一天？或改記為今天的已發生支出？"
+    assert "questionId" in result
+    assert result["purpose"] == "date"
+    assert CONTEXT["today"] in result["question"]
+    assert "晚於今天" in result["question"]
+    assert "昨天" not in result["question"]
     assert result["issues"] == [{"field": "date", "code": "not_future"}]
     assert result["options"] == []
     assert result["allowFreeText"] is True
+    assert parse_response_v3(result) == result
     adapter.persist_scheduled_expense.assert_not_awaited()
 
     # When history already has 3 turns, return rejected instead of needs_input
@@ -676,10 +681,14 @@ async def test_validation_failure_with_unusable_model_reply_uses_fallback_questi
             deps,
         )
     assert result["status"] == "needs_input"
-    assert result["question"] == fallback_scheduled_question(
-        [{"field": "date", "code": "missing"}]
-    )
+    assert "questionId" in result
+    assert result["purpose"] == "date"
+    assert CONTEXT["today"] in result["question"]
+    assert "昨天" not in result["question"]
     assert "已建立" not in result["question"]
+    assert result["options"] == []
+    assert result["allowFreeText"] is True
+    assert parse_response_v3(result) == result
 
 
 async def test_already_written_still_returns_scheduled_created_if_final_call_violates_bound():
@@ -947,7 +956,7 @@ def test_prompt_and_capabilities_rules():
     assert CAPABILITIES_VERSION == 2
     assert "單次未來與週期排程" in CAPABILITIES
     assert "不支援退款或外幣自動換算" in CAPABILITIES
-    assert PROMPT_VERSION == "semantic-entry-v16-scheduled-omit-null"
+    assert PROMPT_VERSION == "semantic-entry-v17-scheduled-clarification"
     prompt = system_prompt(CONTEXT)
     assert "create_scheduled_expense" in prompt
     assert (
@@ -1161,3 +1170,1236 @@ async def test_persist_expense_scheduled_snapshot_collision_is_certain_409():
     assert exc.value.status == 409
     assert exc.value.code == "conflict"
     assert exc.value.uncertain is False
+
+
+# --- 7. Issue #141: Structured scheduled clarification & deterministic answer application ---
+
+
+def _multi_category_context() -> dict:
+    ctx = deepcopy(CONTEXT)
+    ctx["categories"] = [
+        {"id": "11111111-1111-4111-8111-111111111111", "name": "餐飲"},
+        {"id": "22222222-2222-4222-8222-222222222222", "name": "交通"},
+    ]
+    return ctx
+
+
+def _option_reply(needs_input: dict, option_index: int = 0) -> dict:
+    chosen = needs_input["options"][option_index]
+    return {
+        "question": needs_input["question"],
+        "answer": chosen["label"],
+        "questionId": needs_input["questionId"],
+        "optionId": chosen["id"],
+    }
+
+
+def _make_scheduled_adapter(context: dict | None = None):
+    adapter = make_adapter()
+    if context is not None:
+        adapter.load_context.return_value = deepcopy(context)
+    return adapter
+
+
+@pytest.mark.parametrize(
+    "patch,expected_purpose,expected_option_ids,expected_free_text",
+    [
+        (
+            {"categoryId": None},
+            "category",
+            [
+                "11111111-1111-4111-8111-111111111111",
+                "22222222-2222-4222-8222-222222222222",
+            ],
+            False,
+        ),
+        ({"payerId": "nobody"}, "payer", ["a", "b"], False),
+        (
+            {"scope": "household", "splitMemberIds": None},
+            "member",
+            ["a", "b"],
+            False,
+        ),
+        (
+            {"kind": None},
+            "kind",
+            ["kind:one_time", "kind:recurring"],
+            False,
+        ),
+        (
+            {"kind": "recurring", "date": None, "recurrenceRule": None},
+            "recurrenceRule",
+            ["recurrence:daily", "recurrence:weekly", "recurrence:monthly"],
+            False,
+        ),
+        (
+            {
+                "kind": "recurring",
+                "date": None,
+                "recurrenceRule": "weekly",
+                "recurrenceWeekday": None,
+            },
+            "recurrenceWeekday",
+            [f"weekday:{i}" for i in range(7)],
+            False,
+        ),
+        (
+            {
+                "kind": "recurring",
+                "date": None,
+                "recurrenceRule": "monthly",
+                "recurrenceMonthDay": None,
+            },
+            "recurrenceMonthDay",
+            [],
+            True,
+        ),
+        ({"date": None}, "date", [], True),
+        ({"date": "2026-03-01"}, "date", [], True),
+    ],
+)
+async def test_scheduled_clarification_questions_and_options(
+    patch, expected_purpose, expected_option_ids, expected_free_text
+):
+    bodies: list[dict] = []
+    ctx = _multi_category_context()
+    adapter = _make_scheduled_adapter(ctx)
+    bad_args = {**VALID_ONE_TIME_ARGS, **patch}
+    reply = {
+        "analysis": "資訊不完整",
+        "intent": "reply",
+        "reply": "需要補充資訊。",
+        "extraction": None,
+        "items": None,
+    }
+    async with make_client(
+        bodies,
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, bad_args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        deps = Dependencies(Mock(return_value=adapter), Provider(client, "synthetic"))
+        result = await invoke_v3(
+            {**REQUEST, "action": "analyze", "text": "排程支出"},
+            "tok",
+            deps,
+        )
+    assert result["status"] == "needs_input"
+    assert "questionId" in result
+    assert result["purpose"] == expected_purpose
+    assert [o["id"] for o in result["options"]] == expected_option_ids
+    assert result["allowFreeText"] is expected_free_text
+    if expected_purpose == "date":
+        assert "昨天" not in result["question"]
+        assert ctx["today"] in result["question"]
+    if expected_purpose == "recurrenceWeekday":
+        assert [o["label"] for o in result["options"]] == [
+            "週日",
+            "週一",
+            "週二",
+            "週三",
+            "週四",
+            "週五",
+            "週六",
+        ]
+    assert parse_response_v3(result) == result
+    adapter.persist_scheduled_expense.assert_not_awaited()
+
+
+async def test_scheduled_one_question_per_turn_and_multiturn_resolution():
+    ctx = _multi_category_context()
+    adapter = _make_scheduled_adapter(ctx)
+    incomplete_args = {
+        **VALID_ONE_TIME_ARGS,
+        "categoryId": None,
+        "scope": "household",
+        "splitMemberIds": None,
+    }
+    reply = {
+        "analysis": "等待補充",
+        "intent": "reply",
+        "reply": "請補充。",
+        "extraction": None,
+        "items": None,
+    }
+
+    # Turn 1: missing categoryId + splitMemberIds -> asks identity (splitMemberIds) first.
+    bodies1: list[dict] = []
+    async with make_client(
+        bodies1,
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, incomplete_args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        deps = Dependencies(Mock(return_value=adapter), Provider(client, "synthetic"))
+        turn1 = await invoke_v3(
+            {**REQUEST, "action": "analyze", "text": "10/25 訂金 3000 平分"},
+            "tok",
+            deps,
+        )
+    assert turn1["status"] == "needs_input"
+    assert turn1["purpose"] == "member"
+    assert [o["id"] for o in turn1["options"]] == ["a", "b"]
+    adapter.persist_scheduled_expense.assert_not_awaited()
+
+    # Turn 2: answer splitMemberIds with option "b" -> now asks categoryId buttons.
+    history1 = [_option_reply(turn1, 1)]
+    bodies2: list[dict] = []
+    async with make_client(
+        bodies2,
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, incomplete_args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        deps = Dependencies(Mock(return_value=adapter), Provider(client, "synthetic"))
+        turn2 = await invoke_v3(
+            {
+                **REQUEST,
+                "action": "analyze",
+                "text": "10/25 訂金 3000 平分",
+                "history": history1,
+                "conversationStartedAt": "2026-03-01T03:00:00Z",
+            },
+            "tok",
+            deps,
+        )
+    assert turn2["status"] == "needs_input"
+    assert turn2["purpose"] == "category"
+    assert [o["id"] for o in turn2["options"]] == [
+        "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222",
+    ]
+    adapter.persist_scheduled_expense.assert_not_awaited()
+
+    # Turn 3: answer categoryId with option 1 ("交通") -> even if model omits/missets fields,
+    # trusted answers override and persist once with chosen category and members.
+    history2 = [*history1, _option_reply(turn2, 1)]
+    wrong_model_args = {
+        **incomplete_args,
+        "categoryId": "11111111-1111-4111-8111-111111111111",
+        "scope": "personal",
+    }
+    bodies3: list[dict] = []
+    async with make_client(
+        bodies3,
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, wrong_model_args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        deps = Dependencies(Mock(return_value=adapter), Provider(client, "synthetic"))
+        turn3 = await invoke_v3(
+            {
+                **REQUEST,
+                "action": "analyze",
+                "text": "10/25 訂金 3000 平分",
+                "history": history2,
+                "conversationStartedAt": "2026-03-01T03:00:00Z",
+            },
+            "tok",
+            deps,
+        )
+    assert turn3["status"] == "scheduled_created"
+    adapter.persist_scheduled_expense.assert_awaited_once()
+    persisted = adapter.persist_scheduled_expense.call_args.args[2]
+    assert persisted["category_id"] == "22222222-2222-4222-8222-222222222222"
+    assert persisted["scope"] == "household"
+    assert persisted["shares_json"] == {
+        "a@example.test": 1500,
+        "b@example.test": 1500,
+    }
+
+
+async def test_scheduled_multiturn_recurrence_options_apply_deterministically():
+    ctx = _multi_category_context()
+    adapter = _make_scheduled_adapter(ctx)
+    base_args = {
+        **VALID_ONE_TIME_ARGS,
+        "kind": None,
+        "date": None,
+        "recurrenceRule": None,
+        "recurrenceWeekday": None,
+    }
+    reply = {
+        "analysis": "ok",
+        "intent": "reply",
+        "reply": "ok",
+        "extraction": None,
+        "items": None,
+    }
+
+    # Turn 1: missing kind -> kind buttons
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, base_args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        turn1 = await invoke_v3(
+            {**REQUEST, "action": "analyze", "text": "訂金 3000"},
+            "tok",
+            Dependencies(Mock(return_value=adapter), Provider(client, "synthetic")),
+        )
+    assert turn1["status"] == "needs_input" and turn1["purpose"] == "kind"
+
+    # Turn 2: pick recurring -> recurrenceRule buttons
+    h1 = [_option_reply(turn1, 1)]
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, base_args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        turn2 = await invoke_v3(
+            {
+                **REQUEST,
+                "action": "analyze",
+                "text": "訂金 3000",
+                "history": h1,
+                "conversationStartedAt": "2026-03-01T03:00:00Z",
+            },
+            "tok",
+            Dependencies(Mock(return_value=adapter), Provider(client, "synthetic")),
+        )
+    assert turn2["status"] == "needs_input" and turn2["purpose"] == "recurrenceRule"
+
+    # Turn 3: pick weekly -> recurrenceWeekday buttons
+    h2 = [*h1, _option_reply(turn2, 1)]
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, base_args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        turn3 = await invoke_v3(
+            {
+                **REQUEST,
+                "action": "analyze",
+                "text": "訂金 3000",
+                "history": h2,
+                "conversationStartedAt": "2026-03-01T03:00:00Z",
+            },
+            "tok",
+            Dependencies(Mock(return_value=adapter), Provider(client, "synthetic")),
+        )
+    assert turn3["status"] == "needs_input" and turn3["purpose"] == "recurrenceWeekday"
+
+    # Turn 4: pick Wednesday (index 3 -> weekday:3) -> scheduled_created
+    h3 = [*h2, _option_reply(turn3, 3)]
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, base_args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        turn4 = await invoke_v3(
+            {
+                **REQUEST,
+                "action": "analyze",
+                "text": "訂金 3000",
+                "history": h3,
+                "conversationStartedAt": "2026-03-01T03:00:00Z",
+            },
+            "tok",
+            Dependencies(Mock(return_value=adapter), Provider(client, "synthetic")),
+        )
+    assert turn4["status"] == "scheduled_created"
+    adapter.persist_scheduled_expense.assert_awaited_once()
+    persisted = adapter.persist_scheduled_expense.call_args.args[2]
+    assert persisted["kind"] == "recurring"
+    assert persisted["recurrence_rule"] == "weekly"
+    assert persisted["recurrence_weekday"] == 3
+
+
+@pytest.mark.parametrize("tamper", ["optionId", "questionId", "label"])
+async def test_scheduled_forged_option_rejected_without_persisting(tamper):
+    ctx = _multi_category_context()
+    adapter = _make_scheduled_adapter(ctx)
+    bad_args = {**VALID_ONE_TIME_ARGS, "categoryId": None}
+    reply = {
+        "analysis": "ok",
+        "intent": "reply",
+        "reply": "ok",
+        "extraction": None,
+        "items": None,
+    }
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, bad_args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        first = await invoke_v3(
+            {**REQUEST, "action": "analyze", "text": "10/25 訂金 3000"},
+            "tok",
+            Dependencies(Mock(return_value=adapter), Provider(client, "synthetic")),
+        )
+    assert first["status"] == "needs_input" and first["purpose"] == "category"
+    turn = _option_reply(first, 0)
+    if tamper == "optionId":
+        turn["optionId"] = "99999999-9999-4999-8999-999999999999"
+    elif tamper == "questionId":
+        turn["questionId"] = "00000000-0000-4000-8000-000000000000"
+    elif tamper == "label":
+        turn["answer"] = "偽造標籤"
+
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, bad_args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        result = await invoke_v3(
+            {
+                **REQUEST,
+                "action": "analyze",
+                "text": "10/25 訂金 3000",
+                "history": [turn],
+                "conversationStartedAt": "2026-03-01T03:00:00Z",
+            },
+            "tok",
+            Dependencies(Mock(return_value=adapter), Provider(client, "synthetic")),
+        )
+    assert result["status"] == "rejected"
+    assert result["issues"] == [{"field": "history", "code": "invalid"}]
+    adapter.persist_scheduled_expense.assert_not_awaited()
+
+
+async def test_scheduled_category_name_resolution_and_ambiguity():
+    # Unique exact match (trim + casefold + NFC) resolves to category id.
+    ctx = deepcopy(CONTEXT)
+    ctx["categories"] = [
+        {"id": "11111111-1111-4111-8111-111111111111", "name": "Caf\u00e9"},
+        {"id": "22222222-2222-4222-8222-222222222222", "name": "交通"},
+    ]
+    res = validate_scheduled_args(
+        {**VALID_ONE_TIME_ARGS, "categoryId": "  cafe\u0301  "}, ctx
+    )
+    assert res["status"] == "valid"
+    assert res["schedule"]["category_id"] == "11111111-1111-4111-8111-111111111111"
+
+    # Ambiguous duplicate category names -> invalid -> category buttons.
+    dup_ctx = deepcopy(CONTEXT)
+    dup_ctx["categories"] = [
+        {"id": "11111111-1111-4111-8111-111111111111", "name": "餐飲"},
+        {"id": "22222222-2222-4222-8222-222222222222", "name": "餐飲"},
+    ]
+    adapter = _make_scheduled_adapter(dup_ctx)
+    reply = {
+        "analysis": "ok",
+        "intent": "reply",
+        "reply": "ok",
+        "extraction": None,
+        "items": None,
+    }
+    for cat_input in ("餐飲", "不存在分類"):
+        async with make_client(
+            [],
+            [
+                gemini_response(
+                    [
+                        fc_part(
+                            SCHEDULED_TOOL_NAME,
+                            {**VALID_ONE_TIME_ARGS, "categoryId": cat_input},
+                        )
+                    ]
+                ),
+                gemini_response([json_part(reply)]),
+            ],
+        ) as client:
+            result = await invoke_v3(
+                {**REQUEST, "action": "analyze", "text": "10/25 訂金 3000"},
+                "tok",
+                Dependencies(Mock(return_value=adapter), Provider(client, "synthetic")),
+            )
+        assert result["status"] == "needs_input"
+        assert result["purpose"] == "category"
+        assert len(result["options"]) == 2
+        assert result["issues"] == [{"field": "categoryId", "code": "invalid"}]
+        assert parse_response_v3(result) == result
+    adapter.persist_scheduled_expense.assert_not_awaited()
+
+
+async def test_scheduled_shares_difference_options_and_apply():
+    ctx = _multi_category_context()
+    adapter = _make_scheduled_adapter(ctx)
+    args = {
+        **VALID_ONE_TIME_ARGS,
+        "amount": 341,
+        "scope": "household",
+        "splitMemberIds": ["a", "b"],
+        "splitDifference": 28,
+    }
+    reply = {
+        "analysis": "ok",
+        "intent": "reply",
+        "reply": "ok",
+        "extraction": None,
+        "items": None,
+    }
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        first = await invoke_v3(
+            {**REQUEST, "action": "analyze", "text": "10/25 訂金 341 我多 28"},
+            "tok",
+            Dependencies(Mock(return_value=adapter), Provider(client, "synthetic")),
+        )
+    assert first["status"] == "needs_input"
+    assert first["purpose"] == "split"
+    assert [o["id"] for o in first["options"]] == [
+        "equal",
+        "split:185:156",
+        "split:184:157",
+        "custom",
+    ]
+    assert parse_response_v3(first) == first
+
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        second = await invoke_v3(
+            {
+                **REQUEST,
+                "action": "analyze",
+                "text": "10/25 訂金 341 我多 28",
+                "history": [_option_reply(first, 1)],
+                "conversationStartedAt": "2026-03-01T03:00:00Z",
+            },
+            "tok",
+            Dependencies(Mock(return_value=adapter), Provider(client, "synthetic")),
+        )
+    assert second["status"] == "scheduled_created"
+    adapter.persist_scheduled_expense.assert_awaited_once()
+    assert adapter.persist_scheduled_expense.call_args.args[2]["shares_json"] == {
+        "a@example.test": 185,
+        "b@example.test": 156,
+    }
+
+
+async def test_scheduled_shared_intent_and_single_member_rejection():
+    ctx = _multi_category_context()
+    adapter = _make_scheduled_adapter(ctx)
+    reply = {
+        "analysis": "ok",
+        "intent": "reply",
+        "reply": "ok",
+        "extraction": None,
+        "items": None,
+    }
+    other_payer_args = {**VALID_ONE_TIME_ARGS, "payerId": "b", "scope": "personal"}
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, other_payer_args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        first = await invoke_v3(
+            {**REQUEST, "action": "analyze", "text": "10/25 乙付訂金 3000"},
+            "tok",
+            Dependencies(Mock(return_value=adapter), Provider(client, "synthetic")),
+        )
+    assert first["status"] == "needs_input"
+    assert first["purpose"] == "sharedIntent"
+    assert [o["id"] for o in first["options"]] == [
+        "shared:together",
+        "shared:more",
+        "shared:personal",
+    ]
+    assert parse_response_v3(first) == first
+
+    # Choosing shared:personal for another payer rejects cleanly instead of looping.
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, other_payer_args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        rejected = await invoke_v3(
+            {
+                **REQUEST,
+                "action": "analyze",
+                "text": "10/25 乙付訂金 3000",
+                "history": [_option_reply(first, 2)],
+                "conversationStartedAt": "2026-03-01T03:00:00Z",
+            },
+            "tok",
+            Dependencies(Mock(return_value=adapter), Provider(client, "synthetic")),
+        )
+    assert rejected["status"] == "rejected"
+    adapter.persist_scheduled_expense.assert_not_awaited()
+
+    # Single-member household context rejects payer/member clarification.
+    solo_ctx = _multi_category_context()
+    solo_ctx["members"] = [solo_ctx["members"][0]]
+    solo_adapter = _make_scheduled_adapter(solo_ctx)
+    async with make_client(
+        [],
+        [
+            gemini_response(
+                [
+                    fc_part(
+                        SCHEDULED_TOOL_NAME,
+                        {**VALID_ONE_TIME_ARGS, "payerId": "nobody"},
+                    )
+                ]
+            ),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        solo = await invoke_v3(
+            {**REQUEST, "action": "analyze", "text": "10/25 訂金 3000"},
+            "tok",
+            Dependencies(
+                Mock(return_value=solo_adapter), Provider(client, "synthetic")
+            ),
+        )
+    assert solo["status"] == "rejected"
+    solo_adapter.persist_scheduled_expense.assert_not_awaited()
+
+
+async def test_scheduled_custom_shares_option_asks_free_text_then_persists_custom():
+    ctx = _multi_category_context()
+    adapter = _make_scheduled_adapter(ctx)
+    args = {
+        **VALID_ONE_TIME_ARGS,
+        "amount": 341,
+        "scope": "household",
+        "splitMemberIds": ["a", "b"],
+        "splitDifference": 28,
+    }
+    reply = {
+        "analysis": "ok",
+        "intent": "reply",
+        "reply": "ok",
+        "extraction": None,
+        "items": None,
+    }
+
+    # Turn 1: shares options include custom
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        turn1 = await invoke_v3(
+            {**REQUEST, "action": "analyze", "text": "10/25 訂金 341 我多 28"},
+            "tok",
+            Dependencies(Mock(return_value=adapter), Provider(client, "synthetic")),
+        )
+    assert turn1["status"] == "needs_input"
+    assert turn1["purpose"] == "split"
+    custom_index = [o["id"] for o in turn1["options"]].index("custom")
+
+    # Turn 2: clicking custom asks free-text shares question without persisting equal split
+    h1 = [_option_reply(turn1, custom_index)]
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        turn2 = await invoke_v3(
+            {
+                **REQUEST,
+                "action": "analyze",
+                "text": "10/25 訂金 341 我多 28",
+                "history": h1,
+                "conversationStartedAt": "2026-03-01T03:00:00Z",
+            },
+            "tok",
+            Dependencies(Mock(return_value=adapter), Provider(client, "synthetic")),
+        )
+    assert turn2["status"] == "needs_input"
+    assert turn2["purpose"] == "split"
+    assert turn2["options"] == []
+    assert turn2["allowFreeText"] is True
+    assert {"field": "shares", "code": "custom_required"} in turn2["issues"]
+    assert parse_response_v3(turn2) == turn2
+    adapter.persist_scheduled_expense.assert_not_awaited()
+
+    # Turn 3: free-text per-person amounts -> persists exact custom shares
+    h2 = [
+        *h1,
+        {
+            "question": turn2["question"],
+            "answer": "我 200，乙 141",
+            "questionId": turn2["questionId"],
+        },
+    ]
+    custom_args = {
+        **args,
+        "shares": {"a": 200, "b": 141},
+    }
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, custom_args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        turn3 = await invoke_v3(
+            {
+                **REQUEST,
+                "action": "analyze",
+                "text": "10/25 訂金 341 我多 28",
+                "history": h2,
+                "conversationStartedAt": "2026-03-01T03:00:00Z",
+            },
+            "tok",
+            Dependencies(Mock(return_value=adapter), Provider(client, "synthetic")),
+        )
+    assert turn3["status"] == "scheduled_created"
+    adapter.persist_scheduled_expense.assert_awaited_once()
+    assert adapter.persist_scheduled_expense.call_args.args[2]["shares_json"] == {
+        "a@example.test": 200,
+        "b@example.test": 141,
+    }
+
+
+async def test_scheduled_shared_intent_together_and_more_when_model_omits_payer():
+    ctx = _multi_category_context()
+    ctx["members"].append(
+        {"id": "c", "email": "c@example.test", "name": "丙"},
+    )
+    reply = {
+        "analysis": "ok",
+        "intent": "reply",
+        "reply": "ok",
+        "extraction": None,
+        "items": None,
+    }
+    other_payer_args = {**VALID_ONE_TIME_ARGS, "payerId": "b", "scope": "personal"}
+    omitted_payer_args = {**VALID_ONE_TIME_ARGS, "payerId": None, "scope": "personal"}
+
+    # Turn 1: asks sharedIntent naming 乙
+    adapter1 = _make_scheduled_adapter(ctx)
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, other_payer_args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        first = await invoke_v3(
+            {**REQUEST, "action": "analyze", "text": "10/25 乙付訂金 3000"},
+            "tok",
+            Dependencies(Mock(return_value=adapter1), Provider(client, "synthetic")),
+        )
+    assert first["status"] == "needs_input"
+    assert first["purpose"] == "sharedIntent"
+    assert "乙" in first["question"]
+
+    # Turn 2a: shared:together while model omits payerId -> restores payer b and persists
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, omitted_payer_args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        together = await invoke_v3(
+            {
+                **REQUEST,
+                "action": "analyze",
+                "text": "10/25 乙付訂金 3000",
+                "history": [_option_reply(first, 0)],
+                "conversationStartedAt": "2026-03-01T03:00:00Z",
+            },
+            "tok",
+            Dependencies(Mock(return_value=adapter1), Provider(client, "synthetic")),
+        )
+    assert together["status"] == "scheduled_created"
+    adapter1.persist_scheduled_expense.assert_awaited_once()
+    persisted = adapter1.persist_scheduled_expense.call_args.args[2]
+    assert persisted["payer_email"] == "b@example.test"
+    assert persisted["scope"] == "household"
+    assert persisted["shares_json"] == {
+        "a@example.test": 1500,
+        "b@example.test": 1500,
+    }
+
+    # Turn 2b: shared:more while model omits payerId -> restores payer b and asks split members
+    adapter2 = _make_scheduled_adapter(ctx)
+    h_more = [_option_reply(first, 1)]
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, omitted_payer_args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        more = await invoke_v3(
+            {
+                **REQUEST,
+                "action": "analyze",
+                "text": "10/25 乙付訂金 3000",
+                "history": h_more,
+                "conversationStartedAt": "2026-03-01T03:00:00Z",
+            },
+            "tok",
+            Dependencies(Mock(return_value=adapter2), Provider(client, "synthetic")),
+        )
+    assert more["status"] == "needs_input"
+    assert more["purpose"] == "member"
+    adapter2.persist_scheduled_expense.assert_not_awaited()
+
+    # Turn 3b: pick member c -> persists with payer b and split [b, c]
+    h_more2 = [*h_more, _option_reply(more, 2)]
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, omitted_payer_args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        more_done = await invoke_v3(
+            {
+                **REQUEST,
+                "action": "analyze",
+                "text": "10/25 乙付訂金 3000",
+                "history": h_more2,
+                "conversationStartedAt": "2026-03-01T03:00:00Z",
+            },
+            "tok",
+            Dependencies(Mock(return_value=adapter2), Provider(client, "synthetic")),
+        )
+    assert more_done["status"] == "scheduled_created"
+    adapter2.persist_scheduled_expense.assert_awaited_once()
+    persisted_more = adapter2.persist_scheduled_expense.call_args.args[2]
+    assert persisted_more["payer_email"] == "b@example.test"
+    assert persisted_more["shares_json"] == {
+        "b@example.test": 1500,
+        "c@example.test": 1500,
+    }
+
+
+async def test_scheduled_amount_basis_options_changed_amount_and_per_person_without_participants():
+    ctx = _multi_category_context()
+    reply = {
+        "analysis": "ok",
+        "intent": "reply",
+        "reply": "ok",
+        "extraction": None,
+        "items": None,
+    }
+
+    # Case 1: household with 2 participants, model changes amount to 1000 & omits unitAmount on Turn 2
+    adapter1 = _make_scheduled_adapter(ctx)
+    turn1_args = {
+        **VALID_ONE_TIME_ARGS,
+        "amount": None,
+        "unitAmount": 500,
+        "amountBasis": None,
+        "scope": "household",
+        "splitMemberIds": ["a", "b"],
+    }
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, turn1_args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        first = await invoke_v3(
+            {**REQUEST, "action": "analyze", "text": "10/25 訂金每人 500 跟乙"},
+            "tok",
+            Dependencies(Mock(return_value=adapter1), Provider(client, "synthetic")),
+        )
+    assert first["status"] == "needs_input"
+    assert first["purpose"] == "amountBasis"
+    assert [o["id"] for o in first["options"]] == [
+        "amount-basis:per_person",
+        "amount-basis:total",
+    ]
+    assert parse_response_v3(first) == first
+
+    changed_args = {
+        **VALID_ONE_TIME_ARGS,
+        "amount": 1000,
+        "unitAmount": None,
+        "amountBasis": None,
+        "scope": "household",
+        "splitMemberIds": ["a", "b"],
+    }
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, changed_args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        second = await invoke_v3(
+            {
+                **REQUEST,
+                "action": "analyze",
+                "text": "10/25 訂金每人 500 跟乙",
+                "history": [_option_reply(first, 0)],
+                "conversationStartedAt": "2026-03-01T03:00:00Z",
+            },
+            "tok",
+            Dependencies(Mock(return_value=adapter1), Provider(client, "synthetic")),
+        )
+    assert second["status"] == "scheduled_created"
+    adapter1.persist_scheduled_expense.assert_awaited_once()
+    assert adapter1.persist_scheduled_expense.call_args.args[2]["amount"] == 1000
+
+    # Case 2: per_person with scope=personal & no participants -> switches to household and asks splitMemberIds
+    adapter2 = _make_scheduled_adapter(ctx)
+    personal_unit_args = {
+        **VALID_ONE_TIME_ARGS,
+        "amount": None,
+        "unitAmount": 500,
+        "amountBasis": None,
+        "scope": "personal",
+        "splitMemberIds": None,
+        "participantCount": None,
+    }
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, personal_unit_args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        p1 = await invoke_v3(
+            {**REQUEST, "action": "analyze", "text": "10/25 訂金 500"},
+            "tok",
+            Dependencies(Mock(return_value=adapter2), Provider(client, "synthetic")),
+        )
+    assert p1["status"] == "needs_input" and p1["purpose"] == "amountBasis"
+
+    h1 = [_option_reply(p1, 0)]
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, personal_unit_args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        p2 = await invoke_v3(
+            {
+                **REQUEST,
+                "action": "analyze",
+                "text": "10/25 訂金 500",
+                "history": h1,
+                "conversationStartedAt": "2026-03-01T03:00:00Z",
+            },
+            "tok",
+            Dependencies(Mock(return_value=adapter2), Provider(client, "synthetic")),
+        )
+    assert p2["status"] == "needs_input"
+    assert p2["purpose"] == "member"
+    adapter2.persist_scheduled_expense.assert_not_awaited()
+
+    h2 = [*h1, _option_reply(p2, 1)]
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, personal_unit_args)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        p3 = await invoke_v3(
+            {
+                **REQUEST,
+                "action": "analyze",
+                "text": "10/25 訂金 500",
+                "history": h2,
+                "conversationStartedAt": "2026-03-01T03:00:00Z",
+            },
+            "tok",
+            Dependencies(Mock(return_value=adapter2), Provider(client, "synthetic")),
+        )
+    assert p3["status"] == "scheduled_created"
+    adapter2.persist_scheduled_expense.assert_awaited_once()
+    persisted2 = adapter2.persist_scheduled_expense.call_args.args[2]
+    assert persisted2["amount"] == 1000
+    assert persisted2["scope"] == "household"
+    assert persisted2["shares_json"] == {
+        "a@example.test": 500,
+        "b@example.test": 500,
+    }
+
+
+async def test_scheduled_recurrence_answers_override_wrong_non_null_model_values():
+    ctx = _multi_category_context()
+    adapter = _make_scheduled_adapter(ctx)
+    reply = {
+        "analysis": "ok",
+        "intent": "reply",
+        "reply": "ok",
+        "extraction": None,
+        "items": None,
+    }
+
+    # Turn 1: missing recurrenceRule -> asks recurrenceRule
+    missing_rule = {
+        **VALID_ONE_TIME_ARGS,
+        "kind": "recurring",
+        "date": None,
+        "recurrenceRule": None,
+        "recurrenceWeekday": None,
+    }
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, missing_rule)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        turn1 = await invoke_v3(
+            {**REQUEST, "action": "analyze", "text": "定期訂金 3000"},
+            "tok",
+            Dependencies(Mock(return_value=adapter), Provider(client, "synthetic")),
+        )
+    assert turn1["status"] == "needs_input" and turn1["purpose"] == "recurrenceRule"
+
+    # Turn 2: pick weekly while model wrongly sends kind="one_time" -> overrides to recurring + asks weekday
+    h1 = [_option_reply(turn1, 1)]
+    wrong_kind = {
+        **VALID_ONE_TIME_ARGS,
+        "kind": "one_time",
+        "date": None,
+        "recurrenceRule": None,
+        "recurrenceWeekday": None,
+    }
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, wrong_kind)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        turn2 = await invoke_v3(
+            {
+                **REQUEST,
+                "action": "analyze",
+                "text": "定期訂金 3000",
+                "history": h1,
+                "conversationStartedAt": "2026-03-01T03:00:00Z",
+            },
+            "tok",
+            Dependencies(Mock(return_value=adapter), Provider(client, "synthetic")),
+        )
+    assert turn2["status"] == "needs_input" and turn2["purpose"] == "recurrenceWeekday"
+
+    # Turn 3: pick Wednesday (weekday:3) while model wrongly sends kind="one_time" & recurrenceRule="daily"
+    h2 = [*h1, _option_reply(turn2, 3)]
+    wrong_both = {
+        **VALID_ONE_TIME_ARGS,
+        "kind": "one_time",
+        "date": None,
+        "recurrenceRule": "daily",
+        "recurrenceWeekday": None,
+    }
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, wrong_both)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        turn3 = await invoke_v3(
+            {
+                **REQUEST,
+                "action": "analyze",
+                "text": "定期訂金 3000",
+                "history": h2,
+                "conversationStartedAt": "2026-03-01T03:00:00Z",
+            },
+            "tok",
+            Dependencies(Mock(return_value=adapter), Provider(client, "synthetic")),
+        )
+    assert turn3["status"] == "scheduled_created"
+    adapter.persist_scheduled_expense.assert_awaited_once()
+    persisted = adapter.persist_scheduled_expense.call_args.args[2]
+    assert persisted["kind"] == "recurring"
+    assert persisted["recurrence_rule"] == "weekly"
+    assert persisted["recurrence_weekday"] == 3
+
+
+async def test_scheduled_conflicting_recurrence_fields_remap_and_resolve():
+    ctx = _multi_category_context()
+    reply = {
+        "analysis": "ok",
+        "intent": "reply",
+        "reply": "ok",
+        "extraction": None,
+        "items": None,
+    }
+
+    # Case 1: kind="one_time" + recurrenceRule="daily" -> asks "kind"; picking one_time clears rule and persists
+    adapter1 = _make_scheduled_adapter(ctx)
+    conflict_one_time = {**VALID_ONE_TIME_ARGS, "recurrenceRule": "daily"}
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, conflict_one_time)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        q1 = await invoke_v3(
+            {**REQUEST, "action": "analyze", "text": "10/25 訂金 3000"},
+            "tok",
+            Dependencies(Mock(return_value=adapter1), Provider(client, "synthetic")),
+        )
+    assert q1["status"] == "needs_input"
+    assert q1["purpose"] == "kind"
+    assert [o["id"] for o in q1["options"]] == ["kind:one_time", "kind:recurring"]
+    assert {"field": "recurrenceRule", "code": "invalid"} in q1["issues"]
+
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, conflict_one_time)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        r1 = await invoke_v3(
+            {
+                **REQUEST,
+                "action": "analyze",
+                "text": "10/25 訂金 3000",
+                "history": [_option_reply(q1, 0)],
+                "conversationStartedAt": "2026-03-01T03:00:00Z",
+            },
+            "tok",
+            Dependencies(Mock(return_value=adapter1), Provider(client, "synthetic")),
+        )
+    assert r1["status"] == "scheduled_created"
+    adapter1.persist_scheduled_expense.assert_awaited_once()
+    assert adapter1.persist_scheduled_expense.call_args.args[2]["kind"] == "one_time"
+    assert (
+        adapter1.persist_scheduled_expense.call_args.args[2]["recurrence_rule"] is None
+    )
+
+    # Case 2: kind="recurring", rule="weekly", weekday=1, monthDay=5 -> asks "recurrenceRule"; picking weekly clears monthDay
+    adapter2 = _make_scheduled_adapter(ctx)
+    conflict_weekly = {
+        **VALID_ONE_TIME_ARGS,
+        "kind": "recurring",
+        "date": None,
+        "recurrenceRule": "weekly",
+        "recurrenceWeekday": 1,
+        "recurrenceMonthDay": 5,
+    }
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, conflict_weekly)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        q2 = await invoke_v3(
+            {**REQUEST, "action": "analyze", "text": "定期訂金 3000"},
+            "tok",
+            Dependencies(Mock(return_value=adapter2), Provider(client, "synthetic")),
+        )
+    assert q2["status"] == "needs_input"
+    assert q2["purpose"] == "recurrenceRule"
+    assert {"field": "recurrenceMonthDay", "code": "invalid"} in q2["issues"]
+
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, conflict_weekly)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        r2 = await invoke_v3(
+            {
+                **REQUEST,
+                "action": "analyze",
+                "text": "定期訂金 3000",
+                "history": [_option_reply(q2, 1)],
+                "conversationStartedAt": "2026-03-01T03:00:00Z",
+            },
+            "tok",
+            Dependencies(Mock(return_value=adapter2), Provider(client, "synthetic")),
+        )
+    assert r2["status"] == "scheduled_created"
+    adapter2.persist_scheduled_expense.assert_awaited_once()
+    persisted2 = adapter2.persist_scheduled_expense.call_args.args[2]
+    assert persisted2["recurrence_rule"] == "weekly"
+    assert persisted2["recurrence_weekday"] == 1
+    assert persisted2["recurrence_month_day"] is None
+
+
+async def test_scheduled_recurring_vs_one_time_not_future_wording():
+    ctx = _multi_category_context()
+    reply = {
+        "analysis": "ok",
+        "intent": "reply",
+        "reply": "ok",
+        "extraction": None,
+        "items": None,
+    }
+
+    # Recurring with past start date -> allows today ("不能早於今天", "今天或未來")
+    adapter_rec = _make_scheduled_adapter(ctx)
+    past_recurring = {
+        **VALID_ONE_TIME_ARGS,
+        "kind": "recurring",
+        "recurrenceRule": "daily",
+        "date": "2026-02-28",
+    }
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, past_recurring)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        rec_res = await invoke_v3(
+            {**REQUEST, "action": "analyze", "text": "從 2/28 開始每天訂金 3000"},
+            "tok",
+            Dependencies(Mock(return_value=adapter_rec), Provider(client, "synthetic")),
+        )
+    assert rec_res["status"] == "needs_input"
+    assert rec_res["purpose"] == "date"
+    assert "不能早於今天" in rec_res["question"]
+    assert "今天或未來" in rec_res["question"]
+    assert ctx["today"] in rec_res["question"]
+
+    # One-time with today's date -> requires strictly after today ("晚於今天")
+    adapter_one = _make_scheduled_adapter(ctx)
+    today_one_time = {**VALID_ONE_TIME_ARGS, "date": "2026-03-01"}
+    async with make_client(
+        [],
+        [
+            gemini_response([fc_part(SCHEDULED_TOOL_NAME, today_one_time)]),
+            gemini_response([json_part(reply)]),
+        ],
+    ) as client:
+        one_res = await invoke_v3(
+            {**REQUEST, "action": "analyze", "text": "今天訂金 3000"},
+            "tok",
+            Dependencies(Mock(return_value=adapter_one), Provider(client, "synthetic")),
+        )
+    assert one_res["status"] == "needs_input"
+    assert one_res["purpose"] == "date"
+    assert "晚於今天" in one_res["question"]
+    assert ctx["today"] in one_res["question"]
