@@ -4,7 +4,6 @@ import asyncio
 import os
 from collections.abc import Callable
 from contextlib import suppress
-from datetime import UTC, datetime
 from threading import Lock
 from typing import Any
 
@@ -17,8 +16,6 @@ from .tracing import correlation_key, trace_id
 FIELDS = frozenset(
     "note amount currency date categoryId scope payerEmail splitMemberEmails shares".split()
 )
-# Langfuse deduplicates within a UTC date. This is not the interaction time.
-SCORE_TIMESTAMP = datetime(2026, 1, 1, tzinfo=UTC)
 FLUSH_TIMEOUT = 2.0
 _flush_lock = Lock()
 
@@ -101,7 +98,6 @@ async def send_feedback(
                     score_id=correlation_key(
                         secret, "score", uid, identifier, name, *parts
                     ),
-                    timestamp=SCORE_TIMESTAMP,
                     name=name,
                     value=value,
                     data_type="CATEGORICAL" if isinstance(value, str) else "BOOLEAN",
