@@ -2,7 +2,6 @@ import hmac
 import json
 import logging
 import threading
-from datetime import UTC, datetime
 from unittest.mock import Mock, call
 
 import httpx
@@ -117,7 +116,6 @@ def expected(name, value, *parts, **kwargs):
         value=value,
         data_type="BOOLEAN" if isinstance(value, int) else "CATEGORICAL",
         score_id=key("score", name, *parts),
-        timestamp=datetime(2026, 1, 1, tzinfo=UTC),
         **kwargs,
     )
 
