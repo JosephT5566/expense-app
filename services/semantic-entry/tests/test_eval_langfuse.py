@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import hashlib
 import io
 import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from conftest import CONTEXT, RAW
@@ -1431,94 +1430,189 @@ def test_run_langfuse_experiment_rejects_over_cap_before_dataset_sync() -> None:
         )
 
 
-@pytest.mark.parametrize("command", ["sync", "run"])
-@pytest.mark.parametrize("group_value", ["__missing__", None, "", "   "])
-def test_private_cases(
-    command: str,
-    group_value: Any,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    path = tmp_path / "cases"
-    private_ctx = {**CONTEXT, "referenceDate": CONTEXT["today"]}
-    approved = {
-        **SAMPLE_CASES[0],
-        "context": private_ctx,
-        "reviewStatus": "approved",
-        "metadata": {"preview": "local"},
-    }
-    if group_value == "__missing__":
-        approved.pop("group")
-    else:
-        approved["group"] = group_value
-    draft = {
-        **SAMPLE_CASES[1],
-        "context": private_ctx,
-        "reviewStatus": "draft",
-        "expected": None,
-    }
-    path.write_text(json.dumps([approved, draft]))
-    client = FakeLangfuseClient()
-    provider = AsyncMock(
-        return_value={"raw": RAW, "inputTokens": 50, "outputTokens": 20}
-    )
-    args = [command, "--cases-file", str(path), "--dataset-name", "private"]
-    if command == "run":
-        args += [
-            "--runs",
-            "1",
-            "--max-calls",
-            "1",
-            "--report-out",
-            str(tmp_path / "report"),
-        ]
-    assert main(args, env={}, client=client, provider=provider) == 0
-    assert json.loads(capsys.readouterr().out)["skippedDrafts"] == 1
-    (item,) = client.upsert_calls
-    assert item["input"]["id"] == approved["id"]
-    assert item["input"]["group"] == "private"
-    assert "reviewStatus" not in item["input"] and "metadata" not in item["input"]
-    assert item["metadata"]["caseHash"] == hashlib.sha256(path.read_bytes()).hexdigest()
-    assert provider.await_count == int(command == "run")
-    if command == "run":
-        assert json.loads((tmp_path / "report").read_text())["skippedDrafts"] == 1
-
-
-@pytest.mark.parametrize("command", ["sync", "run"])
-def test_private_guards(
-    command: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    path = tmp_path / "cases"
-    private_ctx = {**CONTEXT, "referenceDate": CONTEXT["today"]}
-    draft = {**SAMPLE_CASES[0], "context": private_ctx, "reviewStatus": "draft"}
-    path.write_text(json.dumps([draft]))
-    args = [command, "--cases-file", str(path)]
-    assert main(args, env={"LANGFUSE_EVAL_DATASET": "fallback"}) == 2
-    assert main([*args, "--dataset-name", DEFAULT_DATASET_NAME], env={}) == 2
-    args += ["--dataset-name", "private"]
-    assert main(args, env={}) == 0
-    assert "No approved" in capsys.readouterr().out
-    client = FakeLangfuseClient()
-    provider = AsyncMock()
-    path.write_text(json.dumps([{**draft, "text": "uploads/private"}]))
-    assert main(args, env={}, client=client, provider=provider) == 2
-    path.write_text(
-        json.dumps([{**draft, "reviewStatus": "approved", "expected": None}])
-    )
-    assert main(args, env={}, client=client, provider=provider) == 2
-    if command == "run":
-        path.write_text(json.dumps([{**draft, "reviewStatus": "approved"}]))
-        assert (
-            main([*args, "--max-calls", "1"], env={}, client=client, provider=provider)
-            == 2
-        )
-    assert not client.created_datasets
-    provider.assert_not_awaited()
-
-
 def test_default_sync_still_uses_public_cases() -> None:
     client = FakeLangfuseClient()
     assert main(["sync"], env={}, client=client) == 0
     _, cases, digest = load_model_cases()
     assert len(client.datasets[DEFAULT_DATASET_NAME]) == len(cases)
     assert client.upsert_calls[0]["metadata"]["caseHash"] == digest
+
+
+def _private_item(key: str, data: Any) -> FakeDatasetItem:
+    return FakeDatasetItem(
+        key,
+        "ds-bank",
+        "bank",
+        data,
+        json.dumps({"status": "valid", "fields": {"amount": 851}}),
+        {"referenceDate": "2026-02-01"},
+    )
+
+
+CHECK = ["check", "--dataset-name", "bank"]
+RUN = ["run", "--from-dataset", "--dataset-name", "bank", "--git-sha", "abc"]
+
+
+def test_dataset_experiment(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    client = FakeLangfuseClient()
+    history = [
+        {"question": "哪天？", "answer": "昨天"},
+        {"question": "多少？", "answer": "851"},
+    ]
+    trace = [
+        {"role": role, "content": turn[field]}
+        for turn in history
+        for role, field in (("assistant", "question"), ("user", "answer"))
+    ] + [
+        {"role": "assistant", "content": '{"drafts":[]}'},
+        {"role": "user", "content": "[revise] 私有午餐"},
+    ]
+    case = _private_item(
+        "one", {"text": "測試午餐", "context": CONTEXT, "id": "wrong", "group": " "}
+    )
+    archived = _private_item("old", {"text": "archived"})
+    archived.status = DatasetStatus.ARCHIVED
+    missing = _private_item("missing", {"text": "secret"})
+    missing.metadata = {}
+    bad = _private_item("bad", {"text": "secret"})
+    bad.expected_output = {"status": "valid", "fields": []}
+    client.datasets["bank"] = {
+        i.id: i
+        for i in [case, _private_item("two", json.dumps(trace)), archived, missing, bad]
+    }
+    provider = AsyncMock(
+        return_value={"raw": RAW, "inputTokens": 50, "outputTokens": 20}
+    )
+    report = tmp_path / "report.json"
+    comment = tmp_path / "comment.md"
+    with patch("semantic_entry.eval_langfuse.sync_dataset") as sync:
+        assert (
+            main(
+                [*RUN, "--runs", "2", "--max-calls", "3"],
+                client=client,
+                provider=provider,
+                env={},
+            )
+            != 0
+        )
+        provider.assert_not_awaited()
+        assert (
+            main(
+                [
+                    *RUN,
+                    "--runs",
+                    "2",
+                    "--max-calls",
+                    "4",
+                    "--report-out",
+                    str(report),
+                    "--ref-type",
+                    "pr",
+                    "--comment-out",
+                    str(comment),
+                ],
+                client=client,
+                provider=provider,
+                env={},
+            )
+            == 0
+        )
+        sync.assert_not_called()
+    assert not client.created_datasets and not client.upsert_calls
+    assert client.api.experiments.calls[0]["dataset_id"] == "ds-bank"
+    assert provider.await_count == 4
+    for call in provider.await_args_list:
+        payload, context = call.args
+        if payload == "測試午餐":
+            assert context["referenceDate"] == CONTEXT["today"]
+        else:
+            assert json.loads(payload) == {"text": "私有午餐", "history": history}
+            assert context["today"] == context["referenceDate"] == "2026-02-01"
+            assert context["currentUserEmail"] == "a@example.test"
+            assert [c["name"] for c in context["categories"]] == [
+                "餐飲",
+                "交通",
+                "生活用品",
+                "其他",
+            ]
+    assert client.last_dataset_client
+    assert [item.id for item in client.last_dataset_client.items] == ["one", "two"]
+    result = json.loads(report.read_text())
+    assert result["paidCalls"] == 4
+    assert [i["id"] for i in result["validation"]["invalid"]] == ["missing", "bad"]
+    captured = capsys.readouterr()
+    output = captured.out + captured.err + report.read_text() + comment.read_text()
+    assert all(
+        word not in output for word in ("secret", "私有午餐", "測試午餐", "哪天？")
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"input": {"text": "x%2540example.org"}},
+        {"expected_output": {"status": "needs_input", "extra": "x@example.org"}},
+        *[
+            {"metadata": {"referenceDate": "2026-01-01", "path": path}}
+            for path in ("uploads/", "UPLOADS/", "uploads%2F", "uploads%252F")
+        ],
+        {"expected_output": None},
+        {"expected_output": {"status": "reply", "replyContainsAnyPerGroup": [1]}},
+        {"expected_output": {"status": "rejected", "issues": [{}]}},
+        {"metadata": {"referenceDate": "2026-02-30"}},
+        {"input": {"text": "x", "context": {}}},
+        {"input": {"text": "x", "history": [{"question": "a", "answer": "b"}] * 4}},
+        {"input": [{"role": "assistant", "content": "x"}]},
+        {"input": [{"role": "user", "content": "[commit: 1 drafts] []"}]},
+        {"input": [{"role": "user", "content": "[analyze] x [images: 1]"}]},
+        {
+            "input": [
+                {"role": "assistant", "content": "x"},
+                {"role": "user", "content": "[analyze] y"},
+            ]
+        },
+    ],
+)
+def test_dataset_validation(
+    change: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = Mock()
+    item = {
+        **vars(_private_item("test", [{"role": "user", "content": "[analyze] 午餐"}])),
+        "status": "ACTIVE",
+    }
+    dataset = client.get_dataset.return_value
+    with (
+        patch("semantic_entry.eval_langfuse._LiveProviderContext") as factory,
+        patch(
+            "semantic_entry.eval_langfuse.build_langfuse_client", return_value=client
+        ) as build,
+    ):
+        dataset.items = [item]
+        assert main(CHECK, env={}) == 0
+        build.assert_called_once_with({}, require_gemini=False)
+        dataset.items = [item, {**item, **change, "id": "bad"}]
+        assert main(CHECK, env={}) != 0
+        dataset.items = [{**item, **change}]
+        assert main(RUN, client=client, env={}) != 0
+        factory.assert_not_called()
+    dataset.run_experiment.assert_not_called()
+    assert all(c[0] == "get_dataset" for c in client.mock_calls)
+    captured = capsys.readouterr()
+    good, mixed, empty = map(json.loads, captured.out.splitlines())
+    assert good == {"validCount": 1, "invalidCount": 0, "invalid": []}
+    assert mixed["validCount"] == mixed["invalidCount"] == 1
+    assert empty["invalidCount"] == 1 and empty["validCount"] == 0
+    assert set(empty["invalid"][0]) == {"id", "reason"}
+    assert "No valid ACTIVE" in captured.err
+
+
+def test_dataset_options_and_redaction(capsys: pytest.CaptureFixture[str]) -> None:
+    client = Mock()
+    for args in (["run", "--from-dataset"], ["sync", "--from-dataset"], ["check"]):
+        with pytest.raises(SystemExit):
+            main(args, env={"LANGFUSE_EVAL_DATASET": "public"}, client=client)
+    client.get_dataset.assert_not_called()
+    client.get_dataset.side_effect = ValueError("secret conversation")
+    assert main(CHECK, env={}, client=client) != 0
+    assert "secret conversation" not in capsys.readouterr().err

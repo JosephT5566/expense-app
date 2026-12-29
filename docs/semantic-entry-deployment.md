@@ -336,24 +336,36 @@ uv run --directory services/semantic-entry --locked python -m semantic_entry.eva
 
 Unit tests mock Langfuse and the Gemini provider completely; actual Langfuse Cloud writes, Experiment UI rendering, and hosted workflow execution remain **UNVERIFIED** until the owner configures `semantic-entry-eval` and runs an authorized dispatch.
 
-### Private regression dataset CLI
+### Private regression dataset in Langfuse
 
-Keep real-usage regression case files outside the git repository work tree. `python -m semantic_entry.eval_dataset` builds and validates local private case files from either frontend debug exports (`buildConversationExport`) or Langfuse feedback traces (`user_feedback == 0` / `draft_edited == 1`), and refuses `--out` paths inside a git work tree unless `--allow-in-repo` is explicitly passed for tests:
+Keep the private question bank exclusively in a separate private Langfuse Dataset. Never target it with `sync` or a plain `run`, which can overwrite or archive items.
 
-```sh
-uv run --directory services/semantic-entry --locked python -m semantic_entry.eval_dataset import-export /path/to/export.json --out /path/outside-repo/private-cases.json
-uv run --directory services/semantic-entry --locked python -m semantic_entry.eval_dataset pull-langfuse --since 2026-03-01 --limit 50 --score-filter all --out /path/outside-repo/private-cases.json
-uv run --directory services/semantic-entry --locked python -m semantic_entry.eval_dataset validate /path/outside-repo/private-cases.json
+1. With tracing and `LANGFUSE_LOG_IO=true` enabled where conversation logging is authorized, filter Traces for `user_feedback = 0` or `draft_edited = 1`. Review the text for personal information before copying it.
+2. Open a text trace and choose **Add to dataset**. Select the private dataset. Use an **Annotation Queue** to review the question and correction, then save the reviewed answer in the dataset item's `expected_output`. Receipt/image and commit traces are unsupported.
+3. Set the original reference date in item metadata, for example `{"referenceDate":"2026-10-18"}`. For case-shaped inputs, `context.referenceDate`, top-level `referenceDate` and `context.today` take precedence over metadata. A single available date supplies both dates. Missing or invalid dates cause a skip. The runner never uses the execution date.
+4. Mark reviewed items ACTIVE. The CLI accepts case objects and trace message lists. It pairs earlier questions and answers as history, discards the revise draft summary and removes the final action prefix. Items without context receive synthetic members (`a@example.test`, `b@example.test`, `c@example.test`) and categories (餐飲, 交通, 生活用品, 其他). The current user is `a@example.test`.
+
+For a synthetic lunch costing TWD 100, a possible `expected_output` is
+
+```json
+{
+	"status": "valid",
+	"fields": {
+		"amount": 100,
+		"payer_email": "a@example.test",
+		"category_id": "00000001-1111-4111-8111-111111111111"
+	},
+	"noteContains": ["午餐"]
+}
 ```
 
-- `import-export` fills `context.referenceDate` from `context.today`, deterministically remaps category UUIDs to synthetic UUIDs (`0000NNNN-1111-4111-8111-111111111111`), converts complete single-round `expected` (`fields.note` → `noteContains`, `edited` → `metadata.edited`), keeps multi-turn/unsaved/rejected conversations as `reviewStatus: "draft"` with `expected: null`, skips receipt-image conversations, and deduplicates without overwriting existing cases. Pass `--auto-approve-complete` to mark complete single-round imports as `approved`.
-- `pull-langfuse` reads `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, and optional `LANGFUSE_BASE_URL`, interprets naive `--since` dates/timestamps as `Asia/Taipei` (`UTC+08:00`), extracts plain-text I/O from traces logged with `LANGFUSE_LOG_IO=true` (safely skipping traces without usable text I/O with per-reason counts), applies the default or `--context-template` synthetic context, and merges `draft` cases deduplicated by `metadata.traceId`.
-- `validate` checks case schema, requires `approved` cases to have scorable `expected`, and rejects non-`@example.test` emails and `uploads/` paths.
-- `eval_langfuse sync` and `run` accept `--cases-file <path>` together with an explicit dedicated `--dataset-name` (distinct from `semantic-entry-model-cases`). They run the same validation checks, sync/evaluate only `reviewStatus == "approved"` cases (skipping `draft` cases and exiting 0 with no client/model calls when zero cases are approved), and retain `--max-calls` enforcement.
+From the repository root, check first. Run the second command only with authorization for paid Gemini calls and Experiment writes.
 
-```sh
-uv run --directory services/semantic-entry --locked python -m semantic_entry.eval_langfuse sync --cases-file /path/outside-repo/private-cases.json --dataset-name semantic-entry-private-regression
-uv run --directory services/semantic-entry --locked python -m semantic_entry.eval_langfuse run --cases-file /path/outside-repo/private-cases.json --dataset-name semantic-entry-private-regression --runs 1 --max-calls 20
+```bash
+uv run --directory services/semantic-entry --locked python -m semantic_entry.eval_langfuse check --dataset-name private-regression
+uv run --directory services/semantic-entry --locked python -m semantic_entry.eval_langfuse run --from-dataset --dataset-name private-regression --runs 2 --max-calls 40 --report-out /tmp/private-eval.json
 ```
 
-Live Langfuse API queries in `pull-langfuse` and private dataset writes remain **UNVERIFIED** until run locally with authorized credentials.
+Both commands require an explicit dataset name and inspect ACTIVE items only. They report counts and list skipped items by ID and reason only. Invalid answers, non-`example.test` emails and `uploads/` paths (including URL-encoded variants) fail validation. Review free text manually for other sensitive details. Read-only `check` needs only Langfuse credentials and exits nonzero for any invalid item or zero valid items. A run evaluates only valid items and stops before Gemini if none qualify or their count times runs exceeds the cap. It records an Experiment without syncing items. Use `--ref-type pr --comment-out /tmp/private-comment.md` to compare with the latest completed master baseline on that dataset.
+
+Hosted Langfuse filtering, **Add to dataset** input shape, queue review and Experiment recording remain **UNVERIFIED**. Tests use mocks.
