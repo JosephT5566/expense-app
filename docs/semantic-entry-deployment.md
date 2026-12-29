@@ -316,6 +316,7 @@ Before the first live run, the owner creates a dedicated GitHub Environment name
 | Variable | `SEMANTIC_PRICING_SOURCE`         | Required when either pricing rate is set                                     |
 | Variable | `SEMANTIC_PRICING_AS_OF`          | Required when either pricing rate is set                                     |
 | Variable | `SEMANTIC_AI_GATEWAY_URL`         | Optional Cloudflare AI Gateway base URL (paired with `CF_AIG_TOKEN`)         |
+| Variable | `SEMANTIC_PRIVATE_DATASET_NAME`   | Required only for `suite=private`; name of the private Langfuse dataset      |
 
 ### Running baseline and PR evaluations
 
@@ -369,5 +370,18 @@ uv run --directory services/semantic-entry --locked python -m semantic_entry.eva
 ```
 
 Both commands require an explicit dataset name and inspect ACTIVE items only. They report counts and list skipped items by ID and reason only. Invalid answers, non-`example.test` emails and `uploads/` paths (including URL-encoded variants) fail validation. Review free text manually for other sensitive details. Read-only `check` needs only Langfuse credentials and exits nonzero for any invalid item or zero valid items. A run evaluates only valid items and stops before Gemini if none qualify or their count times runs exceeds the cap. It records an Experiment without syncing items. Use `--ref-type pr --comment-out /tmp/private-comment.md` to compare with the latest completed master baseline on that dataset.
+
+#### Run the private dataset in GitHub Actions
+
+In the repository, open **Settings → Environments → semantic-entry-eval → Environment variables** and add `SEMANTIC_PRIVATE_DATASET_NAME` with the name of a separate private Langfuse dataset, for example `private-regression`. The name must be 1–200 characters matching `[A-Za-z0-9._-]+`. A repository variable with the same name also works, but the environment variable takes precedence. No additional secrets are needed.
+
+Open **Actions → Semantic Entry Live Eval → Run workflow**, select the `master` branch, and set `suite` to `private`. The default `suite=public` keeps the existing public evaluation. Private runs ignore the `dataset_name` input.
+
+- **Create or refresh the private `master` baseline**: Leave `pr_number` empty. The workflow records a `master` baseline Experiment on the private dataset.
+- **Evaluate a pull request**: Set `pr_number` to a same-repo PR number. The PR must include a revision with `eval_langfuse check` and `run --from-dataset`. Review the PR diff before dispatching because the workflow executes that PR's code.
+
+Both private modes first run `check` without Gemini credentials. If any item is invalid or no item is valid, the workflow fails before running the evaluation. Otherwise it runs `eval_langfuse run --from-dataset` with the selected `runs` (default `3`) and `--max-calls 120`, without syncing or archiving dataset items.
+
+Private runs do not post or update a PR comment and do not upload artifacts. Logs contain counts, item IDs, error reasons and aggregate metrics. View private results in **Langfuse Experiments** for the private dataset. Actual GitHub Actions execution with `suite=private` remains **UNVERIFIED**.
 
 Hosted Langfuse filtering, **Add to dataset** input shape, queue review and Experiment recording remain **UNVERIFIED**. Tests use mocks.
