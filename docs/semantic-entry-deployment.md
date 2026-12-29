@@ -297,7 +297,7 @@ The amount gate excludes standalone numeric dates from the amount scan and sends
 
 ## Langfuse live evaluation
 
-`.github/workflows/semantic-entry-live-eval.yml` connects the 29-case live text suite (`services/semantic-entry/evals/model-cases.json` and `semantic_entry.evaluation`) to Langfuse Datasets and Experiments. It is `workflow_dispatch`-only, runs its workflow definition from `refs/heads/master`, uses minimal permissions (`contents: read`, `pull-requests: write`), and rejects pull requests whose head repository differs from the current repository (no external forks). The existing key-free fixture path (`python -m semantic_entry.evaluation --mode fixture` and `.github/workflows/semantic-entry-check.yml`) is unchanged.
+`.github/workflows/semantic-entry-live-eval.yml` connects the 29-case live text suite (`services/semantic-entry/evals/model-cases.json` and `semantic_entry.evaluation`) to Langfuse Datasets and Experiments. It is `workflow_dispatch`-only, runs its workflow definition from `refs/heads/master`, uses minimal permissions (`contents: read`, `pull-requests: write`, and `id-token: write` on the `live-eval` job to obtain a GitHub OIDC token), and rejects pull requests whose head repository differs from the current repository (no external forks). The existing key-free fixture path (`python -m semantic_entry.evaluation --mode fixture` and `.github/workflows/semantic-entry-check.yml`) is unchanged.
 
 ### Environment setup (`semantic-entry-eval`)
 
@@ -305,7 +305,6 @@ Before the first live run, the owner creates a dedicated GitHub Environment name
 
 | Kind     | Name                              | Purpose                                                                      |
 | -------- | --------------------------------- | ---------------------------------------------------------------------------- |
-| Secret   | `GEMINI_API_KEY`                  | Required Gemini API key for live text evaluation                             |
 | Secret   | `LANGFUSE_PUBLIC_KEY`             | Required Langfuse project public key                                         |
 | Secret   | `LANGFUSE_SECRET_KEY`             | Required Langfuse project secret key                                         |
 | Secret   | `CF_AIG_TOKEN`                    | Optional Cloudflare AI Gateway token (paired with `SEMANTIC_AI_GATEWAY_URL`) |
@@ -317,6 +316,59 @@ Before the first live run, the owner creates a dedicated GitHub Environment name
 | Variable | `SEMANTIC_PRICING_AS_OF`          | Required when either pricing rate is set                                     |
 | Variable | `SEMANTIC_AI_GATEWAY_URL`         | Optional Cloudflare AI Gateway base URL (paired with `CF_AIG_TOKEN`)         |
 | Variable | `SEMANTIC_PRIVATE_DATASET_NAME`   | Required only for `suite=private`; name of the private Langfuse dataset      |
+| Variable | `GCP_PROJECT_ID`                  | Required GCP project containing the Gemini secret; same value as production  |
+| Variable | `GCP_WORKLOAD_IDENTITY_PROVIDER`  | Required full Workload Identity provider resource name                       |
+| Variable | `GCP_EVAL_SERVICE_ACCOUNT`        | Required dedicated eval service account email                                |
+| Variable | `SEMANTIC_GEMINI_SECRET`          | Required `name:version` with a numeric version; same value as production     |
+
+#### Owner setup for the Gemini key (operator action)
+
+Complete this before dispatching the workflow. The eval service account receives no other roles; the deploy and runtime service accounts are unchanged. Do not create a service-account JSON key. Replace the placeholders below. The existing GitHub Workload Identity pool/provider and the Secret Manager, IAM, IAM Credentials, and Security Token Service APIs are reused.
+
+1. Restrict the GitHub environment `semantic-entry-eval` to `master` and enable Required Reviewers.
+
+2. Create the eval service account and grant it access only to the existing Gemini secret:
+
+```sh
+gcloud iam service-accounts create semantic-entry-eval \
+    --project=PROJECT_ID \
+    --display-name="Semantic entry live eval"
+
+gcloud secrets add-iam-policy-binding GEMINI_SECRET_NAME \
+    --project=PROJECT_ID \
+    --member="serviceAccount:semantic-entry-eval@PROJECT_ID.iam.gserviceaccount.com" \
+    --role=roles/secretmanager.secretAccessor
+```
+
+3. Inspect the existing provider's attribute mapping and condition. Its condition must already restrict access to `JosephT5566/expense-app` and `refs/heads/master`. Each provider in the same pool can issue identities accepted by this pool-level binding, so check every provider in the pool.
+
+```sh
+gcloud iam workload-identity-pools providers describe PROVIDER_ID \
+    --project=PROJECT_ID --location=global --workload-identity-pool=POOL_ID
+```
+
+If the provider maps `attribute.environment=assertion.environment`, grant the following. Together with the provider condition, this restricts access to this repository and `semantic-entry-eval`:
+
+```sh
+gcloud iam service-accounts add-iam-policy-binding semantic-entry-eval@PROJECT_ID.iam.gserviceaccount.com \
+    --project=PROJECT_ID \
+    --role=roles/iam.workloadIdentityUser \
+    --member="principalSet://iam.googleapis.com/projects/PROJECT_NUMBER/locations/global/workloadIdentityPools/POOL_ID/attribute.environment/semantic-entry-eval"
+```
+
+If that mapping is missing, add it while keeping all existing mappings, because `--attribute-mapping` replaces the whole mapping:
+
+```sh
+gcloud iam workload-identity-pools providers update-oidc PROVIDER_ID \
+    --project=PROJECT_ID --location=global --workload-identity-pool=POOL_ID \
+    --attribute-mapping="EXISTING_MAPPINGS,attribute.environment=has(assertion.environment) ? assertion.environment : 'none'"
+```
+
+Replace `EXISTING_MAPPINGS` with the current mappings in `key=value,key=value` form. Alternatively, leave the provider unchanged and grant `attribute.repository/JosephT5566/expense-app` only if the provider condition requires `assertion.ref == 'refs/heads/master'`. This fallback is broader: any workflow in this repository on `master` with `id-token: write` could then impersonate the eval account.
+
+4. Add the four GCP/secret variables from the table to `semantic-entry-eval`. `GCP_PROJECT_ID` and `SEMANTIC_GEMINI_SECRET` must match `semantic-entry-production`. Keep the Langfuse keys and optional `CF_AIG_TOKEN` as GitHub secrets.
+
+The workflow reads the key before checkout, masks it, and passes it as a step output only to the live evaluation step. The private `check` step does not receive it. No GCP credentials file is created or exported. The job permission `id-token: write` itself applies to every step in the job, so checked-out code could request its own GitHub OIDC token; review PRs before evaluating them and keep Required Reviewers enabled.
 
 ### Running baseline and PR evaluations
 
