@@ -37,6 +37,10 @@ jobs:
         runs-on: ubuntu-latest
         timeout-minutes: 25
         environment: semantic-entry-eval
+        permissions:
+            contents: read
+            pull-requests: write
+            id-token: write
         steps:
             - name: Validate inputs and resolve target SHA
               id: resolve
@@ -49,6 +53,12 @@ jobs:
                   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
                   GITHUB_REPOSITORY: ${{ github.repository }}
                   GITHUB_SHA: ${{ github.sha }}
+                  GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+                  GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+                  GCP_EVAL_SERVICE_ACCOUNT: ${{ vars.GCP_EVAL_SERVICE_ACCOUNT }}
+                  SEMANTIC_GEMINI_SECRET: ${{ vars.SEMANTIC_GEMINI_SECRET }}
+                  LANGFUSE_SECRET_KEY_SECRET: ${{ vars.LANGFUSE_SECRET_KEY_SECRET }}
+                  LANGFUSE_PUBLIC_KEY: ${{ vars.LANGFUSE_PUBLIC_KEY }}
               shell: bash
               run: |
                   set -euo pipefail
@@ -65,6 +75,30 @@ jobs:
                   repo = os.environ["GITHUB_REPOSITORY"].strip()
                   token = os.environ["GITHUB_TOKEN"].strip()
                   master_sha = os.environ["GITHUB_SHA"].strip()
+
+                  gcp_patterns = {
+                      "GCP_PROJECT_ID": r"[a-z][a-z0-9-]{4,28}[a-z0-9]",
+                      "GCP_WORKLOAD_IDENTITY_PROVIDER": r"projects/[0-9]+/locations/global/workloadIdentityPools/[a-z0-9-]+/providers/[a-z0-9-]+",
+                      "GCP_EVAL_SERVICE_ACCOUNT": r"[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com",
+                      "SEMANTIC_GEMINI_SECRET": r"[A-Za-z0-9_-]+:[1-9][0-9]*",
+                      "LANGFUSE_SECRET_KEY_SECRET": r"[A-Za-z0-9_-]+:[1-9][0-9]*",
+                  }
+                  for name, pattern in gcp_patterns.items():
+                      value = os.environ.get(name, "")
+                      if not value:
+                          raise SystemExit(
+                              f"Missing configuration: set {name} as an environment variable in semantic-entry-eval"
+                          )
+                      if not re.fullmatch(pattern, value):
+                          raise SystemExit(f"Invalid configuration: {name}")
+
+                  public_key = os.environ.get("LANGFUSE_PUBLIC_KEY", "")
+                  if not public_key:
+                      raise SystemExit(
+                          "Missing configuration: set LANGFUSE_PUBLIC_KEY as an environment variable in semantic-entry-eval"
+                      )
+                  if re.search(r'[\s\x00-\x1f\x7f-\x9f]', public_key):
+                      raise SystemExit("Invalid configuration: LANGFUSE_PUBLIC_KEY")
 
                   if suite not in ("public", "private"):
                       raise SystemExit("Invalid input: suite must be 'public' or 'private'")
@@ -127,6 +161,111 @@ jobs:
                       out.write(f"dataset_name={dataset_name}\n")
                   PY
 
+            - name: Authenticate to Google Cloud as eval service account
+              id: gcp-auth
+              uses: google-github-actions/auth@v3
+              with:
+                  project_id: ${{ vars.GCP_PROJECT_ID }}
+                  workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+                  service_account: ${{ vars.GCP_EVAL_SERVICE_ACCOUNT }}
+                  token_format: access_token
+                  access_token_lifetime: '600s'
+                  create_credentials_file: 'false'
+                  export_environment_variables: 'false'
+
+            # Runs before checkout so no checked-out PR code can affect credential retrieval.
+            - name: Read Gemini and Langfuse keys from Secret Manager
+              id: gemini-secret
+              env:
+                  GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+                  SEMANTIC_GEMINI_SECRET: ${{ vars.SEMANTIC_GEMINI_SECRET }}
+                  LANGFUSE_SECRET_KEY_SECRET: ${{ vars.LANGFUSE_SECRET_KEY_SECRET }}
+                  GCP_ACCESS_TOKEN: ${{ steps.gcp-auth.outputs.access_token }}
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  python3 -I - <<'PY'
+                  import base64
+                  import json
+                  import os
+                  import re
+                  import urllib.error
+                  import urllib.request
+
+
+                  def mask(value):
+                      # Escape data as required for GitHub Actions workflow commands.
+                      escaped = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                      print(f"::add-mask::{escaped}", flush=True)
+
+
+                  class NoRedirect(urllib.request.HTTPRedirectHandler):
+                      def redirect_request(self, req, fp, code, msg, headers, newurl):
+                          return None
+
+
+                  def fetch_secret(project, config, label, access_token):
+                      secret = os.environ.get(config, "")
+                      name, version = secret.split(":")
+                      url = (
+                          f"https://secretmanager.googleapis.com/v1/projects/{project}"
+                          f"/secrets/{name}/versions/{version}:access"
+                      )
+                      req = urllib.request.Request(url, headers={"Authorization": f"Bearer {access_token}"})
+                      try:
+                          with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as resp:
+                              encoded = json.loads(resp.read().decode("utf-8"))["payload"]["data"]
+                      except urllib.error.HTTPError as error:
+                          raise SystemExit(f"Failed to access {label} secret in Secret Manager (HTTP {error.code})") from None
+                      except Exception:
+                          raise SystemExit(f"Failed to access or read {label} secret in Secret Manager") from None
+
+                      try:
+                          if not isinstance(encoded, str):
+                              raise ValueError
+                          if encoded:
+                              mask(encoded)
+                          decoded = base64.b64decode(encoded, validate=True).decode("utf-8")
+                      except Exception:
+                          raise SystemExit(f"{label} secret payload is not valid base64-encoded UTF-8") from None
+
+                      if decoded:
+                          mask(decoded)
+                      key = decoded.strip()
+                      if not key:
+                          raise SystemExit(f"{label} secret is empty")
+                      if key != decoded:
+                          mask(key)
+                      if any(c.isspace() or not c.isprintable() for c in key):
+                          raise SystemExit(f"{label} secret contains whitespace or control characters")
+                      return key
+
+
+                  def main():
+                      project = os.environ.get("GCP_PROJECT_ID", "")
+                      access_token = os.environ.get("GCP_ACCESS_TOKEN", "")
+                      if not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project):
+                          raise SystemExit("Missing or invalid configuration: GCP_PROJECT_ID")
+                      refs = (
+                          ("key", "SEMANTIC_GEMINI_SECRET", "Gemini"),
+                          ("langfuse_key", "LANGFUSE_SECRET_KEY_SECRET", "Langfuse"),
+                      )
+                      for _, config, _ in refs:
+                          if not re.fullmatch(r"[A-Za-z0-9_-]+:[1-9][0-9]*", os.environ.get(config, "")):
+                              raise SystemExit(f"Missing or invalid configuration: {config}")
+                      if not access_token:
+                          raise SystemExit("Missing GCP access token")
+                      mask(access_token)
+                      values = {output: fetch_secret(project, config, label, access_token) for output, config, label in refs}
+
+                      with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                          for output, value in values.items():
+                              out.write(output + "=" + value + "\n")
+
+
+                  main()
+                  PY
+
             - name: Checkout target revision
               uses: actions/checkout@v4
               with:
@@ -147,8 +286,8 @@ jobs:
               id: check-private
               if: inputs.suite == 'private'
               env:
-                  LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
-                  LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+                  LANGFUSE_PUBLIC_KEY: ${{ vars.LANGFUSE_PUBLIC_KEY }}
+                  LANGFUSE_SECRET_KEY: ${{ steps.gemini-secret.outputs.langfuse_key }}
                   LANGFUSE_BASE_URL: ${{ vars.LANGFUSE_BASE_URL }}
                   EVAL_DATASET_NAME: ${{ steps.resolve.outputs.dataset_name }}
               shell: bash
@@ -161,9 +300,9 @@ jobs:
             - name: Run Langfuse live evaluation
               if: inputs.suite == 'public' || (inputs.suite == 'private' && steps.check-private.outcome == 'success')
               env:
-                  GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-                  LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
-                  LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+                  GEMINI_API_KEY: ${{ steps.gemini-secret.outputs.key }}
+                  LANGFUSE_PUBLIC_KEY: ${{ vars.LANGFUSE_PUBLIC_KEY }}
+                  LANGFUSE_SECRET_KEY: ${{ steps.gemini-secret.outputs.langfuse_key }}
                   LANGFUSE_BASE_URL: ${{ vars.LANGFUSE_BASE_URL }}
                   SEMANTIC_MODEL: ${{ vars.SEMANTIC_MODEL }}
                   SEMANTIC_INPUT_USD_PER_MILLION: ${{ vars.SEMANTIC_INPUT_USD_PER_MILLION }}
