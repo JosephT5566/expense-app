@@ -306,7 +306,7 @@ Before the first live run, the owner creates a dedicated GitHub Environment name
 | Kind     | Name                              | Purpose                                                                      |
 | -------- | --------------------------------- | ---------------------------------------------------------------------------- |
 | Variable | `LANGFUSE_PUBLIC_KEY`             | Required Langfuse project public key; same value as production               |
-| Variable | `LANGFUSE_SECRET_KEY_SECRET`      | Required `name:version`; same value as production                            |
+| Variable | `LANGFUSE_SECRET_KEY_SECRET`      | Required `name:version` with a numeric version; same value as production     |
 | Secret   | `CF_AIG_TOKEN`                    | Optional Cloudflare AI Gateway token (paired with `SEMANTIC_AI_GATEWAY_URL`) |
 | Variable | `LANGFUSE_BASE_URL`               | Optional regional Langfuse host (defaults to the SDK default when omitted)   |
 | Variable | `SEMANTIC_MODEL`                  | Optional model override (defaults to `gemini-3.5-flash-lite`)                |
