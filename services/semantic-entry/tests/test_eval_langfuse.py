@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 from dataclasses import dataclass, field
@@ -1428,3 +1429,81 @@ def test_run_langfuse_experiment_rejects_over_cap_before_dataset_sync() -> None:
             max_calls=120,
             provider=AsyncMock(),
         )
+
+
+@pytest.mark.parametrize("command", ["sync", "run"])
+def test_private_cases(
+    command: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "cases"
+    approved = {
+        **SAMPLE_CASES[0],
+        "reviewStatus": "approved",
+        "metadata": {"preview": "local"},
+    }
+    approved.pop("group")
+    draft = {**SAMPLE_CASES[1], "reviewStatus": "draft", "expected": None}
+    path.write_text(json.dumps([approved, draft]))
+    client = FakeLangfuseClient()
+    provider = AsyncMock(
+        return_value={"raw": RAW, "inputTokens": 50, "outputTokens": 20}
+    )
+    args = [command, "--cases-file", str(path), "--dataset-name", "private"]
+    if command == "run":
+        args += [
+            "--runs",
+            "1",
+            "--max-calls",
+            "1",
+            "--report-out",
+            str(tmp_path / "report"),
+        ]
+    assert main(args, env={}, client=client, provider=provider) == 0
+    assert json.loads(capsys.readouterr().out)["skippedDrafts"] == 1
+    (item,) = client.upsert_calls
+    assert item["input"]["id"] == approved["id"]
+    assert item["input"]["group"] == "private"
+    assert "reviewStatus" not in item["input"] and "metadata" not in item["input"]
+    assert item["metadata"]["caseHash"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert provider.await_count == int(command == "run")
+    if command == "run":
+        assert json.loads((tmp_path / "report").read_text())["skippedDrafts"] == 1
+
+
+@pytest.mark.parametrize("command", ["sync", "run"])
+def test_private_guards(
+    command: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "cases"
+    draft = {**SAMPLE_CASES[0], "reviewStatus": "draft"}
+    path.write_text(json.dumps([draft]))
+    args = [command, "--cases-file", str(path)]
+    assert main(args, env={"LANGFUSE_EVAL_DATASET": "fallback"}) == 2
+    assert main([*args, "--dataset-name", DEFAULT_DATASET_NAME], env={}) == 2
+    args += ["--dataset-name", "private"]
+    assert main(args, env={}) == 0
+    assert "No approved" in capsys.readouterr().out
+    client = FakeLangfuseClient()
+    provider = AsyncMock()
+    path.write_text(json.dumps([{**draft, "text": "uploads/private"}]))
+    assert main(args, env={}, client=client, provider=provider) == 2
+    path.write_text(
+        json.dumps([{**draft, "reviewStatus": "approved", "expected": None}])
+    )
+    assert main(args, env={}, client=client, provider=provider) == 2
+    if command == "run":
+        path.write_text(json.dumps([{**draft, "reviewStatus": "approved"}]))
+        assert (
+            main([*args, "--max-calls", "1"], env={}, client=client, provider=provider)
+            == 2
+        )
+    assert not client.created_datasets
+    provider.assert_not_awaited()
+
+
+def test_default_sync_still_uses_public_cases() -> None:
+    client = FakeLangfuseClient()
+    assert main(["sync"], env={}, client=client) == 0
+    _, cases, digest = load_model_cases()
+    assert len(client.datasets[DEFAULT_DATASET_NAME]) == len(cases)
+    assert client.upsert_calls[0]["metadata"]["caseHash"] == digest

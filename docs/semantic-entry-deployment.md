@@ -335,3 +335,25 @@ uv run --directory services/semantic-entry --locked python -m semantic_entry.eva
 ```
 
 Unit tests mock Langfuse and the Gemini provider completely; actual Langfuse Cloud writes, Experiment UI rendering, and hosted workflow execution remain **UNVERIFIED** until the owner configures `semantic-entry-eval` and runs an authorized dispatch.
+
+### Private regression dataset CLI
+
+Keep real-usage regression case files outside the git repository work tree. `python -m semantic_entry.eval_dataset` builds and validates local private case files from either frontend debug exports (`buildConversationExport`) or Langfuse feedback traces (`user_feedback == 0` / `draft_edited == 1`), and refuses `--out` paths inside a git work tree unless `--allow-in-repo` is explicitly passed for tests:
+
+```sh
+uv run --directory services/semantic-entry --locked python -m semantic_entry.eval_dataset import-export /path/to/export.json --out /path/outside-repo/private-cases.json
+uv run --directory services/semantic-entry --locked python -m semantic_entry.eval_dataset pull-langfuse --since 2026-03-01 --limit 50 --score-filter all --out /path/outside-repo/private-cases.json
+uv run --directory services/semantic-entry --locked python -m semantic_entry.eval_dataset validate /path/outside-repo/private-cases.json
+```
+
+- `import-export` fills `context.referenceDate` from `context.today`, deterministically remaps category UUIDs to synthetic UUIDs (`0000NNNN-1111-4111-8111-111111111111`), converts complete single-round `expected` (`fields.note` → `noteContains`, `edited` → `metadata.edited`), keeps multi-turn/unsaved/rejected conversations as `reviewStatus: "draft"` with `expected: null`, skips receipt-image conversations, and deduplicates without overwriting existing cases. Pass `--auto-approve-complete` to mark complete single-round imports as `approved`.
+- `pull-langfuse` reads `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, and optional `LANGFUSE_BASE_URL`, extracts plain-text I/O from traces logged with `LANGFUSE_LOG_IO=true` (safely skipping traces without usable text I/O with per-reason counts), applies the default or `--context-template` synthetic context, and merges `draft` cases deduplicated by `metadata.traceId`.
+- `validate` checks case schema, requires `approved` cases to have scorable `expected`, and rejects non-`@example.test` emails and `uploads/` paths.
+- `eval_langfuse sync` and `run` accept `--cases-file <path>` together with an explicit dedicated `--dataset-name` (distinct from `semantic-entry-model-cases`). They run the same validation checks, sync/evaluate only `reviewStatus == "approved"` cases (skipping `draft` cases and exiting 0 with no client/model calls when zero cases are approved), and retain `--max-calls` enforcement.
+
+```sh
+uv run --directory services/semantic-entry --locked python -m semantic_entry.eval_langfuse sync --cases-file /path/outside-repo/private-cases.json --dataset-name semantic-entry-private-regression
+uv run --directory services/semantic-entry --locked python -m semantic_entry.eval_langfuse run --cases-file /path/outside-repo/private-cases.json --dataset-name semantic-entry-private-regression --runs 1 --max-calls 20
+```
+
+Live Langfuse API queries in `pull-langfuse` and private dataset writes remain **UNVERIFIED** until run locally with authorized credentials.

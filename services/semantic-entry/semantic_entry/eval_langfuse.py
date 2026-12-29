@@ -168,6 +168,7 @@ def sync_dataset(
     *,
     dataset_name: str = DEFAULT_DATASET_NAME,
     archive_missing: bool = True,
+    private: bool = False,
 ) -> JSON:
     """One-way sync repo cases into a Langfuse Dataset using deterministic IDs."""
     existing_items: list[Any] = []
@@ -180,9 +181,13 @@ def sync_dataset(
             raise
         client.create_dataset(
             name=dataset_name,
-            description="Synthetic live text evaluation cases synced one-way from services/semantic-entry/evals/model-cases.json",
+            description="Approved private regression cases"
+            if private
+            else "Synthetic live text evaluation cases synced one-way from services/semantic-entry/evals/model-cases.json",
             metadata={
-                "source": "services/semantic-entry/evals/model-cases.json",
+                "source": "private"
+                if private
+                else "services/semantic-entry/evals/model-cases.json",
                 "caseHash": case_hash,
             },
         )
@@ -722,6 +727,7 @@ def run_langfuse_experiment(
     model: str = DEFAULT_MODEL,
     pricing: JSON | None = None,
     provider: Any = None,
+    private: bool = False,
     provider_factory: Callable[[], Any] | None = None,
     now: datetime | None = None,
 ) -> JSON:
@@ -743,6 +749,7 @@ def run_langfuse_experiment(
         case_hash,
         dataset_name=dataset_name,
         archive_missing=(ref_type == "master"),
+        private=private,
     )
     dataset = client.get_dataset(dataset_name)
     active_items, active_cases = _select_active_items(
@@ -1195,6 +1202,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"Langfuse dataset name (default: env LANGFUSE_EVAL_DATASET or '{DEFAULT_DATASET_NAME}')",
     )
+    for sub in (sync_parser, run_parser):
+        sub.add_argument(
+            "--cases-file",
+            type=Path,
+            help="Private cases requiring a dedicated --dataset-name",
+        )
     run_parser.add_argument("--runs", type=int, default=3)
     run_parser.add_argument("--max-calls", type=int, default=120)
     run_parser.add_argument("--ref-type", choices=("master", "pr"), default="master")
@@ -1225,29 +1238,53 @@ def main(
     args = parser.parse_args(argv)
 
     try:
+        if args.command in ("sync", "run"):
+            private = args.cases_file is not None
+            if private:
+                from .eval_dataset import validate_cases
+
+                dataset_name = (args.dataset_name or "").strip()
+                if not dataset_name or dataset_name == DEFAULT_DATASET_NAME:
+                    raise ConfigError(
+                        "--cases-file requires a dedicated --dataset-name"
+                    )
+                data = args.cases_file.read_bytes()
+                rows, counts, errors = validate_cases(json.loads(data))
+                if errors:
+                    raise ConfigError("Invalid private cases: " + ", ".join(errors))
+                cases = [
+                    {"group": "private", **case}
+                    for case in rows
+                    if case["reviewStatus"] == "approved"
+                ]
+                skipped = counts["draft"]
+                if not cases:
+                    print(f"No approved cases. Skipped {skipped} drafts.")
+                    return 0
+                case_hash = hashlib.sha256(data).hexdigest()
+                git_dir = Path(__file__).resolve().parent.parent
+            else:
+                dataset_name = (
+                    args.dataset_name
+                    or effective_env.get("LANGFUSE_EVAL_DATASET", "").strip()
+                    or DEFAULT_DATASET_NAME
+                )
+                case_path, cases, case_hash = load_model_cases()
+                git_dir = case_path.parent.parent
+
         if args.command == "sync":
-            dataset_name = (
-                args.dataset_name
-                or effective_env.get("LANGFUSE_EVAL_DATASET", "").strip()
-                or DEFAULT_DATASET_NAME
-            )
-            _, cases, case_hash = load_model_cases()
             lf_client = client or build_langfuse_client(
                 effective_env, require_gemini=False
             )
             sync_report = sync_dataset(
-                lf_client, cases, case_hash, dataset_name=dataset_name
+                lf_client, cases, case_hash, dataset_name=dataset_name, private=private
             )
+            if private:
+                sync_report["skippedDrafts"] = skipped
             print(json.dumps(sync_report, ensure_ascii=False, indent=2))
             return 0
 
         if args.command == "run":
-            dataset_name = (
-                args.dataset_name
-                or effective_env.get("LANGFUSE_EVAL_DATASET", "").strip()
-                or DEFAULT_DATASET_NAME
-            )
-            case_path, cases, case_hash = load_model_cases()
             validate_options("live", args.runs, args.max_calls, len(cases), cases=cases)
             pricing = parse_pricing_from_env(effective_env)
             if client is None or provider is None:
@@ -1256,14 +1293,13 @@ def main(
                 effective_env, require_gemini=(provider is None)
             )
             model = effective_env.get("SEMANTIC_MODEL", "").strip() or DEFAULT_MODEL
-            git_sha = (args.git_sha or "").strip() or _git_head_sha(
-                case_path.parent.parent
-            )
+            git_sha = (args.git_sha or "").strip() or _git_head_sha(git_dir)
             report = run_langfuse_experiment(
                 lf_client,
                 cases,
                 case_hash,
                 dataset_name=dataset_name,
+                private=private,
                 runs=args.runs,
                 max_calls=args.max_calls,
                 ref_type=args.ref_type,
@@ -1276,6 +1312,8 @@ def main(
                 if provider is not None
                 else lambda: _LiveProviderContext(effective_env, model),
             )
+            if private:
+                report["skippedDrafts"] = skipped
             if args.report_out is not None:
                 args.report_out.parent.mkdir(parents=True, exist_ok=True)
                 args.report_out.write_text(
@@ -1288,6 +1326,7 @@ def main(
             print(
                 json.dumps(
                     {
+                        **({"skippedDrafts": skipped} if private else {}),
                         "datasetName": report["datasetName"],
                         "experimentId": report["experiment"]["id"],
                         "experimentUrl": report["experiment"]["url"],
@@ -1331,6 +1370,9 @@ def main(
         print(f"Error: {exc}", file=sys.stderr)
         return 2
     except Exception as exc:
+        if getattr(args, "cases_file", None):
+            print(f"Private evaluation failed ({type(exc).__name__})", file=sys.stderr)
+            return 1
         print(f"Execution error: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
 
