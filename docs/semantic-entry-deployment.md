@@ -323,7 +323,7 @@ Before the first live run, the owner creates a dedicated GitHub Environment name
 
 #### Owner setup for the Gemini key (operator action)
 
-Complete this before dispatching the workflow. The eval service account receives no other roles; the deploy and runtime service accounts are unchanged. Do not create a service-account JSON key. Replace the placeholders below. The existing GitHub Workload Identity pool/provider and the Secret Manager, IAM, IAM Credentials, and Security Token Service APIs are reused.
+Complete this before dispatching the workflow. The eval service account receives no other roles; this workflow does not change the deploy and runtime service accounts. Do not create a service-account JSON key. Replace the placeholders below. The existing GitHub Workload Identity pool/provider and the Secret Manager, IAM, IAM Credentials, and Security Token Service APIs are reused.
 
 1. Restrict the GitHub environment `semantic-entry-eval` to `master` and enable Required Reviewers.
 
@@ -367,6 +367,14 @@ gcloud iam workload-identity-pools providers update-oidc PROVIDER_ID \
 Replace `EXISTING_MAPPINGS` with the current mappings in `key=value,key=value` form. Alternatively, leave the provider unchanged and grant `attribute.repository/JosephT5566/expense-app` only if the provider condition requires `assertion.ref == 'refs/heads/master'`. This fallback is broader: any workflow in this repository on `master` with `id-token: write` could then impersonate the eval account.
 
 4. Add the four GCP/secret variables from the table to `semantic-entry-eval`. `GCP_PROJECT_ID` and `SEMANTIC_GEMINI_SECRET` must match `semantic-entry-production`. Keep the Langfuse keys and optional `CF_AIG_TOKEN` as GitHub secrets.
+
+5. Before the first run, audit which federated identities can impersonate the existing deployer and other privileged service accounts:
+
+```sh
+gcloud iam service-accounts get-iam-policy DEPLOY_SERVICE_ACCOUNT --project=PROJECT_ID
+```
+
+Every step in the eval job can request a GitHub OIDC token because the job has `id-token: write`. If the deployer trusts all workflows from this repository on `master`, code evaluated by this job could also impersonate the deployer. In that case, have the owner restrict the deployer's trust to this repository and the `semantic-entry-production` environment (or use another restriction that excludes the eval environment), remove the overly broad binding, and verify that production deployment still works.
 
 The workflow reads the key before checkout, masks it, and passes it as a step output only to the live evaluation step. The private `check` step does not receive it. No GCP credentials file is created or exported. The job permission `id-token: write` itself applies to every step in the job, so checked-out code could request its own GitHub OIDC token; review PRs before evaluating them and keep Required Reviewers enabled.
 
