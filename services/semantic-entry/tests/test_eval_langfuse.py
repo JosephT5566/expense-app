@@ -17,6 +17,7 @@ from langfuse.experiment import ExperimentItemResult, ExperimentResult
 from semantic_entry.eval_langfuse import (
     COMMENT_MARKER,
     DEFAULT_DATASET_NAME,
+    _dataset_case,
     compare_with_baseline,
     deterministic_item_id,
     extract_metrics,
@@ -1524,7 +1525,8 @@ def test_dataset_experiment(tmp_path: Path, capsys: pytest.CaptureFixture[str]) 
     for call in provider.await_args_list:
         payload, context = call.args
         if payload == "測試午餐":
-            assert context["referenceDate"] == CONTEXT["today"]
+            # Input context.today wins over metadata referenceDate.
+            assert context["today"] == context["referenceDate"] == CONTEXT["today"]
         else:
             assert json.loads(payload) == {"text": "私有午餐", "history": history}
             assert context["today"] == context["referenceDate"] == "2026-02-01"
@@ -1547,6 +1549,108 @@ def test_dataset_experiment(tmp_path: Path, capsys: pytest.CaptureFixture[str]) 
     )
 
 
+def test_dataset_input_dates() -> None:
+    item = _private_item(
+        "one", {"text": "member_1 a@EXAMPLE.TEST。", "today": "2026-01-01"}
+    )
+    item.metadata = {}
+    context = _dataset_case(item, "one")["context"]
+    assert context["today"] == context["referenceDate"] == "2026-01-01"
+    item.metadata = {"referenceDate": "2026-01-03"}
+    context = _dataset_case(item, "one")["context"]
+    assert context["today"] == context["referenceDate"] == "2026-01-01"
+    item.input["referenceDate"] = "2026-01-02"
+    context = _dataset_case(item, "one")["context"]
+    assert context["today"] == "2026-01-01"
+    assert context["referenceDate"] == "2026-01-02"
+    item.input["context"] = {**CONTEXT, "referenceDate": "2026-01-04"}
+    context = _dataset_case(item, "one")["context"]
+    assert context["today"] == CONTEXT["today"]
+    assert context["referenceDate"] == "2026-01-04"
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        *[
+            ({"input": {"text": text}}, "privacy violation")
+            for text in (
+                '"alice"@private.org',
+                "a@例子.公司",
+                "a@example.test。org",
+                "a@example.test．org",
+                "a@example.test｡org",
+                "a@local",
+                "%22alice%22%2540private.org",
+                "a%40%E4%BE%8B%E5%AD%90.公司",
+                "a@example.test%25E3%2580%2582org",
+            )
+        ],
+        (
+            {
+                "metadata": {
+                    "referenceDate": "2026-01-01",
+                    "nested": [{"a@例子.公司": 1}],
+                }
+            },
+            "privacy violation",
+        ),
+        (
+            {
+                "expected_output": {
+                    "status": "valid",
+                    "fields": {"shares_json": {'"alice"@private.org': 1}},
+                }
+            },
+            "privacy violation",
+        ),
+        *[
+            ({"expected_output": expected}, "invalid expected_output")
+            for expected in (
+                {"status": "valid", "fields": {"amunt": 1}},
+                {"status": "valid", "fields": {"amount": []}},
+                {"status": "valid", "fields": {"amount": True}},
+                {
+                    "status": "valid",
+                    "fields": {"shares_json": {"member_1": float("inf")}},
+                },
+                {"status": "valid", "fields": {}},
+                {"status": "needs_input", "unknown": 1},
+                {"status": "scheduled_created", "fields": {"recurrence_weekday": True}},
+                {"status": "reply", "replyContainsAnyPerGroup": []},
+                {"status": "reply", "replyContainsAnyPerGroup": [[]]},
+                {"status": "reply", "replyContainsAnyPerGroup": [[""]]},
+                {"status": "rejected", "issues": []},
+            )
+        ],
+        (
+            {
+                "input": {
+                    "text": "x",
+                    "today": "bad",
+                    "referenceDate": "2026-01-01",
+                    "context": CONTEXT,
+                }
+            },
+            "missing or invalid referenceDate/today",
+        ),
+    ],
+)
+def test_invalid_private_run(
+    change: dict[str, Any], reason: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = Mock()
+    provider = AsyncMock()
+    client.get_dataset.return_value.items = [
+        {**vars(_private_item("bad", {"text": "x"})), **change, "status": "ACTIVE"}
+    ]
+    assert main(RUN, client=client, provider=provider, env={}) != 0
+    assert json.loads(capsys.readouterr().out)["invalid"] == [
+        {"id": "bad", "reason": reason}
+    ]
+    provider.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -1562,6 +1666,15 @@ def test_dataset_experiment(tmp_path: Path, capsys: pytest.CaptureFixture[str]) 
         {"metadata": {"referenceDate": "2026-02-30"}},
         {"input": {"text": "x", "context": {}}},
         {"input": {"text": "x", "history": [{"question": "a", "answer": "b"}] * 4}},
+        {"input": [{"role": "user", "content": "[unknown] x"}]},
+        {"input": [{"role": "user", "content": "x…[truncated]"}]},
+        {
+            "input": [
+                {"role": "assistant", "content": "x…[truncated]"},
+                {"role": "user", "content": "y"},
+                {"role": "user", "content": "z"},
+            ]
+        },
         {"input": [{"role": "assistant", "content": "x"}]},
         {"input": [{"role": "user", "content": "[commit: 1 drafts] []"}]},
         {"input": [{"role": "user", "content": "[analyze] x [images: 1]"}]},
@@ -1593,6 +1706,7 @@ def test_dataset_validation(
         build.assert_called_once_with({}, require_gemini=False)
         dataset.items = [item, {**item, **change, "id": "bad"}]
         assert main(CHECK, env={}) != 0
+        assert len(dataset.items) == 2
         dataset.items = [{**item, **change}]
         assert main(RUN, client=client, env={}) != 0
         factory.assert_not_called()

@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -30,6 +31,8 @@ from langfuse.api.core.api_error import ApiError
 
 from .contracts import JSON, UUID, date_only, parse_request
 from .evaluation import (
+    COMMON,
+    DERIVED,
     estimate_cost,
     load_cases,
     run_evaluation,
@@ -670,7 +673,29 @@ def compare_with_baseline(
     }
 
 
-EMAIL = re.compile(r"[^\s@\"]@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)")
+EMAIL = re.compile(r"""@([^\s@"'{}\[\](),:;<>]+)""")
+IDN_DOTS = str.maketrans("。．｡", "...")
+
+
+def _privacy_violation(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(
+            _privacy_violation(k) or _privacy_violation(v) for k, v in value.items()
+        )
+    if isinstance(value, list):
+        return any(_privacy_violation(v) for v in value)
+    if not isinstance(value, str):
+        return False
+    while "%" in value:
+        decoded = urllib.parse.unquote(value)
+        if decoded == value:
+            break
+        value = decoded
+    text = value.lower().translate(IDN_DOTS)
+    return "uploads/" in text or any(
+        domain.rstrip(".!?，、；：！？）】」』") != "example.test"
+        for domain in EMAIL.findall(text)
+    )
 
 
 def _request(text: Any, history: Any) -> JSON:
@@ -683,35 +708,86 @@ def _request(text: Any, history: Any) -> JSON:
     )
 
 
+SCHEDULED_FIELDS = (
+    *COMMON,
+    "kind",
+    "scheduled_for",
+    "recurrence_rule",
+    "recurrence_weekday",
+    "recurrence_month_day",
+)
+
+
+def _finite_number(value: Any) -> bool:
+    return type(value) is int or (isinstance(value, float) and math.isfinite(value))
+
+
+def _valid_field(key: str, value: Any) -> bool:
+    if key == "amount":
+        return _finite_number(value)
+    if value is None:
+        return True
+    if key == "is_settled":
+        return isinstance(value, bool)
+    if key in ("recurrence_weekday", "recurrence_month_day"):
+        return type(value) is int
+    if key == "shares_json":
+        return isinstance(value, dict) and all(
+            isinstance(k, str) and _finite_number(v) for k, v in value.items()
+        )
+    return isinstance(value, str)
+
+
 def _scorable(expected: Any) -> bool:
-    if not isinstance(expected, dict):
+    if not isinstance(expected, dict) or expected.keys() - {
+        "status",
+        "fields",
+        "noteContains",
+        "issues",
+        "replyContainsAnyPerGroup",
+    }:
         return False
     status = expected.get("status")
-    if status not in ("valid", "rejected", "reply", "scheduled_created", "needs_input"):
-        return False
-    if status == "valid" and not isinstance(expected.get("fields"), dict):
-        return False
-    if status == "scheduled_created" and not isinstance(
-        expected.get("fields", {}), dict
+    notes = expected.get("noteContains", [])
+    if not isinstance(notes, list) or not all(
+        isinstance(n, str) and n.strip() for n in notes
     ):
         return False
-    notes = expected.get("noteContains", [])
-    if not isinstance(notes, list) or not all(isinstance(n, str) for n in notes):
-        return False
+    if status in ("valid", "scheduled_created"):
+        fields = expected.get("fields", {} if status == "scheduled_created" else None)
+        if not isinstance(fields, dict) or (
+            status == "valid" and not fields and not notes
+        ):
+            return False
+        allowed = (
+            SCHEDULED_FIELDS if status == "scheduled_created" else COMMON + DERIVED
+        )
+        return all(k in allowed and _valid_field(k, v) for k, v in fields.items())
     if status in ("rejected", "needs_input"):
-        issues = expected.get("issues", [] if status == "needs_input" else None)
-        return isinstance(issues, list) and all(
-            isinstance(i, dict)
-            and isinstance(i.get("field"), str)
-            and isinstance(i.get("code"), str)
-            for i in issues
+        issues = expected.get("issues", [])
+        return (
+            isinstance(issues, list)
+            and (status == "needs_input" or bool(issues))
+            and all(
+                isinstance(i, dict)
+                and isinstance(i.get("field"), str)
+                and isinstance(i.get("code"), str)
+                for i in issues
+            )
         )
     if status == "reply":
         groups = expected.get("replyContainsAnyPerGroup")
-        return isinstance(groups, list) and all(
-            isinstance(g, list) and all(isinstance(t, str) for t in g) for g in groups
+        return (
+            isinstance(groups, list)
+            and bool(groups)
+            and all(
+                isinstance(g, list)
+                and g
+                and all(isinstance(t, str) and t.strip() for t in g)
+                for g in groups
+            )
         )
-    return True
+    return False
 
 
 def _valid_context(context: Any) -> bool:
@@ -756,6 +832,7 @@ def _trace_input(messages: list[Any]) -> JSON:
         or any(
             not isinstance(m, dict)
             or not isinstance(m.get("content"), str)
+            or "…[truncated]" in m["content"]
             or "[images:" in m["content"]
             or m["content"].startswith("[commit:")
             for m in messages
@@ -764,6 +841,10 @@ def _trace_input(messages: list[Any]) -> JSON:
     ):
         raise ValueError
     text = messages[-1]["content"]
+    if re.match(r"^\[[^\]]+\]", text) and not text.startswith(
+        ("[analyze]", "[revise]")
+    ):
+        raise ValueError
     turns = messages[:-1]
     if text.startswith("[revise]"):
         if not turns or turns[-1].get("role") != "assistant":
@@ -804,15 +885,7 @@ def _dataset_case(item: Any, item_id: str) -> JSON:
     data = _decode_metadata_value(_item_field(item, "input"))
     expected = _decode_metadata_value(_item_field(item, "expected_output"))
     metadata = _decode_metadata_value(_item_field(item, "metadata"))
-    content = json.dumps([data, expected, metadata], ensure_ascii=False)
-    while "%" in content:
-        decoded = urllib.parse.unquote(content)
-        if decoded == content:
-            break
-        content = decoded
-    if "uploads/" in content.lower() or any(
-        domain.lower() != "example.test" for domain in EMAIL.findall(content)
-    ):
+    if _privacy_violation([data, expected, metadata]):
         raise _InvalidItem("privacy violation")
     if not _scorable(expected):
         raise _InvalidItem("invalid expected_output")
@@ -827,17 +900,32 @@ def _dataset_case(item: Any, item_id: str) -> JSON:
     context = data["context"] if "context" in data else _synthetic_context()
     if not _valid_context(context):
         raise _InvalidItem("invalid context")
-    reference = context.get("referenceDate")
-    if reference is None:
-        reference = data.get("referenceDate")
-    today = context.get("today")
-    if reference is None:
-        reference = (
-            today if today is not None else _item_field(metadata, "referenceDate")
-        )
     try:
-        reference = date_only(reference)
-        today = date_only(today) if today is not None else reference
+        # Validate every supplied date, even one that loses precedence.
+        for src in (context, data):
+            for key in ("today", "referenceDate"):
+                if key in src:
+                    date_only(src[key])
+        meta_reference = _item_field(metadata, "referenceDate")
+        if meta_reference is not None:
+            date_only(meta_reference)
+
+        def pick(key: str) -> Any:
+            for src in (context, data):
+                if key in src:
+                    return src[key]
+            return None
+
+        input_today, input_reference = pick("today"), pick("referenceDate")
+        # Input dates win over metadata; metadata only fills items without input dates.
+        if input_today is None and input_reference is None:
+            if meta_reference is None:
+                raise ValueError
+            input_today = input_reference = meta_reference
+        today = date_only(input_today if input_today is not None else input_reference)
+        reference = date_only(
+            input_reference if input_reference is not None else input_today
+        )
     except ValueError:
         raise _InvalidItem("missing or invalid referenceDate/today") from None
     return {
@@ -851,7 +939,7 @@ def _dataset_case(item: Any, item_id: str) -> JSON:
     }
 
 
-def _read_dataset(dataset: Any) -> tuple[list[JSON], JSON]:
+def _read_dataset(dataset: Any) -> tuple[list[JSON], list[Any], JSON]:
     items = []
     cases = []
     invalid = []
@@ -879,12 +967,15 @@ def _read_dataset(dataset: Any) -> tuple[list[JSON], JSON]:
             seen.add(item_id)
             items.append(item)
             cases.append(case)
-    dataset.items = items
-    return cases, {
-        "validCount": len(cases),
-        "invalidCount": len(invalid),
-        "invalid": invalid,
-    }
+    return (
+        cases,
+        items,
+        {
+            "validCount": len(cases),
+            "invalidCount": len(invalid),
+            "invalid": invalid,
+        },
+    )
 
 
 def _select_active_items(
@@ -940,7 +1031,7 @@ def run_langfuse_experiment(
     model: str = DEFAULT_MODEL,
     pricing: JSON | None = None,
     provider: Any = None,
-    source_dataset: Any = None,
+    source_dataset: tuple[Any, list[Any]] | None = None,
     provider_factory: Callable[[], Any] | None = None,
     now: datetime | None = None,
 ) -> JSON:
@@ -957,8 +1048,8 @@ def run_langfuse_experiment(
     estimate_cost({"inputTokens": None, "outputTokens": None}, effective_pricing)
 
     if source_dataset is not None:
-        dataset = source_dataset
-        active_items, active_cases = dataset.items, cases
+        dataset, active_items = source_dataset
+        active_cases = cases
         sync_report = None
     else:
         sync_report = sync_dataset(
@@ -1489,8 +1580,9 @@ def main(
             client = client or build_langfuse_client(
                 effective_env, require_gemini=False
             )
-            source_dataset = client.get_dataset(args.dataset_name)
-            cases, validation = _read_dataset(source_dataset)
+            dataset = client.get_dataset(args.dataset_name)
+            cases, items, validation = _read_dataset(dataset)
+            source_dataset = (dataset, items)
             print(json.dumps(validation, ensure_ascii=False))
             if not cases:
                 print("No valid ACTIVE dataset items.", file=sys.stderr)

@@ -342,8 +342,8 @@ Keep the private question bank exclusively in a separate private Langfuse Datase
 
 1. With tracing and `LANGFUSE_LOG_IO=true` enabled where conversation logging is authorized, filter Traces for `user_feedback = 0` or `draft_edited = 1`. Review the text for personal information before copying it.
 2. Open a text trace and choose **Add to dataset**. Select the private dataset. Use an **Annotation Queue** to review the question and correction, then save the reviewed answer in the dataset item's `expected_output`. Receipt/image and commit traces are unsupported.
-3. Set the original reference date in item metadata, for example `{"referenceDate":"2026-10-18"}`. For case-shaped inputs, `context.referenceDate`, top-level `referenceDate` and `context.today` take precedence over metadata. A single available date supplies both dates. Missing or invalid dates cause a skip. The runner never uses the execution date.
-4. Mark reviewed items ACTIVE. The CLI accepts case objects and trace message lists. It pairs earlier questions and answers as history, discards the revise draft summary and removes the final action prefix. Items without context receive synthetic members (`a@example.test`, `b@example.test`, `c@example.test`) and categories (餐飲, 交通, 生活用品, 其他). The current user is `a@example.test`.
+3. Set the original reference date in item metadata, for example `{"referenceDate":"2026-10-18"}`. For case inputs, the CLI reads `today` from `context.today` then top-level `today`. It reads `referenceDate` from `context.referenceDate`, then top-level `referenceDate`, then metadata `referenceDate`. Either date supplies the other when missing. The CLI skips items if both are missing or any supplied date is invalid (`YYYY-MM-DD`), even when a higher-priority value exists. The runner never uses the execution date.
+4. Mark reviewed items ACTIVE. The CLI accepts case objects and trace message lists. It pairs earlier questions and answers as history, discards the revise draft summary and accepts final user text with no prefix or with `[analyze]` or `[revise]` removed. Other action prefixes and messages containing `…[truncated]` cause a skip. Items without context receive synthetic members (`a@example.test`, `b@example.test`, `c@example.test`) and categories (餐飲, 交通, 生活用品, 其他). The current user is `a@example.test`.
 
 For a synthetic lunch costing TWD 100, a possible `expected_output` is
 
@@ -358,6 +358,8 @@ For a synthetic lunch costing TWD 100, a possible `expected_output` is
 	"noteContains": ["午餐"]
 }
 ```
+
+Use only `status`, `fields`, `noteContains`, `issues` and `replyContainsAnyPerGroup` as answer keys. A `valid` answer requires a `fields` object and at least one recognized field or a nonempty `noteContains` list. For `scheduled_created`, fields are optional. Both statuses check field names and types. A `rejected` answer requires at least one issue with string `field` and `code`. For `needs_input`, issues may be absent or empty. A `reply` requires one or more nonempty groups of nonempty strings in `replyContainsAnyPerGroup`.
 
 From the repository root, check first. Run the second command only with authorization for paid Gemini calls and Experiment writes.
 
