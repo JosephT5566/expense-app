@@ -156,7 +156,7 @@ jobs:
                   set -euo pipefail
                   uv run --directory services/semantic-entry --locked \
                       python -m semantic_entry.eval_langfuse check \
-                      --dataset-name "$EVAL_DATASET_NAME"
+                      "--dataset-name=$EVAL_DATASET_NAME"
 
             - name: Run Langfuse live evaluation
               if: inputs.suite == 'public' || (inputs.suite == 'private' && steps.check-private.outcome == 'success')
@@ -181,8 +181,13 @@ jobs:
               shell: bash
               run: |
                   set -euo pipefail
+                  dataset_args=(--dataset-name "$EVAL_DATASET_NAME")
+                  if [[ "$EVAL_SUITE" == "private" ]]; then
+                      # Use '=' so names beginning with '-' are accepted by argparse.
+                      dataset_args=("--dataset-name=$EVAL_DATASET_NAME")
+                  fi
                   args=(
-                      --dataset-name "$EVAL_DATASET_NAME"
+                      "${dataset_args[@]}"
                       --runs "$EVAL_RUNS"
                       --max-calls 120
                       --ref-type "$EVAL_REF_TYPE"
