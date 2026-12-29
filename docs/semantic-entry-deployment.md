@@ -305,8 +305,8 @@ Before the first live run, the owner creates a dedicated GitHub Environment name
 
 | Kind     | Name                              | Purpose                                                                      |
 | -------- | --------------------------------- | ---------------------------------------------------------------------------- |
-| Secret   | `LANGFUSE_PUBLIC_KEY`             | Required Langfuse project public key                                         |
-| Secret   | `LANGFUSE_SECRET_KEY`             | Required Langfuse project secret key                                         |
+| Variable | `LANGFUSE_PUBLIC_KEY`             | Required Langfuse project public key; same value as production               |
+| Variable | `LANGFUSE_SECRET_KEY_SECRET`      | Required `name:version`; same value as production                            |
 | Secret   | `CF_AIG_TOKEN`                    | Optional Cloudflare AI Gateway token (paired with `SEMANTIC_AI_GATEWAY_URL`) |
 | Variable | `LANGFUSE_BASE_URL`               | Optional regional Langfuse host (defaults to the SDK default when omitted)   |
 | Variable | `SEMANTIC_MODEL`                  | Optional model override (defaults to `gemini-3.5-flash-lite`)                |
@@ -321,13 +321,13 @@ Before the first live run, the owner creates a dedicated GitHub Environment name
 | Variable | `GCP_EVAL_SERVICE_ACCOUNT`        | Required dedicated eval service account email                                |
 | Variable | `SEMANTIC_GEMINI_SECRET`          | Required `name:version` with a numeric version; same value as production     |
 
-#### Owner setup for the Gemini key (operator action)
+#### Owner setup for the Gemini and Langfuse keys (operator action)
 
 Complete this before dispatching the workflow. The eval service account receives no other roles; this workflow does not change the deploy and runtime service accounts. Do not create a service-account JSON key. Replace the placeholders below. The existing GitHub Workload Identity pool/provider and the Secret Manager, IAM, IAM Credentials, and Security Token Service APIs are reused.
 
 1. Restrict the GitHub environment `semantic-entry-eval` to `master` and enable Required Reviewers.
 
-2. Create the eval service account and grant it access only to the existing Gemini secret:
+2. Create the eval service account and grant it access only to the existing Gemini and Langfuse secrets:
 
 ```sh
 gcloud iam service-accounts create semantic-entry-eval \
@@ -335,6 +335,11 @@ gcloud iam service-accounts create semantic-entry-eval \
     --display-name="Semantic entry live eval"
 
 gcloud secrets add-iam-policy-binding GEMINI_SECRET_NAME \
+    --project=PROJECT_ID \
+    --member="serviceAccount:semantic-entry-eval@PROJECT_ID.iam.gserviceaccount.com" \
+    --role=roles/secretmanager.secretAccessor
+
+gcloud secrets add-iam-policy-binding LANGFUSE_SECRET_NAME \
     --project=PROJECT_ID \
     --member="serviceAccount:semantic-entry-eval@PROJECT_ID.iam.gserviceaccount.com" \
     --role=roles/secretmanager.secretAccessor
@@ -366,7 +371,9 @@ gcloud iam workload-identity-pools providers update-oidc PROVIDER_ID \
 
 Replace `EXISTING_MAPPINGS` with the current mappings in `key=value,key=value` form. Alternatively, leave the provider unchanged and grant `attribute.repository/JosephT5566/expense-app` only if the provider condition requires `assertion.ref == 'refs/heads/master'`. This fallback is broader: any workflow in this repository on `master` with `id-token: write` could then impersonate the eval account.
 
-4. Add the four GCP/secret variables from the table to `semantic-entry-eval`. `GCP_PROJECT_ID` and `SEMANTIC_GEMINI_SECRET` must match `semantic-entry-production`. Keep the Langfuse keys and optional `CF_AIG_TOKEN` as GitHub secrets.
+4. Add `GCP_PROJECT_ID`, `GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_EVAL_SERVICE_ACCOUNT`, `SEMANTIC_GEMINI_SECRET`, `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY_SECRET` as variables to `semantic-entry-eval`. `GCP_PROJECT_ID`, `SEMANTIC_GEMINI_SECRET`, `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY_SECRET` must match `semantic-entry-production`. Langfuse needs no GitHub secrets in the eval environment; only the optional `CF_AIG_TOKEN` remains a GitHub secret.
+
+   Eval and production share the same Langfuse API key pair. Revoking or disabling that key affects both; when rotating it, update the Langfuse setup and the Secret Manager version references for both environments. Both environments must use the same Langfuse project so eval can read the private datasets created from production traces.
 
 5. Before the first run, audit which federated identities can impersonate the existing deployer and other privileged service accounts:
 
@@ -376,7 +383,7 @@ gcloud iam service-accounts get-iam-policy DEPLOY_SERVICE_ACCOUNT --project=PROJ
 
 Every step in the eval job can request a GitHub OIDC token because the job has `id-token: write`. If the deployer trusts all workflows from this repository on `master`, code evaluated by this job could also impersonate the deployer. In that case, have the owner restrict the deployer's trust to this repository and the `semantic-entry-production` environment (or use another restriction that excludes the eval environment), remove the overly broad binding, and verify that production deployment still works.
 
-The workflow reads the key before checkout, masks it, and passes it as a step output only to the live evaluation step. The private `check` step does not receive it. No GCP credentials file is created or exported. The job permission `id-token: write` itself applies to every step in the job, so checked-out code could request its own GitHub OIDC token; review PRs before evaluating them and keep Required Reviewers enabled.
+The workflow reads both the Gemini key and the Langfuse secret key before checkout using one access token, masks them, and passes them as step outputs. The live evaluation step receives both. The private `check` step receives only the Langfuse credentials, not the Gemini key. No GCP credentials file is created or exported. The job permission `id-token: write` itself applies to every step in the job, so checked-out code could request its own GitHub OIDC token; review PRs before evaluating them and keep Required Reviewers enabled.
 
 ### Running baseline and PR evaluations
 
