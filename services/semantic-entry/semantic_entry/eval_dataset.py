@@ -9,10 +9,11 @@ import sys
 from collections import Counter
 from collections.abc import Iterator, Mapping
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
+from urllib.parse import unquote
 
 from .contracts import JSON, object_, parse_request
 from .eval_langfuse import ConfigError, build_langfuse_client
@@ -20,6 +21,8 @@ from .evaluation import load_cases
 
 EMAIL = re.compile(r"[^\s@\"]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)")
 CATEGORY_SUFFIX = "-1111-4111-8111-111111111111"
+ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+TAIPEI = timezone(timedelta(hours=8))
 
 
 def _request(text: Any, history: Any) -> JSON:
@@ -60,12 +63,65 @@ def _scorable(expected: Any) -> bool:
     return True
 
 
+def _is_iso_date(value: Any) -> bool:
+    if not isinstance(value, str) or not ISO_DATE.fullmatch(value):
+        return False
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _valid_context(context: Any) -> bool:
+    if not isinstance(context, dict):
+        return False
+    if not _is_iso_date(context.get("today")) or not _is_iso_date(
+        context.get("referenceDate")
+    ):
+        return False
+    current_email = context.get("currentUserEmail")
+    if not isinstance(current_email, str) or not current_email.strip():
+        return False
+    members = context.get("members")
+    if not isinstance(members, list) or not members:
+        return False
+    if not all(
+        isinstance(m, dict)
+        and all(
+            isinstance(m.get(k), str) and m[k].strip() for k in ("id", "email", "name")
+        )
+        for m in members
+    ):
+        return False
+    categories = context.get("categories")
+    if not isinstance(categories, list):
+        return False
+    return all(
+        isinstance(c, dict)
+        and all(isinstance(c.get(k), str) and c[k].strip() for k in ("id", "name"))
+        for c in categories
+    )
+
+
+def _has_uploads_path(content: str) -> bool:
+    current = content
+    for _ in range(3):
+        if "uploads/" in current.lower():
+            return True
+        decoded = unquote(current)
+        if decoded == current:
+            break
+        current = decoded
+    return "uploads/" in current.lower()
+
+
 def validate_cases(raw: Any) -> tuple[list[JSON], Counter[str], list[str]]:
     errors = []
     content = json.dumps(raw, ensure_ascii=False)
     if any(m[1].rstrip(".").lower() != "example.test" for m in EMAIL.finditer(content)):
         errors.append("email outside example.test")
-    if "uploads/" in content:
+    if _has_uploads_path(content):
         errors.append("uploads/ path")
     rows = raw.get("cases") if isinstance(raw, dict) else raw
     counts: Counter[str] = Counter()
@@ -84,7 +140,7 @@ def validate_cases(raw: Any) -> tuple[list[JSON], Counter[str], list[str]]:
             ids.add(key)
         if case.get("suite") != "model":
             errors.append(prefix + "expected model suite")
-        if not isinstance(case.get("context"), dict) or not case["context"]:
+        if not _valid_context(case.get("context")):
             errors.append(prefix + "invalid context")
         if not isinstance(case.get("metadata", {}), dict):
             errors.append(prefix + "invalid metadata")
@@ -111,7 +167,7 @@ def _history(turns: Any) -> list[JSON]:
             clean = {
                 k: turn[k]
                 for k in ("question", "answer", "questionId", "optionId")
-                if k in turn
+                if turn.get(k) is not None
             }
             try:
                 result.extend(_request("x", [clean])["history"])
@@ -166,6 +222,8 @@ def _imports(
             counts["receipts"] += 1
             continue
         meta = {k: record.get(k) for k in ("conversationId", "phase", "status")}
+        if record.get("revised"):
+            meta["revised"] = True
         history = record.get("history") or payload.get("history") or []
         candidates = record.get("candidates") or []
         if not candidates:
@@ -210,6 +268,7 @@ def _imports(
                 not history
                 and not record.get("clarification")
                 and not record.get("draftRejected")
+                and not record.get("revised")
                 and meta["phase"]
                 not in (
                     "rejected",
@@ -235,6 +294,19 @@ def _imports(
                         converted["noteContains"] = [note.strip()]
                     if isinstance(fields.get("category_id"), str):
                         fields["category_id"] = remap(fields["category_id"])
+                    ts = fields.get("ts")
+                    if isinstance(ts, str):
+                        try:
+                            parsed = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                        except ValueError:
+                            pass
+                        else:
+                            if parsed.tzinfo is not None:
+                                fields["ts"] = (
+                                    parsed.astimezone(UTC)
+                                    .isoformat(timespec="milliseconds")
+                                    .replace("+00:00", "Z")
+                                )
                 if "edited" in converted:
                     case["metadata"]["edited"] = converted.pop("edited")
                 case["expected"] = converted
@@ -340,8 +412,9 @@ def _pull(
     )
     since = args.since
     if since and since.tzinfo is None:
-        since = since.replace(tzinfo=UTC)
+        since = since.replace(tzinfo=TAIPEI).astimezone(UTC)
     api = client.api
+    seen_duplicates: set[str] = set()
     traces: dict[str, JSON] = {}
     for kind, name, value in (
         ("downvote", "user_feedback", 0),
@@ -358,15 +431,20 @@ def _pull(
                 key = _get(trace, "id")
             if not isinstance(key, str) or not key or _get(score, "value") != value:
                 continue
-            traces.setdefault(key, {})[name] = value
-            if len(traces) >= args.limit:
+            if key in seen:
+                if key not in seen_duplicates:
+                    seen_duplicates.add(key)
+                    counts["duplicates"] += 1
+                continue
+            if key in traces:
+                traces[key][name] = value
+            elif len(traces) < args.limit:
+                traces[key] = {name: value}
+            if len(traces) >= args.limit and (
+                kind == "downvote" or args.score_filter != "all"
+            ):
                 break
-        if len(traces) >= args.limit:
-            break
     for key, scores in traces.items():
-        if key in seen:
-            counts["duplicates"] += 1
-            continue
         metadata = {
             "source": "langfuse",
             "traceId": key,
@@ -442,7 +520,13 @@ def _merge(args: argparse.Namespace, env: Mapping[str, str], client: Any) -> Non
     if not isinstance(cases, list):
         raise ConfigError("Expected a list of cases")
     ids = {c["id"] for c in cases}
-    seen = {c.get("metadata", {}).get("traceId") for c in cases}
+    seen = {
+        trace_id
+        for c in cases
+        if isinstance(meta := c.get("metadata"), dict)
+        and isinstance(trace_id := meta.get("traceId"), str)
+        and trace_id
+    }
     counts: Counter[str] = Counter(added=0, duplicates=0)
     if args.command == "import-export":
         incoming = _imports(args, cases, counts)
@@ -458,11 +542,12 @@ def _merge(args: argparse.Namespace, env: Mapping[str, str], client: Any) -> Non
         cases.append(case)
         counts["added"] += 1
     if counts["added"] or not out.exists():
+        payload: Any = {**raw, "cases": cases} if isinstance(raw, dict) else cases
         out.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(
             dir=out.parent, mode="w", encoding="utf-8", delete_on_close=False
         ) as tmp:
-            json.dump(cases, tmp, ensure_ascii=False, indent=2)
+            json.dump(payload, tmp, ensure_ascii=False, indent=2)
             tmp.write("\n")
             tmp.close()
             Path(tmp.name).replace(out)

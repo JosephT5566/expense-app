@@ -1432,17 +1432,31 @@ def test_run_langfuse_experiment_rejects_over_cap_before_dataset_sync() -> None:
 
 
 @pytest.mark.parametrize("command", ["sync", "run"])
+@pytest.mark.parametrize("group_value", ["__missing__", None, "", "   "])
 def test_private_cases(
-    command: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    command: str,
+    group_value: Any,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     path = tmp_path / "cases"
+    private_ctx = {**CONTEXT, "referenceDate": CONTEXT["today"]}
     approved = {
         **SAMPLE_CASES[0],
+        "context": private_ctx,
         "reviewStatus": "approved",
         "metadata": {"preview": "local"},
     }
-    approved.pop("group")
-    draft = {**SAMPLE_CASES[1], "reviewStatus": "draft", "expected": None}
+    if group_value == "__missing__":
+        approved.pop("group")
+    else:
+        approved["group"] = group_value
+    draft = {
+        **SAMPLE_CASES[1],
+        "context": private_ctx,
+        "reviewStatus": "draft",
+        "expected": None,
+    }
     path.write_text(json.dumps([approved, draft]))
     client = FakeLangfuseClient()
     provider = AsyncMock(
@@ -1475,7 +1489,8 @@ def test_private_guards(
     command: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     path = tmp_path / "cases"
-    draft = {**SAMPLE_CASES[0], "reviewStatus": "draft"}
+    private_ctx = {**CONTEXT, "referenceDate": CONTEXT["today"]}
+    draft = {**SAMPLE_CASES[0], "context": private_ctx, "reviewStatus": "draft"}
     path.write_text(json.dumps([draft]))
     args = [command, "--cases-file", str(path)]
     assert main(args, env={"LANGFUSE_EVAL_DATASET": "fallback"}) == 2

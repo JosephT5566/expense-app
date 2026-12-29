@@ -1253,7 +1253,12 @@ def main(
                 if errors:
                     raise ConfigError("Invalid private cases: " + ", ".join(errors))
                 cases = [
-                    {"group": "private", **case}
+                    {
+                        **case,
+                        "group": group.strip()
+                        if isinstance(group := case.get("group"), str) and group.strip()
+                        else "private",
+                    }
                     for case in rows
                     if case["reviewStatus"] == "approved"
                 ]

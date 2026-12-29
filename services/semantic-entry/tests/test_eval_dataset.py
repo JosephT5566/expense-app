@@ -221,7 +221,7 @@ def test_pull(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         client.api.scores.get_many.call_args_list[0]
         .kwargs["from_timestamp"]
         .isoformat()
-        == "2026-03-01T00:00:00+00:00"
+        == "2026-02-28T16:00:00+00:00"
     )
     cases = json.loads(out.read_text())
     assert {c["text"] for c in cases} == {"午餐80", "午餐90"}
@@ -269,9 +269,14 @@ def test_pull_filter(tmp_path: Path, kind: str, trace: str) -> None:
 
 
 def test_validation(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    row = {**export()["candidates"][0], "suite": "model", "reviewStatus": "approved"}
+    base_candidate = export()["candidates"][0]
+    base_candidate["context"]["referenceDate"] = CONTEXT["today"]
+    row = {**base_candidate, "suite": "model", "reviewStatus": "approved"}
     path = write(tmp_path / "cases", {"cases": [row]})
     assert main(["validate", path]) == 0
+    bad_ctx_missing_ref = {
+        k: v for k, v in row["context"].items() if k != "referenceDate"
+    }
     for invalid in [
         None,
         {},
@@ -284,9 +289,160 @@ def test_validation(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         [{**row, "expected": {"status": "unknown"}}],
         [{**row, "metadata": {"preview": "a@other.invalid"}}],
         {"cases": [row], "extra": "uploads/private"},
+        {"cases": [row], "extra": "Uploads/Private"},
+        {"cases": [row], "extra": "uploads%2Fprivate"},
+        {"cases": [row], "extra": "uploads%252Fprivate"},
+        [{**row, "context": bad_ctx_missing_ref}],
+        [{**row, "context": {**row["context"], "today": "2026-13-40"}}],
+        [{**row, "context": {**row["context"], "currentUserEmail": ""}}],
+        [{**row, "context": {**row["context"], "members": []}}],
+        [{**row, "context": {**row["context"], "members": [{"id": "a"}]}}],
+        [{**row, "context": {**row["context"], "categories": [{"id": "c1"}]}}],
     ]:
         write(Path(path), invalid)
         assert main(["validate", path]) != 0
     captured = capsys.readouterr()
     assert "approved=1" in captured.out and "uploads/" in captured.err
     assert "email" in captured.err and "other.invalid" not in captured.err
+
+
+def test_import_normalizes_ts_and_handles_revised_and_null_history_keys(
+    tmp_path: Path,
+) -> None:
+    out = tmp_path / "cases.json"
+    saved = export("saved")
+    saved["candidates"][0]["expected"]["fields"]["ts"] = "2026-02-28T16:00:00+00:00"
+    bad_ts = export("bad-ts")
+    bad_ts["candidates"][0]["expected"]["fields"]["ts"] = "not-a-timestamp"
+    revised = export("rev", revised=True)
+    with_null_hist = export(
+        "hist",
+        history=[
+            {
+                "question": "金額？",
+                "answer": "80",
+                "questionId": None,
+                "optionId": None,
+            }
+        ],
+    )
+    files = [
+        write(tmp_path / "saved.json", saved),
+        write(tmp_path / "bad_ts.json", bad_ts),
+        write(tmp_path / "revised.json", revised),
+        write(tmp_path / "hist.json", with_null_hist),
+    ]
+    assert (
+        main(["import-export", *files, "--auto-approve-complete", "--out", str(out)])
+        == 0
+    )
+    rows = {c["id"]: c for c in json.loads(out.read_text())}
+    assert rows["saved-1"]["expected"]["fields"]["ts"] == "2026-02-28T16:00:00.000Z"
+    assert rows["saved-1"]["reviewStatus"] == "approved"
+    assert rows["bad-ts-1"]["expected"]["fields"]["ts"] == "not-a-timestamp"
+    assert rows["rev-1"]["expected"] is None
+    assert rows["rev-1"]["reviewStatus"] == "draft"
+    assert rows["rev-1"]["metadata"]["revised"] is True
+    assert rows["hist-1"]["history"] == [{"question": "金額？", "answer": "80"}]
+    assert main(["validate", str(out)]) == 0
+
+
+def test_pull_limit_all_and_incremental_dedupe_and_explicit_since(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "cases.json"
+    client = Mock()
+
+    def scores(name: str, cursor: str | None, **kwargs: Any) -> Any:
+        if name == "edited_fields":
+            return {"data": [{"value": "amount"}]}
+        if name == "user_feedback":
+            return {
+                "data": [
+                    {"subject": {"kind": "trace", "id": "down"}, "value": False},
+                ]
+            }
+        if name == "draft_edited":
+            return {
+                "data": [
+                    {"subject": {"kind": "trace", "id": "edited"}, "value": True},
+                    {"subject": {"kind": "trace", "id": "down"}, "value": True},
+                ]
+            }
+        return {"data": []}
+
+    def observations(trace_id: str, **kwargs: Any) -> Any:
+        text = "[revise] 午餐90" if trace_id == "edited" else "[analyze] 午餐80"
+        return NS(
+            data=[
+                NS(
+                    input=[{"role": "user", "content": text}],
+                    output=[{"role": "assistant", "content": "已建立"}],
+                )
+            ]
+        )
+
+    client.api.scores.get_many.side_effect = scores
+    client.api.observations.get_many.side_effect = observations
+
+    args = [
+        "pull-langfuse",
+        "--out",
+        str(out),
+        "--score-filter",
+        "all",
+        "--limit",
+        "1",
+        "--since",
+        "2026-03-01T00:00:00+00:00",
+    ]
+    assert main(args, client=client) == 0
+    assert json.loads(capsys.readouterr().out) == {"added": 1, "duplicates": 0}
+    assert (
+        client.api.scores.get_many.call_args_list[0]
+        .kwargs["from_timestamp"]
+        .isoformat()
+        == "2026-03-01T00:00:00+00:00"
+    )
+    first_cases = json.loads(out.read_text())
+    assert len(first_cases) == 1
+    assert first_cases[0]["metadata"]["traceId"] == "down"
+    assert first_cases[0]["metadata"]["triggerScores"] == {
+        "user_feedback": 0,
+        "draft_edited": 1,
+    }
+    assert first_cases[0]["metadata"]["editedFields"] == ["amount"]
+
+    # Incremental re-run: "down" is already in out and must not fill --limit 1;
+    # duplicate is counted once across both passes, and "edited" is pulled.
+    assert main(args, client=client) == 0
+    assert json.loads(capsys.readouterr().out) == {"added": 1, "duplicates": 1}
+    second_cases = json.loads(out.read_text())
+    assert [c["metadata"]["traceId"] for c in second_cases] == ["down", "edited"]
+    assert main(["validate", str(out)]) == 0
+
+
+def test_merge_handles_null_metadata_and_preserves_wrapper(tmp_path: Path) -> None:
+    out = tmp_path / "wrapped.json"
+    existing = {
+        "version": 1,
+        "cases": [
+            {
+                "id": "existing-1",
+                "suite": "model",
+                "group": "private",
+                "text": "舊資料",
+                "context": {**CONTEXT, "referenceDate": CONTEXT["today"]},
+                "metadata": None,
+                "expected": None,
+                "reviewStatus": "draft",
+            }
+        ],
+    }
+    write(out, existing)
+    src = write(tmp_path / "export.json", export("new"))
+    assert main(["import-export", src, "--out", str(out)]) == 0
+    written = json.loads(out.read_text())
+    assert isinstance(written, dict)
+    assert written["version"] == 1
+    assert [c["id"] for c in written["cases"]] == ["existing-1", "new-1"]
