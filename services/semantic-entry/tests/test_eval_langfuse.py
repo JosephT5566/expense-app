@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from conftest import CONTEXT, RAW
@@ -17,6 +17,7 @@ from langfuse.experiment import ExperimentItemResult, ExperimentResult
 from semantic_entry.eval_langfuse import (
     COMMENT_MARKER,
     DEFAULT_DATASET_NAME,
+    _dataset_case,
     compare_with_baseline,
     deterministic_item_id,
     extract_metrics,
@@ -1428,3 +1429,304 @@ def test_run_langfuse_experiment_rejects_over_cap_before_dataset_sync() -> None:
             max_calls=120,
             provider=AsyncMock(),
         )
+
+
+def test_default_sync_still_uses_public_cases() -> None:
+    client = FakeLangfuseClient()
+    assert main(["sync"], env={}, client=client) == 0
+    _, cases, digest = load_model_cases()
+    assert len(client.datasets[DEFAULT_DATASET_NAME]) == len(cases)
+    assert client.upsert_calls[0]["metadata"]["caseHash"] == digest
+
+
+def _private_item(key: str, data: Any) -> FakeDatasetItem:
+    return FakeDatasetItem(
+        key,
+        "ds-bank",
+        "bank",
+        data,
+        json.dumps({"status": "valid", "fields": {"amount": 851}}),
+        {"referenceDate": "2026-02-01"},
+    )
+
+
+CHECK = ["check", "--dataset-name", "bank"]
+RUN = ["run", "--from-dataset", "--dataset-name", "bank", "--git-sha", "abc"]
+
+
+def test_dataset_experiment(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    client = FakeLangfuseClient()
+    history = [
+        {"question": "哪天？", "answer": "昨天"},
+        {"question": "多少？", "answer": "851"},
+    ]
+    trace = [
+        {"role": role, "content": turn[field]}
+        for turn in history
+        for role, field in (("assistant", "question"), ("user", "answer"))
+    ] + [
+        {"role": "assistant", "content": '{"drafts":[]}'},
+        {"role": "user", "content": "[revise] 私有午餐"},
+    ]
+    case = _private_item(
+        "one", {"text": "測試午餐", "context": CONTEXT, "id": "wrong", "group": " "}
+    )
+    archived = _private_item("old", {"text": "archived"})
+    archived.status = DatasetStatus.ARCHIVED
+    missing = _private_item("missing", {"text": "secret"})
+    missing.metadata = {}
+    bad = _private_item("bad", {"text": "secret"})
+    bad.expected_output = {"status": "valid", "fields": []}
+    client.datasets["bank"] = {
+        i.id: i
+        for i in [case, _private_item("two", json.dumps(trace)), archived, missing, bad]
+    }
+    provider = AsyncMock(
+        return_value={"raw": RAW, "inputTokens": 50, "outputTokens": 20}
+    )
+    report = tmp_path / "report.json"
+    comment = tmp_path / "comment.md"
+    with patch("semantic_entry.eval_langfuse.sync_dataset") as sync:
+        assert (
+            main(
+                [*RUN, "--runs", "2", "--max-calls", "3"],
+                client=client,
+                provider=provider,
+                env={},
+            )
+            != 0
+        )
+        provider.assert_not_awaited()
+        assert (
+            main(
+                [
+                    *RUN,
+                    "--runs",
+                    "2",
+                    "--max-calls",
+                    "4",
+                    "--report-out",
+                    str(report),
+                    "--ref-type",
+                    "pr",
+                    "--comment-out",
+                    str(comment),
+                ],
+                client=client,
+                provider=provider,
+                env={},
+            )
+            == 0
+        )
+        sync.assert_not_called()
+    assert not client.created_datasets and not client.upsert_calls
+    assert client.api.experiments.calls[0]["dataset_id"] == "ds-bank"
+    assert provider.await_count == 4
+    for call in provider.await_args_list:
+        payload, context = call.args
+        if payload == "測試午餐":
+            # Input context.today wins over metadata referenceDate.
+            assert context["today"] == context["referenceDate"] == CONTEXT["today"]
+        else:
+            assert json.loads(payload) == {"text": "私有午餐", "history": history}
+            assert context["today"] == context["referenceDate"] == "2026-02-01"
+            assert context["currentUserEmail"] == "a@example.test"
+            assert [c["name"] for c in context["categories"]] == [
+                "餐飲",
+                "交通",
+                "生活用品",
+                "其他",
+            ]
+    assert client.last_dataset_client
+    assert [item.id for item in client.last_dataset_client.items] == ["one", "two"]
+    result = json.loads(report.read_text())
+    assert result["paidCalls"] == 4
+    assert [i["id"] for i in result["validation"]["invalid"]] == ["missing", "bad"]
+    captured = capsys.readouterr()
+    output = captured.out + captured.err + report.read_text() + comment.read_text()
+    assert all(
+        word not in output for word in ("secret", "私有午餐", "測試午餐", "哪天？")
+    )
+
+
+def test_dataset_input_dates() -> None:
+    item = _private_item(
+        "one", {"text": "member_1 a@EXAMPLE.TEST。", "today": "2026-01-01"}
+    )
+    item.metadata = {}
+    context = _dataset_case(item, "one")["context"]
+    assert context["today"] == context["referenceDate"] == "2026-01-01"
+    item.metadata = {"referenceDate": "2026-01-03"}
+    context = _dataset_case(item, "one")["context"]
+    assert context["today"] == context["referenceDate"] == "2026-01-01"
+    item.input["referenceDate"] = "2026-01-02"
+    context = _dataset_case(item, "one")["context"]
+    assert context["today"] == "2026-01-01"
+    assert context["referenceDate"] == "2026-01-02"
+    item.input["context"] = {**CONTEXT, "referenceDate": "2026-01-04"}
+    context = _dataset_case(item, "one")["context"]
+    assert context["today"] == CONTEXT["today"]
+    assert context["referenceDate"] == "2026-01-04"
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        *[
+            ({"input": {"text": text}}, "privacy violation")
+            for text in (
+                '"alice"@private.org',
+                "a@例子.公司",
+                "a@example.test。org",
+                "a@example.test．org",
+                "a@example.test｡org",
+                "a@local",
+                "%22alice%22%2540private.org",
+                "a%40%E4%BE%8B%E5%AD%90.公司",
+                "a@example.test%25E3%2580%2582org",
+            )
+        ],
+        (
+            {
+                "metadata": {
+                    "referenceDate": "2026-01-01",
+                    "nested": [{"a@例子.公司": 1}],
+                }
+            },
+            "privacy violation",
+        ),
+        (
+            {
+                "expected_output": {
+                    "status": "valid",
+                    "fields": {"shares_json": {'"alice"@private.org': 1}},
+                }
+            },
+            "privacy violation",
+        ),
+        *[
+            ({"expected_output": expected}, "invalid expected_output")
+            for expected in (
+                {"status": "valid", "fields": {"amunt": 1}},
+                {"status": "valid", "fields": {"amount": []}},
+                {"status": "valid", "fields": {"amount": True}},
+                {
+                    "status": "valid",
+                    "fields": {"shares_json": {"member_1": float("inf")}},
+                },
+                {"status": "valid", "fields": {}},
+                {"status": "needs_input", "unknown": 1},
+                {"status": "scheduled_created", "fields": {"recurrence_weekday": True}},
+                {"status": "reply", "replyContainsAnyPerGroup": []},
+                {"status": "reply", "replyContainsAnyPerGroup": [[]]},
+                {"status": "reply", "replyContainsAnyPerGroup": [[""]]},
+                {"status": "rejected", "issues": []},
+            )
+        ],
+        (
+            {
+                "input": {
+                    "text": "x",
+                    "today": "bad",
+                    "referenceDate": "2026-01-01",
+                    "context": CONTEXT,
+                }
+            },
+            "missing or invalid referenceDate/today",
+        ),
+    ],
+)
+def test_invalid_private_run(
+    change: dict[str, Any], reason: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = Mock()
+    provider = AsyncMock()
+    client.get_dataset.return_value.items = [
+        {**vars(_private_item("bad", {"text": "x"})), **change, "status": "ACTIVE"}
+    ]
+    assert main(RUN, client=client, provider=provider, env={}) != 0
+    assert json.loads(capsys.readouterr().out)["invalid"] == [
+        {"id": "bad", "reason": reason}
+    ]
+    provider.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"input": {"text": "x%2540example.org"}},
+        {"expected_output": {"status": "needs_input", "extra": "x@example.org"}},
+        *[
+            {"metadata": {"referenceDate": "2026-01-01", "path": path}}
+            for path in ("uploads/", "UPLOADS/", "uploads%2F", "uploads%252F")
+        ],
+        {"expected_output": None},
+        {"expected_output": {"status": "reply", "replyContainsAnyPerGroup": [1]}},
+        {"expected_output": {"status": "rejected", "issues": [{}]}},
+        {"metadata": {"referenceDate": "2026-02-30"}},
+        {"input": {"text": "x", "context": {}}},
+        {"input": {"text": "x", "history": [{"question": "a", "answer": "b"}] * 4}},
+        {"input": [{"role": "user", "content": "[unknown] x"}]},
+        {"input": [{"role": "user", "content": "x…[truncated]"}]},
+        {
+            "input": [
+                {"role": "assistant", "content": "x…[truncated]"},
+                {"role": "user", "content": "y"},
+                {"role": "user", "content": "z"},
+            ]
+        },
+        {"input": [{"role": "assistant", "content": "x"}]},
+        {"input": [{"role": "user", "content": "[commit: 1 drafts] []"}]},
+        {"input": [{"role": "user", "content": "[analyze] x [images: 1]"}]},
+        {
+            "input": [
+                {"role": "assistant", "content": "x"},
+                {"role": "user", "content": "[analyze] y"},
+            ]
+        },
+    ],
+)
+def test_dataset_validation(
+    change: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = Mock()
+    item = {
+        **vars(_private_item("test", [{"role": "user", "content": "[analyze] 午餐"}])),
+        "status": "ACTIVE",
+    }
+    dataset = client.get_dataset.return_value
+    with (
+        patch("semantic_entry.eval_langfuse._LiveProviderContext") as factory,
+        patch(
+            "semantic_entry.eval_langfuse.build_langfuse_client", return_value=client
+        ) as build,
+    ):
+        dataset.items = [item]
+        assert main(CHECK, env={}) == 0
+        build.assert_called_once_with({}, require_gemini=False)
+        dataset.items = [item, {**item, **change, "id": "bad"}]
+        assert main(CHECK, env={}) != 0
+        assert len(dataset.items) == 2
+        dataset.items = [{**item, **change}]
+        assert main(RUN, client=client, env={}) != 0
+        factory.assert_not_called()
+    dataset.run_experiment.assert_not_called()
+    assert all(c[0] == "get_dataset" for c in client.mock_calls)
+    captured = capsys.readouterr()
+    good, mixed, empty = map(json.loads, captured.out.splitlines())
+    assert good == {"validCount": 1, "invalidCount": 0, "invalid": []}
+    assert mixed["validCount"] == mixed["invalidCount"] == 1
+    assert empty["invalidCount"] == 1 and empty["validCount"] == 0
+    assert set(empty["invalid"][0]) == {"id", "reason"}
+    assert "No valid ACTIVE" in captured.err
+
+
+def test_dataset_options_and_redaction(capsys: pytest.CaptureFixture[str]) -> None:
+    client = Mock()
+    for args in (["run", "--from-dataset"], ["sync", "--from-dataset"], ["check"]):
+        with pytest.raises(SystemExit):
+            main(args, env={"LANGFUSE_EVAL_DATASET": "public"}, client=client)
+    client.get_dataset.assert_not_called()
+    client.get_dataset.side_effect = ValueError("secret conversation")
+    assert main(CHECK, env={}, client=client) != 0
+    assert "secret conversation" not in capsys.readouterr().err

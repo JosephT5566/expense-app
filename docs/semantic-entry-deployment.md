@@ -316,6 +316,7 @@ Before the first live run, the owner creates a dedicated GitHub Environment name
 | Variable | `SEMANTIC_PRICING_SOURCE`         | Required when either pricing rate is set                                     |
 | Variable | `SEMANTIC_PRICING_AS_OF`          | Required when either pricing rate is set                                     |
 | Variable | `SEMANTIC_AI_GATEWAY_URL`         | Optional Cloudflare AI Gateway base URL (paired with `CF_AIG_TOKEN`)         |
+| Variable | `SEMANTIC_PRIVATE_DATASET_NAME`   | Required only for `suite=private`; name of the private Langfuse dataset      |
 
 ### Running baseline and PR evaluations
 
@@ -335,3 +336,52 @@ uv run --directory services/semantic-entry --locked python -m semantic_entry.eva
 ```
 
 Unit tests mock Langfuse and the Gemini provider completely; actual Langfuse Cloud writes, Experiment UI rendering, and hosted workflow execution remain **UNVERIFIED** until the owner configures `semantic-entry-eval` and runs an authorized dispatch.
+
+### Private regression dataset in Langfuse
+
+Keep the private question bank exclusively in a separate private Langfuse Dataset. Never target it with `sync` or a plain `run`, which can overwrite or archive items.
+
+1. With tracing and `LANGFUSE_LOG_IO=true` enabled where conversation logging is authorized, filter Traces for `user_feedback = 0` or `draft_edited = 1`. Review the text for personal information before copying it.
+2. Open a text trace and choose **Add to dataset**. Select the private dataset. Use an **Annotation Queue** to review the question and correction, then save the reviewed answer in the dataset item's `expected_output`. Receipt/image and commit traces are unsupported.
+3. Set the original reference date in item metadata, for example `{"referenceDate":"2026-10-18"}`. For case inputs, the CLI reads `today` from `context.today` then top-level `today`. It reads `referenceDate` from `context.referenceDate`, then top-level `referenceDate`, then metadata `referenceDate`. Either date supplies the other when missing. The CLI skips items if both are missing or any supplied date is invalid (`YYYY-MM-DD`), even when a higher-priority value exists. The runner never uses the execution date.
+4. Mark reviewed items ACTIVE. The CLI accepts case objects and trace message lists. It pairs earlier questions and answers as history, discards the revise draft summary and accepts final user text with no prefix or with `[analyze]` or `[revise]` removed. Other action prefixes and messages containing `…[truncated]` cause a skip. Items without context receive synthetic members (`a@example.test`, `b@example.test`, `c@example.test`) and categories (餐飲, 交通, 生活用品, 其他). The current user is `a@example.test`.
+
+For a synthetic lunch costing TWD 100, a possible `expected_output` is
+
+```json
+{
+	"status": "valid",
+	"fields": {
+		"amount": 100,
+		"payer_email": "a@example.test",
+		"category_id": "00000001-1111-4111-8111-111111111111"
+	},
+	"noteContains": ["午餐"]
+}
+```
+
+Use only `status`, `fields`, `noteContains`, `issues` and `replyContainsAnyPerGroup` as answer keys. A `valid` answer requires a `fields` object and at least one recognized field or a nonempty `noteContains` list. For `scheduled_created`, fields are optional. Both statuses check field names and types. A `rejected` answer requires at least one issue with string `field` and `code`. For `needs_input`, issues may be absent or empty. A `reply` requires one or more nonempty groups of nonempty strings in `replyContainsAnyPerGroup`.
+
+From the repository root, check first. Run the second command only with authorization for paid Gemini calls and Experiment writes.
+
+```bash
+uv run --directory services/semantic-entry --locked python -m semantic_entry.eval_langfuse check --dataset-name private-regression
+uv run --directory services/semantic-entry --locked python -m semantic_entry.eval_langfuse run --from-dataset --dataset-name private-regression --runs 2 --max-calls 40 --report-out /tmp/private-eval.json
+```
+
+Both commands require an explicit dataset name and inspect ACTIVE items only. They report counts and list skipped items by ID and reason only. Invalid answers, non-`example.test` emails and `uploads/` paths (including URL-encoded variants) fail validation. Review free text manually for other sensitive details. Read-only `check` needs only Langfuse credentials and exits nonzero for any invalid item or zero valid items. A run evaluates only valid items and stops before Gemini if none qualify or their count times runs exceeds the cap. It records an Experiment without syncing items. Use `--ref-type pr --comment-out /tmp/private-comment.md` to compare with the latest completed master baseline on that dataset.
+
+#### Run the private dataset in GitHub Actions
+
+In the repository, open **Settings → Environments → semantic-entry-eval → Environment variables** and add `SEMANTIC_PRIVATE_DATASET_NAME` with the name of a separate private Langfuse dataset, for example `private-regression`. The name must be 1–200 characters matching `[A-Za-z0-9._-]+`. A repository variable with the same name also works, but the environment variable takes precedence. No additional secrets are needed.
+
+Open **Actions → Semantic Entry Live Eval → Run workflow**, select the `master` branch, and set `suite` to `private`. The default `suite=public` keeps the existing public evaluation. Private runs ignore the `dataset_name` input.
+
+- **Create or refresh the private `master` baseline**: Leave `pr_number` empty. The workflow records a `master` baseline Experiment on the private dataset.
+- **Evaluate a pull request**: Set `pr_number` to a same-repo PR number. The PR must include a revision with `eval_langfuse check` and `run --from-dataset`. Review the PR diff before dispatching because the workflow executes that PR's code.
+
+Both private modes first run `check` without Gemini credentials. If any item is invalid or no item is valid, the workflow fails before running the evaluation. Otherwise it runs `eval_langfuse run --from-dataset` with the selected `runs` (default `3`) and `--max-calls 120`, without syncing or archiving dataset items.
+
+Private runs do not post or update a PR comment and do not upload artifacts. Logs contain counts, item IDs, error reasons and aggregate metrics. View private results in **Langfuse Experiments** for the private dataset. Actual GitHub Actions execution with `suite=private` remains **UNVERIFIED**.
+
+Hosted Langfuse filtering, **Add to dataset** input shape, queue review and Experiment recording remain **UNVERIFIED**. Tests use mocks.
