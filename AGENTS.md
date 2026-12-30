@@ -37,7 +37,7 @@ Implementation and fresh check results take precedence over stale documentation.
 
 ## Issue-first workflow
 
-- Implement only from a GitHub Issue labeled `ai-ready` whose approval checklist is complete. A raw `[idea]` issue is not an implementation order. If the issue is incomplete or changed after approval, stop and return it to clarification with [issue-enhance](.agents/skills/issue-enhance/SKILL.md).
+- Implement only from a GitHub Issue labeled `ai-ready`; this label is the sole implementation gate. Do not add Approval checklists to issues or specs; record who approved in the decision log. A raw `[idea]` issue is not an implementation order. If the issue is incomplete or changed after approval, stop and return it to clarification with [issue-enhance](.agents/skills/issue-enhance/SKILL.md).
 - Any change to UI layout, visual design, copy hierarchy, or interaction needs a design selected by the owner first. Use [ui-design-gate](.agents/skills/ui-design-gate/SKILL.md). Do not pick a design on the owner's behalf.
 - Work on one branch per issue (`issue-<number>-<slug>`), preferably in a separate git worktree. Run at most two issues in parallel, and not when they touch the same files.
 - Open a PR that references the issue. Follow [implement-from-issue](.agents/skills/implement-from-issue/SKILL.md) for the PR content, and run [review-pr](.agents/skills/review-pr/SKILL.md) in a session that did not write the code.

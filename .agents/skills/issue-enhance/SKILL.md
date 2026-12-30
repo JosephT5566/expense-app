@@ -12,6 +12,6 @@ Precondition: a GitHub Issue exists. If the idea is only in chat, create it from
 3. Rewrite the issue using `.github/ISSUE_TEMPLATE/implementation.md`: objective, current context with file paths, scope, out of scope, observable acceptance criteria, dependencies and overlapping issues, risks, validation plan from the AGENTS.md Validation table, decision log.
 4. Flag these explicitly when touched: Taiwan date/month boundaries, Pages base path, money amounts and shares, RLS being external and unverifiable from client code, receipt/semantic output being untrusted.
 5. If any UI behavior or appearance changes, run ui-design-gate before approval.
-6. Show the owner the final spec and open uncertainties. Add the `ai-ready` label only after explicit confirmation, and record who approved in the decision log.
+6. Show the owner the final spec and open uncertainties. Add the `ai-ready` label only after explicit confirmation, and record who approved in the decision log. Do not add an Approval checklist to the issue or spec.
 
 Never paste secrets, receipts, or personal expense data into an issue.
