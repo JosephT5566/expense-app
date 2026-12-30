@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Protocol, TypedDict
 
 from ..contracts import JSON
+from ..drafts import RECEIPT_PROMPT_VERSION
 from ..history_tool import HistoryTool
 from ..images import ImageMetadata, ImageStore
 from ..prompt import PROMPT_VERSION
@@ -236,6 +237,32 @@ class TextRuntime:
                 if e.get("model") == ROUTER_MODEL
                 else PROMPT_VERSION
             ),
+            "inputTokens": e.get("inputTokens"),
+            "outputTokens": e.get("outputTokens"),
+            "elapsedMs": self.elapsed(),
+        }
+
+
+@dataclass
+class DraftRuntime:
+    request: JSON
+    adapter: Adapter
+    deps: Dependencies
+    started: float
+    history_tool: HistoryTool | None
+    on_persisting: Callable[[JSON], Awaitable[None]] | None
+    active_node: str = "initialize"
+
+    def elapsed(self) -> int:
+        return int((time.monotonic() - self.started) * 1000)
+
+    def metadata(self, extraction: JSON | None = None) -> JSON | None:
+        if self.request["action"] == "commit":
+            return None
+        e = extraction or {}
+        return {
+            "model": e.get("model", "replay"),
+            "promptVersion": RECEIPT_PROMPT_VERSION,
             "inputTokens": e.get("inputTokens"),
             "outputTokens": e.get("outputTokens"),
             "elapsedMs": self.elapsed(),
