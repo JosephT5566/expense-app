@@ -5,7 +5,6 @@ from langsmith import tracing_context
 
 from ..contracts import JSON, parse_request, parse_request_v3
 from ..errors import error_details, log_failure
-from ..history_tool import HistoryTool, references_history
 from ..provider_stream import AnalysisCallback
 from ..tracing import record_result
 from .draft_graphs import (
@@ -25,6 +24,7 @@ from .runtime import conversation_payload as conversation_payload
 from .runtime import input_hash as input_hash
 from .runtime import input_hash_v4 as input_hash_v4
 from .runtime import input_hash_v4_json as input_hash_v4_json
+from .shared_nodes import build_history_tool
 from .system_one_nodes import finish_shadow
 from .text_graph import build_text_graph
 from .text_validation import RETRYABLE_ISSUES as RETRYABLE_ISSUES
@@ -56,11 +56,7 @@ async def invoke(
             int((deps.clock() - start) * 1000),
         )
         raise
-    history_tool = (
-        HistoryTool(adapter.find_recent_household_splits)
-        if references_history(request)
-        else None
-    )
+    history_tool = build_history_tool(adapter, request)
     rt = TextRuntime(
         request=request,
         adapter=adapter,
@@ -135,11 +131,7 @@ async def invoke_v3(
         )
         raise
 
-    history_tool = (
-        HistoryTool(adapter.find_recent_household_splits)
-        if action != "commit" and references_history(request)
-        else None
-    )
+    history_tool = build_history_tool(adapter, request)
 
     rt = DraftRuntime(request, adapter, deps, started, history_tool, on_persisting)
     if action == "commit":

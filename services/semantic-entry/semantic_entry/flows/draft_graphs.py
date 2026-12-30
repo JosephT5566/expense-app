@@ -1,15 +1,20 @@
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
-from . import draft_nodes
+from . import draft_nodes, shared_nodes
 from .instrumentation import add_draft
 from .runtime import DraftRuntime, DraftState
 
 
 def _draft_graph(rt: DraftRuntime) -> StateGraph[DraftState]:
     graph = StateGraph(DraftState)
-    add_draft(graph, rt, "authenticate", draft_nodes.authenticate)
-    add_draft(graph, rt, "load_context", draft_nodes.load_context)
+    add_draft(
+        graph,
+        rt,
+        "authenticate",
+        shared_nodes.authenticate(action=rt.request["action"]),
+    )
+    add_draft(graph, rt, "load_context", shared_nodes.load_context())
     add_draft(graph, rt, "metadata", draft_nodes.metadata)
     add_draft(graph, rt, "lookup", draft_nodes.lookup)
     add_draft(graph, rt, "validate", draft_nodes.validate)
@@ -24,7 +29,7 @@ def _draft_graph(rt: DraftRuntime) -> StateGraph[DraftState]:
 
 def _extraction_graph(rt: DraftRuntime) -> StateGraph[DraftState]:
     graph = _draft_graph(rt)
-    add_draft(graph, rt, "quota", draft_nodes.quota)
+    add_draft(graph, rt, "quota", shared_nodes.quota())
     add_draft(graph, rt, "extract", draft_nodes.extract)
     graph.add_conditional_edges(
         "lookup",

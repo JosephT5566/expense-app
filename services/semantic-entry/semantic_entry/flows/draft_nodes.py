@@ -15,13 +15,9 @@ from ..drafts import (
 from ..errors import SemanticError
 from ..images import download_verified, read_verified_metadata
 from ..same_split import history_applies, prepare_history
-from ..tracing import (
-    capture_categories,
-    capture_request,
-    correlate,
-    record_result,
-)
+from ..tracing import record_result
 from .runtime import DraftRuntime, DraftState, input_hash_v4
+from .shared_nodes import persist_uncertain
 
 
 def text_extraction(raw: JSON) -> JSON:
@@ -64,24 +60,6 @@ def selected_receipt(
     return d, trusted, custom
 
 
-async def authenticate(rt: DraftRuntime, state: DraftState) -> JSON:
-    user = await rt.adapter.authenticate()
-    correlate(user, rt.request["requestId"], rt.request["action"])
-    capture_request(rt.request)
-    return {"user": user}
-
-
-async def load_context(rt: DraftRuntime, state: DraftState) -> JSON:
-    ctx = await rt.adapter.load_context(state["user"])
-    capture_categories(ctx)
-    return {
-        "context": {
-            **ctx,
-            "referenceDate": rt.request.get("referenceDate", ctx["today"]),
-        }
-    }
-
-
 async def metadata(rt: DraftRuntime, state: DraftState) -> JSON:
     items = []
     if "images" in rt.request:
@@ -122,14 +100,6 @@ async def lookup(rt: DraftRuntime, state: DraftState) -> JSON:
         if saved
         else {}
     )
-
-
-async def quota(rt: DraftRuntime, state: DraftState) -> JSON:
-    if state["context"]["referenceDate"] > state["context"]["today"]:
-        raise SemanticError(400, "invalid_request")
-    if not await rt.adapter.consume_quota():
-        raise SemanticError(429, "quota_exceeded")
-    return {}
 
 
 async def extract(rt: DraftRuntime, state: DraftState) -> JSON:
@@ -377,7 +347,7 @@ async def persist(rt: DraftRuntime, state: DraftState) -> JSON:
         await rt.on_persisting(
             {"status": "persisting", "requestId": rt.request["requestId"]}
         )
-    try:
+    with persist_uncertain():
         if rt.request["action"] == "commit":
             saved = await rt.adapter.persist_expenses(
                 rt.request["requestId"], state["digest"], state["expenses"]
@@ -390,19 +360,6 @@ async def persist(rt: DraftRuntime, state: DraftState) -> JSON:
                 "expenses": [single["expense"]],
                 "replayed": single["replayed"],
             }
-    except SemanticError as e:
-        if not e.uncertain:
-            raise
-        raise SemanticError(
-            504, "persist_uncertain", True, diagnostics=e.diagnostics
-        ) from None
-    except Exception as e:
-        raise SemanticError(
-            504,
-            "persist_uncertain",
-            True,
-            diagnostics={"exceptionType": type(e).__name__},
-        ) from None
     return {
         "result": {
             "status": "created",

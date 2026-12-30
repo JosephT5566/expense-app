@@ -1,7 +1,7 @@
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
-from . import system_one_nodes, text_nodes, text_validation
+from . import shared_nodes, system_one_nodes, text_nodes, text_validation
 from .instrumentation import add_async, add_sync
 from .runtime import TextRuntime
 from .runtime import TextState as State
@@ -10,10 +10,19 @@ from .runtime import TextState as State
 def build_text_graph(rt: TextRuntime) -> CompiledStateGraph[State]:
     graph = StateGraph(State)
 
-    add_async(graph, rt, "authenticate", text_nodes.authenticate)
-    add_async(graph, rt, "load_context", text_nodes.load_context)
+    add_async(
+        graph,
+        rt,
+        "authenticate",
+        shared_nodes.authenticate(
+            action="analyze",
+            include_router_mode=True,
+            log_success=lambda: rt.log("authenticate", "ok"),
+        ),
+    )
+    add_async(graph, rt, "load_context", shared_nodes.load_context())
     add_async(graph, rt, "lookup", text_nodes.lookup)
-    add_async(graph, rt, "quota", text_nodes.quota)
+    add_async(graph, rt, "quota", shared_nodes.quota())
     add_async(graph, rt, "extract", text_nodes.extract)
     add_sync(graph, rt, "validate", text_validation.validate)
     add_async(graph, rt, "retry_validation", text_validation.retry_validation)

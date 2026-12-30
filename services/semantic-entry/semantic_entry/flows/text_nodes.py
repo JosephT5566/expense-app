@@ -6,35 +6,10 @@ from ..clarification import (
 from ..contracts import JSON
 from ..errors import SemanticError
 from ..scheduled_tool import ScheduledExpenseTool
-from ..tracing import (
-    capture_categories,
-    capture_request,
-    correlate,
-)
 from .runtime import TextRuntime, _has_method, conversation_payload
 from .runtime import TextState as State
+from .shared_nodes import persist_uncertain
 from .system_one_nodes import finish_shadow
-
-
-async def authenticate(rt: TextRuntime, state: State) -> JSON:
-    rt.active_node = "authenticate"
-    user = await rt.adapter.authenticate()
-    correlate(user, rt.request["requestId"], "analyze", rt.deps.router_mode)
-    capture_request(rt.request)
-    rt.log("authenticate", "ok")
-    return {"user": user}
-
-
-async def load_context(rt: TextRuntime, state: State) -> JSON:
-    rt.active_node = "load_context"
-    context = await rt.adapter.load_context(state["user"])
-    capture_categories(context)
-    return {
-        "context": {
-            **context,
-            "referenceDate": rt.request.get("referenceDate", context["today"]),
-        }
-    }
 
 
 async def lookup(rt: TextRuntime, state: State) -> JSON:
@@ -73,15 +48,6 @@ async def lookup(rt: TextRuntime, state: State) -> JSON:
         if saved
         else {}
     )
-
-
-async def quota(rt: TextRuntime, state: State) -> JSON:
-    rt.active_node = "quota"
-    if state["context"]["referenceDate"] > state["context"]["today"]:
-        raise SemanticError(400, "invalid_request")
-    if not await rt.adapter.consume_quota():
-        raise SemanticError(429, "quota_exceeded")
-    return {}
 
 
 async def analysis(rt: TextRuntime, text: str) -> None:
@@ -157,23 +123,10 @@ async def persist(rt: TextRuntime, state: State) -> JSON:
         await rt.on_persisting(
             {"status": "persisting", "requestId": rt.request["requestId"]}
         )
-    try:
+    with persist_uncertain():
         completed = await rt.adapter.persist_expense(
             rt.request["requestId"], rt.digest, state["validation"]["expense"]
         )
-    except SemanticError as e:
-        if not e.uncertain:
-            raise
-        raise SemanticError(
-            504, "persist_uncertain", True, diagnostics=e.diagnostics
-        ) from None
-    except Exception as e:
-        raise SemanticError(
-            504,
-            "persist_uncertain",
-            True,
-            diagnostics={"exceptionType": type(e).__name__},
-        ) from None
     return {
         "result": {
             "status": "created",
