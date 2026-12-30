@@ -897,7 +897,24 @@ def _dataset_case(item: Any, item_id: str) -> JSON:
     group = data.get("group")
     if not request["text"] or (group is not None and not isinstance(group, str)):
         raise _InvalidItem("invalid text or group")
-    context = data["context"] if "context" in data else _synthetic_context()
+    has_meta_context = (
+        "evalContext" in metadata
+        if isinstance(metadata, dict)
+        else hasattr(metadata, "evalContext")
+    )
+    meta_context = None
+    if has_meta_context:
+        meta_context = _decode_metadata_value(_item_field(metadata, "evalContext"))
+        if _privacy_violation(meta_context):
+            raise _InvalidItem("privacy violation")
+        if not _valid_context(meta_context):
+            raise _InvalidItem("invalid evalContext")
+    if "context" in data:
+        context = data["context"]
+    elif has_meta_context:
+        context = meta_context
+    else:
+        context = _synthetic_context()
     if not _valid_context(context):
         raise _InvalidItem("invalid context")
     try:
@@ -910,8 +927,10 @@ def _dataset_case(item: Any, item_id: str) -> JSON:
         if meta_reference is not None:
             date_only(meta_reference)
 
+        input_sources = (data["context"], data) if "context" in data else (data,)
+
         def pick(key: str) -> Any:
-            for src in (context, data):
+            for src in input_sources:
                 if key in src:
                     return src[key]
             return None
@@ -921,7 +940,17 @@ def _dataset_case(item: Any, item_id: str) -> JSON:
         if input_today is None and input_reference is None:
             if meta_reference is None:
                 raise ValueError
-            input_today = input_reference = meta_reference
+            has_meta_today = (
+                "today" in metadata
+                if isinstance(metadata, dict)
+                else hasattr(metadata, "today")
+            )
+            if has_meta_context and has_meta_today:
+                meta_today = _decode_metadata_value(_item_field(metadata, "today"))
+                input_today = date_only(meta_today)
+                input_reference = meta_reference
+            else:
+                input_today = input_reference = meta_reference
         today = date_only(input_today if input_today is not None else input_reference)
         reference = date_only(
             input_reference if input_reference is not None else input_today

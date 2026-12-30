@@ -2,10 +2,13 @@
 
 import json
 import re
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import unquote
 
 from .contracts import JSON
+
+MAX_IO_BYTES = 16 * 1024
 
 _LOCATION = r"https?://\S+|gs://\S+|uploads/\S+|data:image/\S+"
 _PRIVATE = re.compile(
@@ -33,7 +36,7 @@ def _json(value: Any) -> str:
 def _bounded(messages: list[JSON]) -> list[JSON]:
     # Budget the SDK's ASCII-escaped JSON, including escaping and array framing.
     marker = "…[truncated]"
-    limit = 16 * 1024
+    limit = MAX_IO_BYTES
     if len(json.dumps(messages)) <= limit:
         return messages
     while messages:
@@ -56,23 +59,29 @@ def _bounded(messages: list[JSON]) -> list[JSON]:
     return messages
 
 
-def messages(
-    request: JSON, result: JSON, categories: dict[str, str]
-) -> tuple[list[JSON], list[JSON]]:
-    members: dict[str, str] = {}
+def make_cleaner(request: JSON, result: JSON) -> Callable[[str], str]:
     secrets = [
-        *request.get("images", []),
+        *(request.get("images") or ()),
         request.get("resumeToken"),
         result.get("resumeToken"),
     ]
 
     def clean(value: str) -> str:
         for secret in secrets:
-            if secret:
+            if isinstance(secret, str) and secret:
                 value = value.replace(secret, "[redacted]")
         if "%" in value:
             value = re.sub(r"\S+", _clean_encoded, value)
         return _PRIVATE.sub("[redacted]", value)
+
+    return clean
+
+
+def messages(
+    request: JSON, result: JSON, categories: dict[str, str]
+) -> tuple[list[JSON], list[JSON]]:
+    members: dict[str, str] = {}
+    clean = make_cleaner(request, result)
 
     def member(email: str) -> str:
         return members.setdefault(email.casefold(), f"member_{len(members) + 1}")

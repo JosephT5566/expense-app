@@ -37,7 +37,7 @@ async def service(capture, monkeypatch):
         yield http, collect, adapter, deps
 
 
-def exported(spans):
+def exported(spans, *, expect_converted: bool = False):
     root = spans[0]
     (generation,) = [s for s in spans if s.name == "conversation-io"]
     assert generation.parent.span_id == root.context.span_id
@@ -45,17 +45,25 @@ def exported(spans):
     assert generation.attributes["langfuse.observation.type"] == "generation"
     assert generation.attributes["session.id"] == root.attributes["session.id"]
     assert "langfuse.observation.model.name" not in generation.attributes
+    assert root.attributes[INPUT] == generation.attributes[INPUT]
     for key in (INPUT, OUTPUT):
-        assert root.attributes[key] == generation.attributes[key]
         assert len(root.attributes[key].encode()) <= 16384
+        assert len(generation.attributes[key].encode()) <= 16384
         assert all(
             key not in s.attributes for s in spans if s not in (root, generation)
         )
+    if expect_converted:
+        assert root.attributes[OUTPUT] != generation.attributes[OUTPUT]
+        assert "langfuse.observation.metadata.referenceDate" in root.attributes
+        assert "langfuse.observation.metadata.evalContext" in root.attributes
+    else:
+        assert root.attributes[OUTPUT] == generation.attributes[OUTPUT]
+        assert "langfuse.observation.metadata.referenceDate" not in root.attributes
+        assert "langfuse.observation.metadata.evalContext" not in root.attributes
     for span in spans:
         for private in (
             PATH,
             "auth-canary",
-            "@example.test",
             REQUEST_ID,
             ROW["id"],
             ROW["category_id"],
@@ -65,9 +73,11 @@ def exported(spans):
             "signed-canary",
         ):
             assert private not in span.to_json()
-    (output,) = json.loads(root.attributes[OUTPUT])
+        if span is not root or not expect_converted:
+            assert "@example.test" not in span.to_json()
+    (output,) = json.loads(generation.attributes[OUTPUT])
     assert output["role"] == "assistant"
-    return json.loads(root.attributes[INPUT]), json.loads(
+    return json.loads(generation.attributes[INPUT]), json.loads(
         output["content"].splitlines()[-1]
     )
 
@@ -93,9 +103,25 @@ async def test_off(service, monkeypatch, value):
 async def test_actions(service):
     http, collect, adapter, _ = service
     assert (await http.post(POST, json=TEXT)).status_code == 200
-    inputs, data = exported(collect())
+    spans = collect()
+    inputs, data = exported(spans, expect_converted=True)
     assert inputs == [{"role": "user", "content": "[analyze] 午餐851"}]
     assert data["expenses"][0]["category"] == "其他"
+    root_output = json.loads(spans[0].attributes[OUTPUT])
+    assert root_output == {
+        "status": "valid",
+        "fields": {
+            "amount": 851,
+            "currency": "TWD",
+            "scope": "personal",
+            "category_id": "00000004-1111-4111-8111-111111111111",
+            "ts": "2026-02-28T16:00:00.000Z",
+            "payer_email": "a@example.test",
+            "shares_json": {"a@example.test": 851},
+            "is_settled": True,
+        },
+        "noteContains": ["午餐"],
+    }
     for extra in ({}, {"text": "早餐"}):
         response = await http.post(
             POST,
@@ -111,9 +137,11 @@ async def test_actions(service):
     assert (
         await http.post(POST, json={**payload, "action": "revise", "text": "修改"})
     ).status_code == 200
-    inputs, data = exported(collect())
+    spans = collect()
+    inputs, data = exported(spans, expect_converted=True)
     assert inputs[0]["role"] == "assistant" and "午餐" in inputs[0]["content"]
     assert inputs[1]["content"] == "[revise] 修改" and data["status"] == "drafts"
+    assert json.loads(spans[0].attributes[OUTPUT])["status"] == "valid"
     for replay in (False, True):
         if replay:
             adapter.lookup_completed_v3.return_value = {

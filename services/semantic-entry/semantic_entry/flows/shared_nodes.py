@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from ..contracts import JSON
 from ..errors import SemanticError
 from ..history_tool import HistoryTool, references_history
-from ..tracing import capture_categories, capture_request, correlate
+from ..tracing import capture_categories, capture_context, capture_request, correlate
 from .runtime import Adapter, CommonState, DraftRuntime, TextRuntime
 
 Runtime = TextRuntime | DraftRuntime
@@ -36,11 +36,13 @@ def load_context() -> CommonNode:
     async def node(rt: Runtime, state: CommonState) -> JSON:
         rt.active_node = "load_context"
         context = await rt.adapter.load_context(state["user"])
+        reference_date = rt.request.get("referenceDate", context["today"])
         capture_categories(context)
+        capture_context(context, reference_date)
         return {
             "context": {
                 **context,
-                "referenceDate": rt.request.get("referenceDate", context["today"]),
+                "referenceDate": reference_date,
             }
         }
 
