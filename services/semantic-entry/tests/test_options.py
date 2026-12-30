@@ -13,8 +13,7 @@ from semantic_entry.clarification import (
     make_question,
 )
 from semantic_entry.contracts import parse_response_v3
-from semantic_entry.graph import invoke
-from semantic_entry.graph_v3 import invoke_v3
+from semantic_entry.graph import invoke, invoke_v3
 
 
 def reply(result, option=0):

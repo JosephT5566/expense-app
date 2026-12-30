@@ -70,7 +70,7 @@ images（依序為 path／服務讀取的 generation）、drafts（預設 []）�
 status／issues／updated 已被丟棄，不參與雜湊；requestId 也不參與。
 沒有 images／drafts 時沿用既有 input_hash 的 v1／v2／v3 分支。
 `conversationStartedAt` 是對話 metadata，不參與任何 v1／v2／v3／v4 fingerprint；既有 hash 保持不變。
-`graph_v3.py` 的圖片／草稿分支使用此函式；純文字 analyze 委派既有 graph。
+`flows/` 下的圖片／草稿子圖使用此函式；純文字 analyze 由主圖分派至 v3 文字子圖。
 
 ## 批次 RPC
 
@@ -213,7 +213,7 @@ Draft issue code 為 `missing`、`unrecognized`、`low_confidence`、`missing_co
 `unreadable`，未來日期改當日並標記 `future`。不要將圖片規則套在純文字日期補問上。
 精確正規化、預設值與錯誤對應以程式為準：
 `packages/semantic-entry-contract/src/index.ts`、
-`services/semantic-entry/semantic_entry/contracts.py`、`drafts.py`、`graph_v3.py`、`handler.py`、`images.py`。
+`services/semantic-entry/semantic_entry/contracts.py`、`drafts.py`、`graph.py`、`flows/`、`handler.py`、`images.py`。
 
 ## 上傳端點
 

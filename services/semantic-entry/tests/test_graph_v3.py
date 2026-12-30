@@ -10,8 +10,7 @@ from fakes_v3 import DRAFT_ID, IMAGE_REQUEST, PATH, client_draft, make_setup, ra
 from semantic_entry.contracts import parse_response_v3
 from semantic_entry.drafts import normalize_draft
 from semantic_entry.errors import SemanticError
-from semantic_entry.graph import input_hash, input_hash_v4
-from semantic_entry.graph_v3 import invoke_v3
+from semantic_entry.graph import input_hash, input_hash_v4, invoke_v3
 
 
 async def run(request, deps, **kwargs):

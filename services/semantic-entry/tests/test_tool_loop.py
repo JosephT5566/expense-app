@@ -14,8 +14,7 @@ from test_same_split import A, B, raw, row
 
 from semantic_entry.draft_provider import DraftProvider
 from semantic_entry.errors import SemanticError
-from semantic_entry.graph import invoke
-from semantic_entry.graph_v3 import invoke_v3
+from semantic_entry.graph import invoke, invoke_v3
 from semantic_entry.history_tool import TOOL_SCHEMA
 from semantic_entry.prompt import PROVIDER_SCHEMA, RECEIPT_SCHEMA
 from semantic_entry.provider import Provider

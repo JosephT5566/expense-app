@@ -22,8 +22,7 @@ from .contracts import (
 )
 from .errors import SemanticError, log_failure
 from .feedback import parse_feedback, send_feedback
-from .graph import Dependencies, invoke
-from .graph_v3 import invoke_v3
+from .graph import Dependencies, invoke, invoke_v3
 from .images import (
     issue_read_urls,
     issue_upload_urls,

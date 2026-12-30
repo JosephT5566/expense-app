@@ -6,8 +6,7 @@ from test_options import reply
 
 from semantic_entry import resume_token
 from semantic_entry.errors import SemanticError
-from semantic_entry.graph import input_hash
-from semantic_entry.graph_v3 import invoke_v3
+from semantic_entry.graph import input_hash, invoke_v3
 from semantic_entry.normalize import normalize_extraction
 
 KEY = (b"test-only-resume", "test")

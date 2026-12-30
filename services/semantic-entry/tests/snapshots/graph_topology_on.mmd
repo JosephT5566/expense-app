@@ -1,0 +1,133 @@
+---
+config:
+  flowchart:
+    curve: linear
+---
+graph TD;
+	__start__([<p>__start__</p>]):::first
+	__end__([<p>__end__</p>]):::last
+	__start__ -.-> commit_flow\3aauthenticate;
+	__start__ -.-> legacy_text_flow\3aauthenticate;
+	__start__ -.-> receipt_flow\3aauthenticate;
+	__start__ -.-> revise_flow\3aauthenticate;
+	__start__ -.-> v3_text_flow\3aauthenticate;
+	commit_flow\3aemit --> __end__;
+	legacy_text_flow\3aemit_result --> __end__;
+	receipt_flow\3aemit --> __end__;
+	revise_flow\3aemit --> __end__;
+	v3_text_flow\3aemit_result --> __end__;
+	subgraph legacy_text_flow
+	legacy_text_flow\3aauthenticate(authenticate)
+	legacy_text_flow\3aload_context(load_context)
+	legacy_text_flow\3alookup(lookup)
+	legacy_text_flow\3aquota(quota)
+	legacy_text_flow\3aextract(extract)
+	legacy_text_flow\3avalidate(validate)
+	legacy_text_flow\3aretry_validation(retry_validation)
+	legacy_text_flow\3apersist(persist)
+	legacy_text_flow\3aemit_result(emit_result)
+	legacy_text_flow\3aroute(route)
+	legacy_text_flow\3aresume(resume)
+	legacy_text_flow\3aauthenticate --> legacy_text_flow\3aload_context;
+	legacy_text_flow\3aextract --> legacy_text_flow\3avalidate;
+	legacy_text_flow\3aload_context --> legacy_text_flow\3alookup;
+	legacy_text_flow\3alookup -.-> legacy_text_flow\3aemit_result;
+	legacy_text_flow\3alookup -.-> legacy_text_flow\3aresume;
+	legacy_text_flow\3apersist --> legacy_text_flow\3aemit_result;
+	legacy_text_flow\3aquota --> legacy_text_flow\3aroute;
+	legacy_text_flow\3aresume -.-> legacy_text_flow\3apersist;
+	legacy_text_flow\3aresume -.-> legacy_text_flow\3aquota;
+	legacy_text_flow\3aretry_validation -.-> legacy_text_flow\3aemit_result;
+	legacy_text_flow\3aretry_validation -.-> legacy_text_flow\3apersist;
+	legacy_text_flow\3aroute -.-> legacy_text_flow\3aemit_result;
+	legacy_text_flow\3aroute -.-> legacy_text_flow\3aextract;
+	legacy_text_flow\3aroute -.-> legacy_text_flow\3apersist;
+	legacy_text_flow\3avalidate --> legacy_text_flow\3aretry_validation;
+	end
+	subgraph v3_text_flow
+	v3_text_flow\3aauthenticate(authenticate)
+	v3_text_flow\3aload_context(load_context)
+	v3_text_flow\3alookup(lookup)
+	v3_text_flow\3aquota(quota)
+	v3_text_flow\3aextract(extract)
+	v3_text_flow\3avalidate(validate)
+	v3_text_flow\3aretry_validation(retry_validation)
+	v3_text_flow\3apersist(persist)
+	v3_text_flow\3aemit_result(emit_result)
+	v3_text_flow\3aroute(route)
+	v3_text_flow\3aresume(resume)
+	v3_text_flow\3aauthenticate --> v3_text_flow\3aload_context;
+	v3_text_flow\3aextract --> v3_text_flow\3avalidate;
+	v3_text_flow\3aload_context --> v3_text_flow\3alookup;
+	v3_text_flow\3alookup -.-> v3_text_flow\3aemit_result;
+	v3_text_flow\3alookup -.-> v3_text_flow\3aresume;
+	v3_text_flow\3apersist --> v3_text_flow\3aemit_result;
+	v3_text_flow\3aquota --> v3_text_flow\3aroute;
+	v3_text_flow\3aresume -.-> v3_text_flow\3apersist;
+	v3_text_flow\3aresume -.-> v3_text_flow\3aquota;
+	v3_text_flow\3aretry_validation -.-> v3_text_flow\3aemit_result;
+	v3_text_flow\3aretry_validation -.-> v3_text_flow\3apersist;
+	v3_text_flow\3aroute -.-> v3_text_flow\3aemit_result;
+	v3_text_flow\3aroute -.-> v3_text_flow\3aextract;
+	v3_text_flow\3aroute -.-> v3_text_flow\3apersist;
+	v3_text_flow\3avalidate --> v3_text_flow\3aretry_validation;
+	end
+	subgraph receipt_flow
+	receipt_flow\3aauthenticate(authenticate)
+	receipt_flow\3aload_context(load_context)
+	receipt_flow\3ametadata(metadata)
+	receipt_flow\3alookup(lookup)
+	receipt_flow\3avalidate(validate)
+	receipt_flow\3aemit(emit)
+	receipt_flow\3aquota(quota)
+	receipt_flow\3aextract(extract)
+	receipt_flow\3apersist(persist)
+	receipt_flow\3aauthenticate --> receipt_flow\3aload_context;
+	receipt_flow\3aextract --> receipt_flow\3avalidate;
+	receipt_flow\3aload_context --> receipt_flow\3ametadata;
+	receipt_flow\3alookup -.-> receipt_flow\3aemit;
+	receipt_flow\3alookup -.-> receipt_flow\3aquota;
+	receipt_flow\3ametadata --> receipt_flow\3alookup;
+	receipt_flow\3apersist --> receipt_flow\3aemit;
+	receipt_flow\3aquota --> receipt_flow\3aextract;
+	receipt_flow\3avalidate -.-> receipt_flow\3aemit;
+	receipt_flow\3avalidate -.-> receipt_flow\3apersist;
+	end
+	subgraph revise_flow
+	revise_flow\3aauthenticate(authenticate)
+	revise_flow\3aload_context(load_context)
+	revise_flow\3ametadata(metadata)
+	revise_flow\3alookup(lookup)
+	revise_flow\3avalidate(validate)
+	revise_flow\3aemit(emit)
+	revise_flow\3aquota(quota)
+	revise_flow\3aextract(extract)
+	revise_flow\3aauthenticate --> revise_flow\3aload_context;
+	revise_flow\3aextract --> revise_flow\3avalidate;
+	revise_flow\3aload_context --> revise_flow\3ametadata;
+	revise_flow\3alookup -.-> revise_flow\3aemit;
+	revise_flow\3alookup -.-> revise_flow\3aquota;
+	revise_flow\3ametadata --> revise_flow\3alookup;
+	revise_flow\3aquota --> revise_flow\3aextract;
+	revise_flow\3avalidate --> revise_flow\3aemit;
+	end
+	subgraph commit_flow
+	commit_flow\3aauthenticate(authenticate)
+	commit_flow\3aload_context(load_context)
+	commit_flow\3ametadata(metadata)
+	commit_flow\3alookup(lookup)
+	commit_flow\3avalidate(validate)
+	commit_flow\3aemit(emit)
+	commit_flow\3apersist(persist)
+	commit_flow\3aauthenticate --> commit_flow\3aload_context;
+	commit_flow\3aload_context --> commit_flow\3ametadata;
+	commit_flow\3alookup -.-> commit_flow\3aemit;
+	commit_flow\3alookup -.-> commit_flow\3avalidate;
+	commit_flow\3ametadata --> commit_flow\3alookup;
+	commit_flow\3apersist --> commit_flow\3aemit;
+	commit_flow\3avalidate -.-> commit_flow\3aemit;
+	commit_flow\3avalidate -.-> commit_flow\3apersist;
+	end
+	classDef default fill:#f2f0ff,line-height:1.2
+	classDef first fill-opacity:0
+	classDef last fill:#bfb6fc
