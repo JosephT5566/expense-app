@@ -17,6 +17,7 @@ from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .conversation_io import messages
+from .dataset_trace import build_dataset_trace
 
 
 def create_client() -> Any:
@@ -98,6 +99,7 @@ class Trace:
     io_request: dict[str, Any] | None = None
     io_result: dict[str, Any] | None = None
     categories: dict[str, str] = field(default_factory=dict)
+    io_context: dict[str, Any] | None = None
 
 
 def capture_request(request: dict[str, Any]) -> None:
@@ -120,6 +122,35 @@ def capture_categories(context: dict[str, Any]) -> None:
             item.trace.categories = {c["id"]: c["name"] for c in context["categories"]}
 
 
+def capture_context(context: dict[str, Any], reference_date: Any) -> None:
+    with suppress(Exception):
+        item = _current.get()
+        if (
+            item
+            and item.trace
+            and item.trace.io_request is not None
+            and os.getenv("LANGFUSE_TRACING_ENABLED") == "true"
+            and os.getenv("LANGFUSE_LOG_IO") == "true"
+        ):
+            members = context.get("members")
+            categories = context.get("categories")
+            item.trace.io_context = {
+                "today": context.get("today"),
+                "referenceDate": reference_date,
+                "currentUserEmail": context.get("currentUserEmail"),
+                "members": (
+                    [dict(m) if isinstance(m, dict) else m for m in members]
+                    if isinstance(members, list)
+                    else members
+                ),
+                "categories": (
+                    [dict(c) if isinstance(c, dict) else c for c in categories]
+                    if isinstance(categories, list)
+                    else categories
+                ),
+            }
+
+
 def capture_result(result: dict[str, Any]) -> None:
     with suppress(Exception):
         item = _current.get()
@@ -137,8 +168,22 @@ def _export_io(root: "Observation") -> None:
     ):
         return
     inputs, outputs = messages(trace.io_request, trace.io_result, trace.categories)
+    root_output: Any = outputs
+    root_metadata: dict[str, Any] | None = None
     with suppress(Exception):
-        root.span.update(input=inputs, output=outputs)
+        converted = build_dataset_trace(
+            trace.io_request,
+            trace.io_result,
+            trace.io_context,
+            inputs,
+        )
+        if converted is not None:
+            root_output, root_metadata = converted
+    with suppress(Exception):
+        if root_metadata is not None:
+            root.span.update(input=inputs, output=root_output, metadata=root_metadata)
+        else:
+            root.span.update(input=inputs, output=root_output)
     generation = root.span.start_observation(
         name="conversation-io", as_type="generation"
     )
