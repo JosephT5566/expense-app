@@ -20,7 +20,7 @@ from semantic_entry.contracts import (
     parse_provider_envelope,
     parse_response_v3,
 )
-from semantic_entry.graph_v3 import invoke_v3
+from semantic_entry.graph import invoke_v3
 from semantic_entry.prompt import (
     PROVIDER_SCHEMA,
     RECEIPT_SCHEMA,

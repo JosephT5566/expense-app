@@ -15,8 +15,7 @@ from semantic_entry.contracts import parse_response_v3
 from semantic_entry.conversation_io import messages as io_messages
 from semantic_entry.draft_provider import DraftProvider
 from semantic_entry.errors import SemanticError
-from semantic_entry.graph import Dependencies
-from semantic_entry.graph_v3 import invoke_v3
+from semantic_entry.graph import Dependencies, invoke_v3
 from semantic_entry.history_tool import (
     TOOL_NAME,
     TOOL_SCHEMA,

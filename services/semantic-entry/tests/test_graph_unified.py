@@ -19,8 +19,7 @@ from test_tracing import capture as capture
 from test_tracing import tag, tree
 
 from semantic_entry.errors import SemanticError
-from semantic_entry.graph import input_hash, input_hash_v4, invoke
-from semantic_entry.graph_v3 import invoke_v3
+from semantic_entry.graph import input_hash, input_hash_v4, invoke, invoke_v3
 from semantic_entry.server import create_app
 from semantic_entry.tracing import observe, trace_id
 

@@ -19,8 +19,7 @@ from test_router import clairic, clef, graph_run, graph_setup, replies
 
 from semantic_entry import tracing
 from semantic_entry.draft_provider import DraftProvider
-from semantic_entry.graph import invoke
-from semantic_entry.graph_v3 import invoke_v3
+from semantic_entry.graph import invoke, invoke_v3
 from semantic_entry.history_tool import TOOL_NAME, HistoryTool, bounded_tool_loop
 from semantic_entry.provider import Provider
 from semantic_entry.server import create_app
