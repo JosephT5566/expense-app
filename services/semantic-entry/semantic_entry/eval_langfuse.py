@@ -885,6 +885,19 @@ def _dataset_case(item: Any, item_id: str) -> JSON:
     data = _decode_metadata_value(_item_field(item, "input"))
     expected = _decode_metadata_value(_item_field(item, "expected_output"))
     metadata = _decode_metadata_value(_item_field(item, "metadata"))
+    if isinstance(metadata, dict):
+        prefix = "evalContext."
+        dotted = [k for k in metadata if isinstance(k, str) and k.startswith(prefix)]
+        if dotted:
+            metadata = metadata.copy()
+            if "evalContext" in metadata:
+                for key in dotted:
+                    del metadata[key]
+            else:
+                metadata["evalContext"] = {
+                    key.removeprefix(prefix): _decode_metadata_value(metadata[key])
+                    for key in dotted
+                }
     if _privacy_violation([data, expected, metadata]):
         raise _InvalidItem("privacy violation")
     if not _scorable(expected):

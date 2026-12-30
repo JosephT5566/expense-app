@@ -21,7 +21,12 @@ from test_tracing import capture as capture
 from semantic_entry import tracing
 from semantic_entry.conversation_io import messages
 from semantic_entry.dataset_trace import build_dataset_trace
-from semantic_entry.eval_langfuse import _read_dataset, main
+from semantic_entry.eval_langfuse import (
+    _dataset_case,
+    _InvalidItem,
+    _read_dataset,
+    main,
+)
 from semantic_entry.evaluation import COMMON, DERIVED, score_case
 from semantic_entry.normalize import normalize_extraction
 from semantic_entry.server import create_app
@@ -1406,3 +1411,113 @@ def test_runner_rejects_invalid_eval_context_privacy_and_today() -> None:
         assert "gmail.com" not in reason
         assert "2026-99-99" not in reason
     assert main(["check", "--dataset-name", "bank"], client=client, env={}) != 0
+
+
+@pytest.mark.parametrize("encoded", [False, True])
+def test_runner_flattened_context_scores_dinner(encoded: bool) -> None:
+    context = _eval_context_two()
+    context["categories"] = [
+        {"id": f"{i:08d}-1111-4111-8111-111111111111", "name": name}
+        for i, name in enumerate(("早餐", "午餐", "晚餐"), 5)
+    ]
+    dinner = context["categories"][2]["id"]
+    metadata = {
+        "referenceDate": "2026-12-30",
+        "scope.version": "5.3.0",
+        "resourceAttributes.service.name": "unknown_service:python",
+        **{
+            f"evalContext.{k}": json.dumps(v) if encoded else v
+            for k, v in context.items()
+        },
+    }
+    expected = {
+        "status": "valid",
+        "fields": {
+            "amount": 385,
+            "currency": "TWD",
+            "scope": "personal",
+            "category_id": dinner,
+            "ts": "2026-12-29T16:00:00.000Z",
+            "payer_email": "a@example.test",
+            "shares_json": {"a@example.test": 385},
+            "is_settled": True,
+        },
+        "noteContains": ["鹹酥雞"],
+    }
+    item = _make_item(
+        "flat", [{"role": "user", "content": "[analyze] 鹹酥雞385"}], metadata, expected
+    )
+    before = json.dumps(metadata)
+    case = _dataset_case(item, "flat")
+    assert json.dumps(metadata) == before
+    assert case["context"] == {
+        **context,
+        "today": "2026-12-30",
+        "referenceDate": "2026-12-30",
+    }
+    raw = {**RAW, "note": "鹹酥雞", "amount": 385, "categoryId": dinner}
+    scored = score_case(
+        case["expected"], raw, normalize_extraction(raw, case["context"])
+    )
+    assert scored["harnessEligible"]
+    assert scored["harnessFields"] == scored["commonFields"] > 0
+    assert scored["derivedFields"] == scored["derivedTotal"] > 0
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_runner_flattened_context_validation(override: bool) -> None:
+    data: dict[str, Any] = {"text": "晚餐100"}
+    if override:
+        data["context"] = _eval_context_two()
+    metadata: dict[str, Any] = {"referenceDate": "2026-12-30"}
+    for key, value in _eval_context_two().items():
+        metadata[f"evalContext.{key}"] = value
+    for patch, reason in [
+        ({"evalContext.members": None}, "invalid evalContext"),
+        ({"evalContext.categories": "[broken"}, "invalid evalContext"),
+        ({"evalContext.extra": "private@example.org"}, "privacy violation"),
+        (
+            {"evalContext.extra.deep": r'"private\u0040example.org"'},
+            "privacy violation",
+        ),
+    ]:
+        with pytest.raises(_InvalidItem) as exc:
+            _dataset_case(_make_item("bad", data, {**metadata, **patch}), "bad")
+        assert str(exc.value) == reason
+    del metadata["evalContext.categories"]
+    with pytest.raises(_InvalidItem, match="^invalid evalContext$"):
+        _dataset_case(_make_item("partial", data, metadata), "partial")
+
+
+def test_runner_flattened_context_precedence_and_dates() -> None:
+    data: dict[str, Any] = {"text": "晚餐100"}
+    metadata: dict[str, Any] = {
+        "referenceDate": "2026-12-30",
+        "scope.name": "langfuse-sdk",
+        "today": "2026-12-31",
+    }
+
+    def context() -> dict[str, Any]:
+        return _dataset_case(_make_item("dates", data, metadata), "dates")["context"]
+
+    assert len(context()["members"]) == 3
+    assert context()["today"] == "2026-12-30"
+    metadata.update({f"evalContext.{k}": v for k, v in _eval_context_two().items()})
+    metadata["evalContext.extra.deep"] = "kept"
+    assert context()["extra.deep"] == "kept"
+    assert context()["today"] == "2026-12-31"
+    metadata["evalContext.today"] = "bad"
+    with pytest.raises(_InvalidItem, match="missing or invalid referenceDate/today"):
+        context()
+    del metadata["evalContext.today"]
+    data["context"] = {**_eval_context_two(), "categories": []}
+    assert context()["categories"] == []
+    del data["context"]
+    for invalid in (None, {}):
+        metadata["evalContext"] = invalid
+        with pytest.raises(_InvalidItem, match="^invalid evalContext$"):
+            context()
+    metadata["evalContext"] = {**_eval_context_two(), "categories": []}
+    metadata["evalContext.extra.deep"] = "ignored@example.org"
+    assert context()["categories"] == []
+    assert "extra.deep" not in context()
