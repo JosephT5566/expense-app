@@ -1,4 +1,4 @@
-// Service deadlines in services/semantic-entry/semantic_entry/graph.py:44 and :47.
+// Service deadlines in services/semantic-entry/semantic_entry/flows/runtime.py:47 and :50.
 // Keep these constants in sync when changing the service deadlines.
 export const SERVICE_TEXT_DEADLINE_MS = 30_000;
 export const SERVICE_IMAGE_DEADLINE_MS = 85_000;
