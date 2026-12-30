@@ -2,7 +2,7 @@
 
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any, TypedDict
+from typing import Any
 
 from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
@@ -23,9 +23,12 @@ from .drafts import (
     parse_raw_extraction,
 )
 from .errors import SemanticError, log_failure
-from .graph import Dependencies, input_hash_v4, invoke
+from .flows.runtime import Dependencies as Dependencies
+from .flows.runtime import DraftState as DraftState
+from .flows.runtime import input_hash_v4 as input_hash_v4
+from .graph import invoke
 from .history_tool import HistoryTool, references_history
-from .images import ImageMetadata, download_verified, read_verified_metadata
+from .images import download_verified, read_verified_metadata
 from .provider_stream import AnalysisCallback
 from .same_split import history_applies, prepare_history
 from .tracing import (
@@ -76,18 +79,6 @@ def selected_receipt(
         if field in adjusted:
             d[field] = adjusted[field]
     return d, trusted, custom
-
-
-class DraftState(TypedDict, total=False):
-    user: JSON
-    context: JSON
-    images: list[ImageMetadata]
-    digest: str
-    extraction: JSON
-    originals: dict[str, JSON]
-    raw: JSON
-    expenses: list[JSON]
-    result: JSON
 
 
 async def invoke_v3(
