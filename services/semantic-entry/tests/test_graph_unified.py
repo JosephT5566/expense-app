@@ -3,12 +3,12 @@
 import asyncio
 import json
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 from conftest import RAW, REQUEST, REQUEST_ID, ROW
-from fakes_v3 import IMAGE_REQUEST, PATH, client_draft, make_setup
+from fakes_v3 import IMAGE_REQUEST, PATH, client_draft, make_setup, raw_draft
 from test_multi_text import ANALYZE, ITEMS
 from test_resume import ask
 from test_resume import routed as routed
@@ -18,7 +18,9 @@ from test_tool_loop import TEXT, receipt_raw
 from test_tracing import capture as capture
 from test_tracing import tag, tree
 
+from semantic_entry import graph
 from semantic_entry.errors import SemanticError
+from semantic_entry.flows import entry
 from semantic_entry.graph import input_hash, input_hash_v4, invoke, invoke_v3
 from semantic_entry.server import create_app
 from semantic_entry.tracing import observe, trace_id
@@ -302,7 +304,7 @@ async def test_failure_logs(
         def fail(status: str) -> None:
             raise failure
 
-        monkeypatch.setattr("semantic_entry.graph.record_result", fail)
+        monkeypatch.setattr("semantic_entry.flows.text_nodes.record_result", fail)
     response = await post(deps, path)
     assert response.status_code == 502 and CANARY not in response.text
     check_error(deps, node, "service_error")
@@ -511,47 +513,152 @@ async def test_shadow_cleanup(outcome: str) -> None:
     assert adapter.persist_expense.await_count == int(outcome == "success")
 
 
+async def test_graph_compatibility(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert graph.__name__ == "semantic_entry.graph"
+    patched = AsyncMock()
+    monkeypatch.setattr(graph, "invoke", patched)
+    deps, _, _ = make_setup()
+    result = await graph.invoke_v3(payload("text"), "auth", deps)
+    assert result["expenses"] == [ROW]
+    patched.assert_not_called()
+
+
+async def test_shadow_multiple_drafts(monkeypatch: pytest.MonkeyPatch) -> None:
+    deps, adapter, _ = make_setup()
+    deps.router_mode = "shadow"
+    completed = asyncio.Event()
+    finish = Mock(wraps=entry.finish_shadow)
+    monkeypatch.setattr(entry, "finish_shadow", finish)
+
+    async def route(*args: Any) -> tuple[str, Payload, Payload]:
+        task = asyncio.current_task()
+        assert task is not None
+        task.add_done_callback(lambda _: completed.set())
+        return "matched", {"raw": RAW, "model": "workers-ai:clairic+clef"}, {}
+
+    async def extract(*args: Any) -> Payload:
+        await completed.wait()
+        return {"raw": ITEMS, "model": "synthetic"}
+
+    deps.route_expense = route
+    deps.extract_entry = extract
+    async with asyncio.timeout(3):
+        result = await invoke_v3(ANALYZE, "auth", deps)
+    assert result["status"] == "drafts" and result["reason"] == "multiple"
+    adapter.persist_expense.assert_not_awaited()
+    adapter.persist_expenses.assert_not_awaited()
+    assert finish.call_args_list[0].args[1] == {"status": "drafts"}
+    [log] = [c.args[0] for c in deps.log.call_args_list if c.args[0]["node"] == "route"]
+    assert log["mode"] == "shadow" and log["reason"] == "matched"
+    assert log["matches"] == dict.fromkeys(
+        "note amount currency ts payer_email scope shares_json category_id".split(),
+        False,
+    )
+
+
 async def test_concurrent_requests_share_dependencies_only() -> None:
     deps, first, _ = make_setup()
     _, second, _ = make_setup()
-    barrier = asyncio.Barrier(2)
     other = {"requestId": "77777777-7777-4777-8777-777777777777", "text": "晚餐120"}
     second.persist_expense.return_value["expense"].update(note="晚餐", amount=120)
     second.load_context.return_value["today"] = "2026-03-02"
     adapters = {"first": first, "second": second}
+    bodies: dict[str, Payload] = {
+        "first": REQUEST,
+        "second": {**other, "action": "analyze"},
+    }
+    for i, path in enumerate(DRAFTS, start=4):
+        adapters[path] = make_setup()[1]
+        bodies[path] = {
+            **payload(path),
+            "requestId": f"{i}0000000-0000-4000-8000-000000000000",
+        }
+    bodies["commit"]["drafts"][0]["note"]["value"] = "車票"
+    adapters["commit"].persist_expenses.return_value["expenses"][0]["note"] = "車票"
+    adapters["receipt"].persist_expense.return_value["expense"]["note"] = "咖啡"
     deps.create_adapter.side_effect = adapters.__getitem__
+    barrier = asyncio.Barrier(len(adapters))
+    text_barrier = asyncio.Barrier(2)
+
+    async def authenticate() -> Payload:
+        await barrier.wait()
+        return {"id": "a", "email": "a@example.test"}
+
+    for adapter in adapters.values():
+        adapter.authenticate.side_effect = authenticate
+
+    async def drafts(body: Payload, context: Payload) -> Payload:
+        draft = raw_draft()
+        draft["note"]["value"] = "咖啡" if body["mode"] == "image" else "便當"
+        return {
+            "raw": {"drafts": [draft], "nonReceiptImages": []},
+            "model": body["mode"],
+        }
 
     async def extract(text: str, context: Payload) -> Payload:
-        await barrier.wait()
+        await text_barrier.wait()
         if text == REQUEST["text"]:
             assert context["referenceDate"] == "2026-03-01"
             return {"raw": RAW, "model": "first"}
         assert text == other["text"] and context["referenceDate"] == "2026-03-02"
         return {"raw": {**RAW, "note": "晚餐", "amount": 120}, "model": "second"}
 
-    deps.extract_entry = extract
-    callbacks = [AsyncMock(), AsyncMock()]
+    deps.extract_drafts.side_effect = drafts
+    deps.extract_entry = AsyncMock(side_effect=extract)
+    callbacks = {token: AsyncMock() for token in bodies}
     async with asyncio.timeout(3):
         results = await asyncio.gather(
-            invoke(REQUEST, "first", deps, callbacks[0]),
-            invoke_v3({**other, "action": "analyze"}, "second", deps, callbacks[1]),
+            *(
+                (invoke if token == "first" else invoke_v3)(
+                    body, token, deps, callbacks[token]
+                )
+                for token, body in bodies.items()
+            )
         )
-    for result, body, token, callback in zip(
-        results, (REQUEST, other), adapters, callbacks, strict=True
-    ):
-        adapter = adapters[token]
-        assert result["requestId"] == body["requestId"]
-        assert result["metadata"]["model"] == token
-        callback.assert_awaited_once_with(
-            {"requestId": body["requestId"], "status": "persisting"}
-        )
-        adapter.persist_expense.assert_awaited_once()
-        rid, digest, expense = adapter.persist_expense.await_args.args
-        assert (rid, digest) == (body["requestId"], input_hash(body))
-        assert (
-            expense["note"] == adapter.persist_expense.return_value["expense"]["note"]
-        )
+    assert deps.extract_entry.await_count == deps.extract_drafts.await_count == 2
     assert results[0]["expense"] == ROW and results[1]["expenses"][0]["amount"] == 120
+    assert results[2]["expenses"][0]["note"] == "咖啡"
+    assert results[3]["drafts"][0]["note"]["value"] == "便當"
+    assert results[4]["expenses"][0]["note"] == "車票"
+    assert results[4]["metadata"] is None
+    logs = [c.args[0] for c in deps.log.call_args_list]
+    assert {log["requestId"] for log in logs} == {
+        body["requestId"] for body in bodies.values()
+    }
+    for token, result in zip(bodies, results, strict=True):
+        adapter = adapters[token]
+        rid = bodies[token]["requestId"]
+        assert result["requestId"] == rid
+        assert result["status"] == ("drafts" if token == "revise" else "created")
+        if token != "commit":
+            assert result["metadata"]["model"] == (
+                "image" if token == "receipt" else token
+            )
+        assert adapter.consume_quota.await_count == int(token != "commit")
+        assert adapter.persist_expenses.await_count == int(token == "commit")
+        assert adapter.persist_expense.await_count == int(
+            token not in ("revise", "commit")
+        )
+        events = [log["node"] for log in logs if log["requestId"] == rid]
+        assert events == (
+            nodes(token, "off") if token in DRAFTS else ["authenticate", "emit_result"]
+        )
+        if token == "revise":
+            callbacks[token].assert_not_awaited()
+            continue
+        callbacks[token].assert_awaited_once_with(
+            {"requestId": rid, "status": "persisting"}
+        )
+        write = (
+            adapter.persist_expenses if token == "commit" else adapter.persist_expense
+        )
+        identifier, digest, data = write.await_args.args
+        assert identifier == rid
+        if token not in DRAFTS:
+            assert digest == input_hash(REQUEST if token == "first" else other)
+        expense = data[0] if token == "commit" else data
+        saved = result["expense"] if token == "first" else result["expenses"][0]
+        assert expense["note"] == saved["note"]
 
 
 async def test_receipt_history_split() -> None:

@@ -202,7 +202,6 @@ class TextRuntime:
     on_persisting: Callable[[JSON], Awaitable[None]] | None
     on_analysis: AnalysisCallback | None
     on_correction: AnalysisCallback | None
-    record_result: Callable[[str], None]
     retried: bool = False
     streamed_analysis: str = ""
     scheduled_tool: ScheduledExpenseTool | None = None

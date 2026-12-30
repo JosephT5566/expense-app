@@ -1,8 +1,29 @@
-"""Compatibility alias sharing entry globals, including the record_result hook."""
+"""Public compatibility exports for the semantic entry graphs."""
 
-import sys
+from .flows.entry import invoke, invoke_v3
+from .flows.runtime import (
+    Adapter,
+    Dependencies,
+    conversation_payload,
+    input_hash,
+    input_hash_v4,
+    input_hash_v4_json,
+)
+from .flows.runtime import (
+    TextState as State,
+)
+from .flows.text_validation import RETRYABLE_ISSUES, editable_draft
 
-from .flows import entry
-from .flows.entry import *  # noqa: F403
-
-sys.modules[__name__] = entry
+__all__ = [
+    "RETRYABLE_ISSUES",
+    "Adapter",
+    "Dependencies",
+    "State",
+    "conversation_payload",
+    "editable_draft",
+    "input_hash",
+    "input_hash_v4",
+    "input_hash_v4_json",
+    "invoke",
+    "invoke_v3",
+]

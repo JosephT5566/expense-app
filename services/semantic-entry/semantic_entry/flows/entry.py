@@ -6,31 +6,16 @@ from langsmith import tracing_context
 from ..contracts import JSON, parse_request, parse_request_v3
 from ..errors import error_details, log_failure
 from ..provider_stream import AnalysisCallback
-from ..tracing import record_result
 from .draft_graphs import (
     build_commit_subgraph,
     build_receipt_subgraph,
     build_revise_subgraph,
 )
 from .main_graph import build_main_graph
-from .runtime import Adapter as Adapter
-from .runtime import CommonState as CommonState
-from .runtime import Dependencies as Dependencies
-from .runtime import DraftRuntime, TextRuntime, _has_method
-from .runtime import DraftState as DraftState
-from .runtime import RootState as RootState
-from .runtime import TextState as TextState
-from .runtime import conversation_payload as conversation_payload
-from .runtime import input_hash as input_hash
-from .runtime import input_hash_v4 as input_hash_v4
-from .runtime import input_hash_v4_json as input_hash_v4_json
+from .runtime import Dependencies, DraftRuntime, TextRuntime, _has_method, input_hash
 from .shared_nodes import build_history_tool
 from .system_one_nodes import finish_shadow
 from .text_graph import build_text_graph
-from .text_validation import RETRYABLE_ISSUES as RETRYABLE_ISSUES
-from .text_validation import editable_draft as editable_draft
-
-State = TextState
 
 
 async def invoke(
@@ -70,7 +55,6 @@ async def invoke(
         on_persisting=on_persisting,
         on_analysis=on_analysis,
         on_correction=on_correction,
-        record_result=record_result,
     )
     # No checkpointer, persistent state or externally enabled payload tracing.
     try:

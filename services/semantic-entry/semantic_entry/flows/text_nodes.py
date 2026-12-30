@@ -6,6 +6,7 @@ from ..clarification import (
 from ..contracts import JSON
 from ..errors import SemanticError
 from ..scheduled_tool import ScheduledExpenseTool
+from ..tracing import record_result
 from .runtime import TextRuntime, _has_method, conversation_payload
 from .runtime import TextState as State
 from .shared_nodes import persist_uncertain
@@ -139,7 +140,7 @@ async def persist(rt: TextRuntime, state: State) -> JSON:
 
 def emit(rt: TextRuntime, state: State) -> JSON:
     rt.active_node = "emit"
-    rt.record_result(state["result"]["status"])
+    record_result(state["result"]["status"])
     log_truncation(state["result"], state["context"])
     rt.log(
         "emit_result",

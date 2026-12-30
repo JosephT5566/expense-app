@@ -49,7 +49,6 @@ def runtime(path, mode="off"):
             on_persisting=None,
             on_analysis=None,
             on_correction=None,
-            record_result=Mock(),
         )
     return DraftRuntime(request, adapter, deps, time.monotonic(), None, None)
 
@@ -105,20 +104,29 @@ async def test_persisting_callback_error_is_not_a_write_failure(path):
 
 
 @pytest.mark.parametrize("include_mode", [False, True])
-async def test_authenticate(monkeypatch, include_mode):
+@pytest.mark.parametrize("log_success", [False, True])
+async def test_authenticate(monkeypatch, include_mode, log_success):
     rt = runtime("receipt", "shadow")
     correlate = Mock()
     success = Mock()
+    capture = Mock()
+    monkeypatch.setattr(shared_nodes, "capture_request", capture)
     monkeypatch.setattr(shared_nodes, "correlate", correlate)
     node = shared_nodes.authenticate(
-        action="analyze", include_router_mode=include_mode, log_success=success
+        action="analyze",
+        include_router_mode=include_mode,
+        log_success=success if log_success else None,
     )
     user = rt.adapter.authenticate.return_value
     assert await node(rt, {}) == {"user": user}
     assert rt.active_node == "authenticate"
     extra = ("shadow",) if include_mode else ()
     correlate.assert_called_once_with(user, rt.request["requestId"], "analyze", *extra)
-    success.assert_called_once_with()
+    capture.assert_called_once_with(rt.request)
+    if log_success:
+        success.assert_called_once_with()
+    else:
+        success.assert_not_called()
 
 
 @pytest.mark.parametrize("reference", [None, "2020-01-01"])
