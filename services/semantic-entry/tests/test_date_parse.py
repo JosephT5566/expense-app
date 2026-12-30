@@ -1,4 +1,6 @@
-from semantic_entry.date_parse import parse_expense_date
+import pytest
+
+from semantic_entry.date_parse import conversation_date_text, parse_expense_date
 
 
 def test_month_day_this_year_past():
@@ -104,3 +106,88 @@ def test_withdrawn_date_allows_concrete_replacement():
             "kind": "absolute",
             "value": "2026-11-25",
         }
+
+
+@pytest.mark.parametrize(
+    "text,today,expected",
+    [
+        (
+            "11/24禮拜二星期二 午餐851",
+            "2026-11-26",
+            {"status": "resolved", "kind": "absolute", "value": "2026-11-24"},
+        ),
+        (
+            "禮拜二星期二 11/24 午餐851",
+            "2026-11-26",
+            {"status": "resolved", "kind": "absolute", "value": "2026-11-24"},
+        ),
+        (
+            "2026-11-24禮拜二週二 午餐851",
+            "2026-11-26",
+            {"status": "resolved", "kind": "absolute", "value": "2026-11-24"},
+        ),
+        (
+            "11/29禮拜日星期天 午餐851",
+            "2026-11-29",
+            {"status": "resolved", "kind": "absolute", "value": "2026-11-29"},
+        ),
+        (
+            "前天禮拜二週二 午餐851",
+            "2026-11-26",
+            {"status": "resolved", "kind": "day_before_yesterday", "value": None},
+        ),
+        (
+            "撤回11/24，日期不確定，改成11/25禮拜三星期三 午餐851",
+            "2026-11-26",
+            {"status": "resolved", "kind": "absolute", "value": "2026-11-25"},
+        ),
+    ],
+)
+def test_multi_weekday_all_matching_resolves(text, today, expected):
+    assert parse_expense_date(text, today) == expected
+
+
+@pytest.mark.parametrize(
+    "text,today",
+    [
+        ("11/24禮拜二禮拜三 午餐851", "2026-11-26"),
+        ("11/24禮拜三禮拜二 午餐851", "2026-11-26"),
+        ("禮拜二禮拜三 11/24 午餐851", "2026-11-26"),
+        ("11/24禮拜二禮拜二禮拜三 午餐851", "2026-11-26"),
+        ("11/24禮拜三禮拜四 午餐851", "2026-11-26"),
+        ("11/24禮拜三星期三 午餐851", "2026-11-26"),
+        ("11/24禮拜二禮拜五 午餐851", "2026-11-26"),
+        ("2026-11-24禮拜二禮拜三 午餐851", "2026-11-26"),
+        ("前天禮拜二禮拜三 午餐851", "2026-11-26"),
+        ("11/27禮拜五星期五 午餐851", "2026-11-26"),
+        ("11/31禮拜二星期二 午餐851", "2026-12-01"),
+        ("2026-02-30禮拜二星期二 午餐851", "2026-11-26"),
+        ("撤回11/24，日期不確定，改成11/25禮拜二禮拜三 午餐851", "2026-11-26"),
+    ],
+)
+def test_multi_weekday_conflict_or_invalid_asks(text, today):
+    assert parse_expense_date(text, today) == {
+        "status": "needs_clarification",
+        "kind": "absolute",
+        "value": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "answer,expected",
+    [
+        (
+            "11/24禮拜二星期二",
+            {"status": "resolved", "kind": "absolute", "value": "2026-11-24"},
+        ),
+        (
+            "11/24禮拜二禮拜三",
+            {"status": "needs_clarification", "kind": "absolute", "value": None},
+        ),
+    ],
+)
+def test_multi_weekday_in_history(answer, expected):
+    source = conversation_date_text(
+        "午餐851", [{"question": "這筆支出實際發生在哪一天？", "answer": answer}]
+    )
+    assert parse_expense_date(source, "2026-11-26") == expected

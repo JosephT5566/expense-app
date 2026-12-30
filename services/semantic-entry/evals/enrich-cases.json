@@ -1,0 +1,1552 @@
+[
+	{
+		"id": "unit-price-two-member-default",
+		"group": "unit_price_and_split",
+		"text": "一個人2480，派大付錢",
+		"context": {
+			"today": "2026-11-26",
+			"referenceDate": "2026-11-26",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "演唱會",
+			"amount": 2480,
+			"currency": "TWD",
+			"date": {
+				"kind": "missing",
+				"value": null
+			},
+			"payerId": "b",
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "valid",
+			"fields": {
+				"note": "演唱會",
+				"amount": 4960,
+				"currency": "TWD",
+				"ts": "2026-11-25T16:00:00.000Z",
+				"payer_email": "b@example.test",
+				"scope": "household",
+				"shares_json": {
+					"a@example.test": 2480,
+					"b@example.test": 2480
+				},
+				"category_id": "11111111-1111-4111-8111-111111111111",
+				"is_settled": false
+			}
+		}
+	},
+	{
+		"id": "unit-price-two-member-override-total-basis",
+		"group": "unit_price_and_split",
+		"text": "一個人2480，派大付錢",
+		"context": {
+			"today": "2026-11-26",
+			"referenceDate": "2026-11-26",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "演唱會",
+			"amount": 2480,
+			"currency": "TWD",
+			"date": {
+				"kind": "missing",
+				"value": null
+			},
+			"payerId": "b",
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null,
+			"amountBasis": "total"
+		},
+		"expected": {
+			"status": "valid",
+			"fields": {
+				"note": "演唱會",
+				"amount": 4960,
+				"currency": "TWD",
+				"ts": "2026-11-25T16:00:00.000Z",
+				"payer_email": "b@example.test",
+				"scope": "household",
+				"shares_json": {
+					"a@example.test": 2480,
+					"b@example.test": 2480
+				},
+				"category_id": "11111111-1111-4111-8111-111111111111",
+				"is_settled": false
+			}
+		}
+	},
+	{
+		"id": "unit-price-three-member-unconfirmed",
+		"group": "unit_price_and_split",
+		"text": "演唱會一個人2480，派大付錢",
+		"context": {
+			"today": "2026-11-26",
+			"referenceDate": "2026-11-26",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				},
+				{
+					"id": "c",
+					"email": "c@example.test",
+					"name": "丙"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "演唱會",
+			"amount": 2480,
+			"currency": "TWD",
+			"date": {
+				"kind": "missing",
+				"value": null
+			},
+			"payerId": "b",
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "needs_input",
+			"purpose": "sharedIntent",
+			"issues": [
+				{
+					"field": "sharedIntent",
+					"code": "unconfirmed"
+				},
+				{
+					"field": "amountBasis",
+					"code": "unconfirmed"
+				}
+			],
+			"questionContains": ["一起的支出嗎？"],
+			"questionExcludes": ["個人支出只能記錄你自己的付款"]
+		}
+	},
+	{
+		"id": "unit-price-three-member-two-participants",
+		"group": "unit_price_and_split",
+		"text": "兩個人都有參加，一個人2480，派大付錢",
+		"context": {
+			"today": "2026-11-26",
+			"referenceDate": "2026-11-26",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				},
+				{
+					"id": "c",
+					"email": "c@example.test",
+					"name": "丙"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "活動",
+			"amount": 2480,
+			"currency": "TWD",
+			"date": {
+				"kind": "missing",
+				"value": null
+			},
+			"payerId": "b",
+			"scope": "household",
+			"hasSharedIntent": true,
+			"splitMemberIds": ["a", "b"],
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "valid",
+			"fields": {
+				"note": "活動",
+				"amount": 4960,
+				"currency": "TWD",
+				"ts": "2026-11-25T16:00:00.000Z",
+				"payer_email": "b@example.test",
+				"scope": "household",
+				"shares_json": {
+					"a@example.test": 2480,
+					"b@example.test": 2480
+				},
+				"category_id": "11111111-1111-4111-8111-111111111111",
+				"is_settled": false
+			}
+		}
+	},
+	{
+		"id": "date-month-day-raw-null",
+		"group": "date_parse",
+		"text": "11/24 中午便當110",
+		"context": {
+			"today": "2026-11-26",
+			"referenceDate": "2026-11-26",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "中午便當",
+			"amount": 110,
+			"currency": "TWD",
+			"date": {
+				"kind": "absolute",
+				"value": null
+			},
+			"payerId": null,
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "valid",
+			"fields": {
+				"note": "中午便當",
+				"amount": 110,
+				"currency": "TWD",
+				"ts": "2026-11-23T16:00:00.000Z",
+				"payer_email": "a@example.test",
+				"scope": "personal",
+				"shares_json": {
+					"a@example.test": 110
+				},
+				"category_id": "11111111-1111-4111-8111-111111111111",
+				"is_settled": true
+			}
+		}
+	},
+	{
+		"id": "date-month-day-raw-missing",
+		"group": "date_parse",
+		"text": "11/24 中午便當110",
+		"context": {
+			"today": "2026-11-26",
+			"referenceDate": "2026-11-26",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "中午便當",
+			"amount": 110,
+			"currency": "TWD",
+			"date": {
+				"kind": "missing",
+				"value": null
+			},
+			"payerId": null,
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "valid",
+			"fields": {
+				"note": "中午便當",
+				"amount": 110,
+				"currency": "TWD",
+				"ts": "2026-11-23T16:00:00.000Z",
+				"payer_email": "a@example.test",
+				"scope": "personal",
+				"shares_json": {
+					"a@example.test": 110
+				},
+				"category_id": "11111111-1111-4111-8111-111111111111",
+				"is_settled": true
+			}
+		}
+	},
+	{
+		"id": "date-future-month-day",
+		"group": "date_parse",
+		"text": "11/27 午餐851",
+		"context": {
+			"today": "2026-11-26",
+			"referenceDate": "2026-11-26",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "午餐",
+			"amount": 851,
+			"currency": "TWD",
+			"date": {
+				"kind": "missing",
+				"value": null
+			},
+			"payerId": null,
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "needs_input",
+			"purpose": "date",
+			"issues": [
+				{
+					"field": "date",
+					"code": "invalid"
+				}
+			],
+			"questionContains": ["實際發生在哪一天？"]
+		}
+	},
+	{
+		"id": "date-future-month-day-cross-year",
+		"group": "date_parse",
+		"text": "12/20 午餐851",
+		"context": {
+			"today": "2026-01-05",
+			"referenceDate": "2026-01-05",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "午餐",
+			"amount": 851,
+			"currency": "TWD",
+			"date": {
+				"kind": "missing",
+				"value": null
+			},
+			"payerId": null,
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "needs_input",
+			"purpose": "date",
+			"issues": [
+				{
+					"field": "date",
+					"code": "invalid"
+				}
+			],
+			"questionContains": ["實際發生在哪一天？"]
+		}
+	},
+	{
+		"id": "date-future-full-date",
+		"group": "date_parse",
+		"text": "2026-11-27 午餐851",
+		"context": {
+			"today": "2026-11-26",
+			"referenceDate": "2026-11-26",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "午餐",
+			"amount": 851,
+			"currency": "TWD",
+			"date": {
+				"kind": "missing",
+				"value": null
+			},
+			"payerId": null,
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "needs_input",
+			"purpose": "date",
+			"issues": [
+				{
+					"field": "date",
+					"code": "invalid"
+				}
+			],
+			"questionContains": ["實際發生在哪一天？"]
+		}
+	},
+	{
+		"id": "date-nonexistent-11-31",
+		"group": "date_parse",
+		"text": "11/31 午餐851",
+		"context": {
+			"today": "2026-12-01",
+			"referenceDate": "2026-12-01",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "午餐",
+			"amount": 851,
+			"currency": "TWD",
+			"date": {
+				"kind": "missing",
+				"value": null
+			},
+			"payerId": null,
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "needs_input",
+			"purpose": "date",
+			"issues": [
+				{
+					"field": "date",
+					"code": "invalid"
+				}
+			],
+			"questionContains": ["實際發生在哪一天？"]
+		}
+	},
+	{
+		"id": "date-weekday-mismatch-month-day",
+		"group": "date_parse",
+		"text": "11/24禮拜三 午餐851",
+		"context": {
+			"today": "2026-11-26",
+			"referenceDate": "2026-11-26",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "午餐",
+			"amount": 851,
+			"currency": "TWD",
+			"date": {
+				"kind": "absolute",
+				"value": "2026-11-24"
+			},
+			"payerId": null,
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "needs_input",
+			"purpose": "date",
+			"issues": [
+				{
+					"field": "date",
+					"code": "invalid"
+				}
+			],
+			"questionContains": ["實際發生在哪一天？"]
+		}
+	},
+	{
+		"id": "date-weekday-match-month-day",
+		"group": "date_parse",
+		"text": "11/24禮拜二 午餐851",
+		"context": {
+			"today": "2026-11-26",
+			"referenceDate": "2026-11-26",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "午餐",
+			"amount": 851,
+			"currency": "TWD",
+			"date": {
+				"kind": "missing",
+				"value": null
+			},
+			"payerId": null,
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "valid",
+			"fields": {
+				"note": "午餐",
+				"amount": 851,
+				"currency": "TWD",
+				"ts": "2026-11-23T16:00:00.000Z",
+				"payer_email": "a@example.test",
+				"scope": "personal",
+				"shares_json": {
+					"a@example.test": 851
+				},
+				"category_id": "11111111-1111-4111-8111-111111111111",
+				"is_settled": true
+			}
+		}
+	},
+	{
+		"id": "date-weekday-mismatch-relative",
+		"group": "date_parse",
+		"text": "前天禮拜五 午餐851",
+		"context": {
+			"today": "2026-11-27",
+			"referenceDate": "2026-11-27",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "午餐",
+			"amount": 851,
+			"currency": "TWD",
+			"date": {
+				"kind": "day_before_yesterday",
+				"value": null
+			},
+			"payerId": null,
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "needs_input",
+			"purpose": "date",
+			"issues": [
+				{
+					"field": "date",
+					"code": "invalid"
+				}
+			],
+			"questionContains": ["實際發生在哪一天？"]
+		}
+	},
+	{
+		"id": "date-withdrawn-uncertain-inline",
+		"group": "date_parse",
+		"text": "撤回11/24，日期不確定，午餐851",
+		"context": {
+			"today": "2026-11-26",
+			"referenceDate": "2026-11-26",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "午餐",
+			"amount": 851,
+			"currency": "TWD",
+			"date": {
+				"kind": "absolute",
+				"value": "2026-11-24"
+			},
+			"payerId": null,
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "needs_input",
+			"purpose": "date",
+			"issues": [
+				{
+					"field": "date",
+					"code": "invalid"
+				}
+			],
+			"questionContains": ["實際發生在哪一天？"]
+		}
+	},
+	{
+		"id": "date-withdrawn-uncertain-history",
+		"group": "date_parse",
+		"text": "11/24 中午便當110",
+		"history": [
+			{
+				"question": "這筆支出實際發生在哪一天？本次「今天」固定為 2026-11-26（台灣日期）；也可提供完整年月日。",
+				"answer": "撤回11/24，日期不確定"
+			}
+		],
+		"context": {
+			"today": "2026-11-26",
+			"referenceDate": "2026-11-26",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "中午便當",
+			"amount": 110,
+			"currency": "TWD",
+			"date": {
+				"kind": "absolute",
+				"value": "2026-11-24"
+			},
+			"payerId": null,
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "needs_input",
+			"purpose": "date",
+			"issues": [
+				{
+					"field": "date",
+					"code": "invalid"
+				}
+			],
+			"questionContains": ["實際發生在哪一天？"]
+		}
+	},
+	{
+		"id": "date-withdrawn-then-replaced",
+		"group": "date_parse",
+		"text": "撤回11/24，日期不確定，改成11/25，午餐851",
+		"context": {
+			"today": "2026-11-26",
+			"referenceDate": "2026-11-26",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "午餐",
+			"amount": 851,
+			"currency": "TWD",
+			"date": {
+				"kind": "absolute",
+				"value": "2026-11-24"
+			},
+			"payerId": null,
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "valid",
+			"fields": {
+				"note": "午餐",
+				"amount": 851,
+				"currency": "TWD",
+				"ts": "2026-11-24T16:00:00.000Z",
+				"payer_email": "a@example.test",
+				"scope": "personal",
+				"shares_json": {
+					"a@example.test": 851
+				},
+				"category_id": "11111111-1111-4111-8111-111111111111",
+				"is_settled": true
+			}
+		}
+	},
+	{
+		"id": "date-history-month-day-answer",
+		"group": "date_parse",
+		"text": "午餐851",
+		"history": [
+			{
+				"question": "這筆支出實際發生在哪一天？本次「今天」固定為 2026-11-26（台灣日期）；也可提供完整年月日。",
+				"answer": "11/24"
+			}
+		],
+		"context": {
+			"today": "2026-11-26",
+			"referenceDate": "2026-11-26",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "午餐",
+			"amount": 851,
+			"currency": "TWD",
+			"date": {
+				"kind": "missing",
+				"value": null
+			},
+			"payerId": null,
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "valid",
+			"fields": {
+				"note": "午餐",
+				"amount": 851,
+				"currency": "TWD",
+				"ts": "2026-11-23T16:00:00.000Z",
+				"payer_email": "a@example.test",
+				"scope": "personal",
+				"shares_json": {
+					"a@example.test": 851
+				},
+				"category_id": "11111111-1111-4111-8111-111111111111",
+				"is_settled": true
+			}
+		}
+	},
+	{
+		"id": "date-multi-weekday-consistent-same-day",
+		"group": "multi_weekday",
+		"text": "11/24禮拜二星期二 午餐851",
+		"context": {
+			"today": "2026-11-26",
+			"referenceDate": "2026-11-26",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "午餐",
+			"amount": 851,
+			"currency": "TWD",
+			"date": {
+				"kind": "missing",
+				"value": null
+			},
+			"payerId": null,
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "valid",
+			"fields": {
+				"note": "午餐",
+				"amount": 851,
+				"currency": "TWD",
+				"ts": "2026-11-23T16:00:00.000Z",
+				"payer_email": "a@example.test",
+				"scope": "personal",
+				"shares_json": {
+					"a@example.test": 851
+				},
+				"category_id": "11111111-1111-4111-8111-111111111111",
+				"is_settled": true
+			}
+		}
+	},
+	{
+		"id": "date-multi-weekday-consistent-sunday-variants",
+		"group": "multi_weekday",
+		"text": "11/29禮拜日星期天 午餐851",
+		"context": {
+			"today": "2026-11-29",
+			"referenceDate": "2026-11-29",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "午餐",
+			"amount": 851,
+			"currency": "TWD",
+			"date": {
+				"kind": "absolute",
+				"value": null
+			},
+			"payerId": null,
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "valid",
+			"fields": {
+				"note": "午餐",
+				"amount": 851,
+				"currency": "TWD",
+				"ts": "2026-11-28T16:00:00.000Z",
+				"payer_email": "a@example.test",
+				"scope": "personal",
+				"shares_json": {
+					"a@example.test": 851
+				},
+				"category_id": "11111111-1111-4111-8111-111111111111",
+				"is_settled": true
+			}
+		}
+	},
+	{
+		"id": "date-multi-weekday-consistent-relative",
+		"group": "multi_weekday",
+		"text": "前天禮拜二週二 午餐851",
+		"context": {
+			"today": "2026-11-26",
+			"referenceDate": "2026-11-26",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "午餐",
+			"amount": 851,
+			"currency": "TWD",
+			"date": {
+				"kind": "missing",
+				"value": null
+			},
+			"payerId": null,
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "valid",
+			"fields": {
+				"note": "午餐",
+				"amount": 851,
+				"currency": "TWD",
+				"ts": "2026-11-23T16:00:00.000Z",
+				"payer_email": "a@example.test",
+				"scope": "personal",
+				"shares_json": {
+					"a@example.test": 851
+				},
+				"category_id": "11111111-1111-4111-8111-111111111111",
+				"is_settled": true
+			}
+		}
+	},
+	{
+		"id": "date-multi-weekday-conflict-match-first",
+		"group": "multi_weekday",
+		"text": "11/24禮拜二禮拜三 午餐851",
+		"context": {
+			"today": "2026-11-26",
+			"referenceDate": "2026-11-26",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "午餐",
+			"amount": 851,
+			"currency": "TWD",
+			"date": {
+				"kind": "absolute",
+				"value": "2026-11-24"
+			},
+			"payerId": null,
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "needs_input",
+			"purpose": "date",
+			"issues": [
+				{
+					"field": "date",
+					"code": "invalid"
+				}
+			],
+			"questionContains": ["實際發生在哪一天？"]
+		}
+	},
+	{
+		"id": "date-multi-weekday-conflict-match-second",
+		"group": "multi_weekday",
+		"text": "11/24禮拜三禮拜二 午餐851",
+		"context": {
+			"today": "2026-11-26",
+			"referenceDate": "2026-11-26",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "午餐",
+			"amount": 851,
+			"currency": "TWD",
+			"date": {
+				"kind": "absolute",
+				"value": "2026-11-24"
+			},
+			"payerId": null,
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "needs_input",
+			"purpose": "date",
+			"issues": [
+				{
+					"field": "date",
+					"code": "invalid"
+				}
+			],
+			"questionContains": ["實際發生在哪一天？"]
+		}
+	},
+	{
+		"id": "date-multi-weekday-conflict-all-mismatch",
+		"group": "multi_weekday",
+		"text": "11/24禮拜三禮拜四 午餐851",
+		"context": {
+			"today": "2026-11-26",
+			"referenceDate": "2026-11-26",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "午餐",
+			"amount": 851,
+			"currency": "TWD",
+			"date": {
+				"kind": "absolute",
+				"value": "2026-11-24"
+			},
+			"payerId": null,
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "needs_input",
+			"purpose": "date",
+			"issues": [
+				{
+					"field": "date",
+					"code": "invalid"
+				}
+			],
+			"questionContains": ["實際發生在哪一天？"]
+		}
+	},
+	{
+		"id": "date-multi-weekday-conflict-relative",
+		"group": "multi_weekday",
+		"text": "前天禮拜二禮拜三 午餐851",
+		"context": {
+			"today": "2026-11-26",
+			"referenceDate": "2026-11-26",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "午餐",
+			"amount": 851,
+			"currency": "TWD",
+			"date": {
+				"kind": "absolute",
+				"value": "2026-11-24"
+			},
+			"payerId": null,
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "needs_input",
+			"purpose": "date",
+			"issues": [
+				{
+					"field": "date",
+					"code": "invalid"
+				}
+			],
+			"questionContains": ["實際發生在哪一天？"]
+		}
+	},
+	{
+		"id": "date-multi-weekday-conflict-history",
+		"group": "multi_weekday",
+		"text": "午餐851",
+		"history": [
+			{
+				"question": "這筆支出實際發生在哪一天？本次「今天」固定為 2026-11-26（台灣日期）；也可提供完整年月日。",
+				"answer": "11/24禮拜二禮拜三"
+			}
+		],
+		"context": {
+			"today": "2026-11-26",
+			"referenceDate": "2026-11-26",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "午餐",
+			"amount": 851,
+			"currency": "TWD",
+			"date": {
+				"kind": "absolute",
+				"value": "2026-11-24"
+			},
+			"payerId": null,
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "needs_input",
+			"purpose": "date",
+			"issues": [
+				{
+					"field": "date",
+					"code": "invalid"
+				}
+			],
+			"questionContains": ["實際發生在哪一天？"]
+		}
+	},
+	{
+		"id": "date-multi-weekday-future-date",
+		"group": "multi_weekday",
+		"text": "11/27禮拜五星期五 午餐851",
+		"context": {
+			"today": "2026-11-26",
+			"referenceDate": "2026-11-26",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "午餐",
+			"amount": 851,
+			"currency": "TWD",
+			"date": {
+				"kind": "missing",
+				"value": null
+			},
+			"payerId": null,
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "needs_input",
+			"purpose": "date",
+			"issues": [
+				{
+					"field": "date",
+					"code": "invalid"
+				}
+			],
+			"questionContains": ["實際發生在哪一天？"]
+		}
+	},
+	{
+		"id": "date-multi-weekday-nonexistent-date",
+		"group": "multi_weekday",
+		"text": "11/31禮拜二星期二 午餐851",
+		"context": {
+			"today": "2026-12-01",
+			"referenceDate": "2026-12-01",
+			"currentUserEmail": "a@example.test",
+			"members": [
+				{
+					"id": "a",
+					"email": "a@example.test",
+					"name": "甲"
+				},
+				{
+					"id": "b",
+					"email": "b@example.test",
+					"name": "派大"
+				}
+			],
+			"categories": [
+				{
+					"id": "11111111-1111-4111-8111-111111111111",
+					"name": "其他"
+				}
+			]
+		},
+		"raw": {
+			"note": "午餐",
+			"amount": 851,
+			"currency": "TWD",
+			"date": {
+				"kind": "missing",
+				"value": null
+			},
+			"payerId": null,
+			"scope": "personal",
+			"hasSharedIntent": false,
+			"splitMemberIds": null,
+			"categoryId": "11111111-1111-4111-8111-111111111111",
+			"unsupportedReason": null
+		},
+		"expected": {
+			"status": "needs_input",
+			"purpose": "date",
+			"issues": [
+				{
+					"field": "date",
+					"code": "invalid"
+				}
+			],
+			"questionContains": ["實際發生在哪一天？"]
+		}
+	}
+]
