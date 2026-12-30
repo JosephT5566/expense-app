@@ -5,7 +5,7 @@ description: Implement an `ai-ready` expense-app issue on an isolated branch, ru
 
 # Implement from issue
 
-1. Check the issue has the `ai-ready` label and a complete approval checklist. If not, stop and use issue-enhance. If the issue changed after approval, stop and ask.
+1. Check the issue has the `ai-ready` label. If not, stop and use issue-enhance. If the issue changed after approval, stop and ask.
 2. Read the acceptance criteria, decision log, selected design, and the context files AGENTS.md routes to for this area.
 3. Check dependencies and overlapping open issues or PRs. Create `issue-<number>-<slug>`, in a worktree when another task is running.
 4. Implement only the agreed scope. Follow nearby Svelte and store patterns. Trace mutations through fetchers, stores, and caches.
