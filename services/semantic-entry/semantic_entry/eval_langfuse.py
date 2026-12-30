@@ -816,8 +816,8 @@ def _valid_context(context: Any) -> bool:
         return False
     return all(
         isinstance(c, dict)
-        and UUID.fullmatch(c.get("id") or "")
         and all(isinstance(c.get(k), str) and c[k].strip() for k in ("id", "name"))
+        and UUID.fullmatch(c["id"])
         for c in categories
     )
 
@@ -905,6 +905,15 @@ def _dataset_case(item: Any, item_id: str) -> JSON:
     meta_context = None
     if has_meta_context:
         meta_context = _decode_metadata_value(_item_field(metadata, "evalContext"))
+    elif isinstance(metadata, dict):
+        prefix = "evalContext."
+        meta_context = {
+            key.removeprefix(prefix): _decode_metadata_value(value)
+            for key, value in metadata.items()
+            if isinstance(key, str) and key.startswith(prefix)
+        }
+        has_meta_context = bool(meta_context)
+    if has_meta_context:
         if _privacy_violation(meta_context):
             raise _InvalidItem("privacy violation")
         if not _valid_context(meta_context):
