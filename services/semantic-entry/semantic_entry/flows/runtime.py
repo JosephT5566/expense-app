@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import time
@@ -6,9 +7,12 @@ from dataclasses import dataclass
 from typing import Protocol, TypedDict
 
 from ..contracts import JSON
+from ..history_tool import HistoryTool
 from ..images import ImageMetadata, ImageStore
+from ..prompt import PROMPT_VERSION
 from ..provider_stream import AnalysisCallback
-from ..router import Mode, RouteResult
+from ..router import ROUTER_MODEL, ROUTER_PROMPT_VERSION, Mode, RouteResult
+from ..scheduled_tool import ScheduledExpenseTool
 
 
 class Adapter(Protocol):
@@ -178,3 +182,61 @@ def input_hash_v4(request: JSON, images: list[JSON] | None = None) -> str:
     }
     content = "v4\n" + input_hash_v4_json(payload)
     return hashlib.sha256(content.encode()).hexdigest()
+
+
+def _has_method(obj: object, name: str) -> bool:
+    return hasattr(type(obj), name) or name in getattr(obj, "__dict__", {})
+
+
+@dataclass
+class TextRuntime:
+    request: JSON
+    adapter: Adapter
+    deps: Dependencies
+    start: float
+    version3: bool
+    history_tool: HistoryTool | None
+    scheduled_tool_offered: bool
+    digest: str
+    on_persisting: Callable[[JSON], Awaitable[None]] | None
+    on_analysis: AnalysisCallback | None
+    on_correction: AnalysisCallback | None
+    record_result: Callable[[str], None]
+    retried: bool = False
+    streamed_analysis: str = ""
+    scheduled_tool: ScheduledExpenseTool | None = None
+    active_node: str = "authenticate"
+    shadow: asyncio.Task[tuple[JSON, JSON]] | None = None
+    route_started: float = 0.0
+
+    def elapsed(self) -> int:
+        return int((self.deps.clock() - self.start) * 1000)
+
+    def log(self, node: str, status: str, details: JSON | None = None) -> None:
+        try:
+            if self.deps.log:
+                self.deps.log(
+                    {
+                        "requestId": self.request["requestId"],
+                        "node": node,
+                        "status": status,
+                        "elapsedMs": self.elapsed(),
+                        **(details or {}),
+                    }
+                )
+        except Exception:
+            pass  # Logging must not change accepted writes.
+
+    def metadata(self, extraction: JSON | None = None) -> JSON:
+        e = extraction or {}
+        return {
+            "model": e.get("model", "replay"),
+            "promptVersion": (
+                ROUTER_PROMPT_VERSION
+                if e.get("model") == ROUTER_MODEL
+                else PROMPT_VERSION
+            ),
+            "inputTokens": e.get("inputTokens"),
+            "outputTokens": e.get("outputTokens"),
+            "elapsedMs": self.elapsed(),
+        }
