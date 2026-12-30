@@ -132,18 +132,22 @@ def capture_context(context: dict[str, Any], reference_date: Any) -> None:
             and os.getenv("LANGFUSE_TRACING_ENABLED") == "true"
             and os.getenv("LANGFUSE_LOG_IO") == "true"
         ):
+            members = context.get("members")
+            categories = context.get("categories")
             item.trace.io_context = {
                 "today": context.get("today"),
                 "referenceDate": reference_date,
                 "currentUserEmail": context.get("currentUserEmail"),
-                "members": [
-                    dict(m) for m in context.get("members", []) if isinstance(m, dict)
-                ],
-                "categories": [
-                    dict(c)
-                    for c in context.get("categories", [])
-                    if isinstance(c, dict)
-                ],
+                "members": (
+                    [dict(m) if isinstance(m, dict) else m for m in members]
+                    if isinstance(members, list)
+                    else members
+                ),
+                "categories": (
+                    [dict(c) if isinstance(c, dict) else c for c in categories]
+                    if isinstance(categories, list)
+                    else categories
+                ),
             }
 
 

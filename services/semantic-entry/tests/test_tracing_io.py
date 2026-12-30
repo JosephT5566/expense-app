@@ -73,7 +73,13 @@ def exported(spans, *, expect_converted: bool = False):
             "signed-canary",
         ):
             assert private not in span.to_json()
-        if span is not root or not expect_converted:
+        if span is root and expect_converted:
+            data = json.loads(span.to_json())
+            attrs = data.get("attributes", {})
+            attrs.pop(OUTPUT, None)
+            attrs.pop("langfuse.observation.metadata.evalContext", None)
+            assert "@example.test" not in json.dumps(data)
+        else:
             assert "@example.test" not in span.to_json()
     (output,) = json.loads(generation.attributes[OUTPUT])
     assert output["role"] == "assistant"

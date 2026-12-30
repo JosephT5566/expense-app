@@ -186,6 +186,32 @@ def _root_metadata(span: Any) -> dict[str, Any]:
             "scheduled_created",
         ),
         (
+            "scheduled_recurring_monthly",
+            lambda: {
+                "status": "scheduled_created",
+                "scheduledExpense": {
+                    "id": REAL_EXPENSE_ID,
+                    "owner_email": "alice@real-household.org",
+                    "note": "房租",
+                    "amount": 15000,
+                    "currency": "TWD",
+                    "scope": "household",
+                    "category_id": REAL_CAT_FOOD,
+                    "payer_email": "alice@real-household.org",
+                    "shares_json": {
+                        "alice@real-household.org": 7500,
+                        "bob@real-household.org": 7500,
+                    },
+                    "kind": "recurring",
+                    "scheduled_for": "2026-03-15T00:00:00+08:00",
+                    "recurrence_rule": "monthly",
+                    "recurrence_weekday": None,
+                    "recurrence_month_day": 15,
+                },
+            },
+            "scheduled_created",
+        ),
+        (
             "needs_input",
             lambda: {
                 "status": "needs_input",
@@ -262,10 +288,13 @@ def test_supported_statuses(
                 == "00000005-1111-4111-8111-111111111111"
             )
             assert "recurrence_rule" not in output["fields"]
-        else:
+        elif name == "scheduled_recurring_weekly":
             assert output["fields"]["category_id"] is None
             assert output["fields"]["recurrence_rule"] == "weekly"
             assert output["fields"]["recurrence_weekday"] == 3
+        else:
+            assert output["fields"]["recurrence_rule"] == "monthly"
+            assert output["fields"]["recurrence_month_day"] == 15
     elif expected_status == "needs_input":
         assert output == {"status": "needs_input"}
     elif expected_status == "rejected":
@@ -283,6 +312,14 @@ def test_supported_statuses(
         }
     # Inputs never mutated
     assert req == req_copy and res == res_copy and ctx == ctx_copy
+
+    # Verify runner (_read_dataset -> _dataset_case -> _scorable) accepts every supported status
+    item = FakeDatasetItem(f"item-{name}", "ds-1", "bank", inputs, output, meta)
+    fake_client = FakeLangfuseClient()
+    fake_client.datasets["bank"] = {item.id: item}
+    cases, _, summary = _read_dataset(fake_client.get_dataset("bank"))
+    assert summary == {"validCount": 1, "invalidCount": 0, "invalid": []}, name
+    assert len(cases) == 1 and cases[0]["expected"]["status"] == expected_status
 
 
 def test_complete_draft_converts_to_valid() -> None:
@@ -352,7 +389,7 @@ def test_complete_draft_converts_to_valid() -> None:
     inputs = _inputs_for(req, res, ctx)
     converted = build_dataset_trace(req, res, ctx, inputs)
     assert converted is not None
-    output, _ = converted
+    output, meta = converted
     assert output == {
         "status": "valid",
         "fields": {
@@ -367,6 +404,12 @@ def test_complete_draft_converts_to_valid() -> None:
         },
         "noteContains": ["晚餐"],
     }
+    item = FakeDatasetItem("item-draft", "ds-1", "bank", inputs, output, meta)
+    fake_client = FakeLangfuseClient()
+    fake_client.datasets["bank"] = {item.id: item}
+    cases, _, summary = _read_dataset(fake_client.get_dataset("bank"))
+    assert summary == {"validCount": 1, "invalidCount": 0, "invalid": []}
+    assert len(cases) == 1 and cases[0]["expected"]["status"] == "valid"
 
 
 @pytest.mark.parametrize(
@@ -620,6 +663,73 @@ def test_size_and_truncation_rules() -> None:
     assert converted[0] == {"status": "needs_input"}
 
 
+def test_future_reference_date_falls_back() -> None:
+    req = {"requestId": REQUEST_ID, "action": "analyze", "text": "午餐385"}
+    res = {"status": "created", "expense": _real_row()}
+    inputs = [{"role": "user", "content": "[analyze] 午餐385"}]
+    future_ctx = _real_context(today="2026-03-02", reference_date="2026-03-03")
+    assert build_dataset_trace(req, res, future_ctx, inputs) is None
+    past_ctx = _real_context(today="2026-03-02", reference_date="2026-03-01")
+    converted = build_dataset_trace(req, res, past_ctx, inputs)
+    assert converted is not None and converted[1]["today"] == "2026-03-02"
+
+
+@pytest.mark.parametrize(
+    ("text", "note", "category_name"),
+    [
+        ("午餐 @家裡 385", "午餐", "餐飲"),
+        ("午餐385", "午餐 @家裡", "餐飲"),
+        ("午餐385", "午餐", "餐飲@家裡"),
+    ],
+)
+def test_privacy_check_fallback_on_unredacted_at_token(
+    text: str, note: str, category_name: str
+) -> None:
+    ctx = _real_context(categories=[{"id": REAL_CAT_FOOD, "name": category_name}])
+    req = {"requestId": REQUEST_ID, "action": "analyze", "text": text}
+    res = {"status": "created", "expense": _real_row(note=note)}
+    inputs = _inputs_for(req, res, ctx)
+    assert build_dataset_trace(req, res, ctx, inputs) is None
+
+
+def test_capture_context_preserves_non_dict_entries_and_avoids_aliasing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LANGFUSE_TRACING_ENABLED", "true")
+    monkeypatch.setenv("LANGFUSE_LOG_IO", "true")
+    # Non-dict member or category must not be silently dropped -> build_dataset_trace fails closed
+    for field in ("members", "categories"):
+        bad_ctx = _real_context()
+        bad_ctx[field].append("not-a-dict")
+        with tracing.observe("semantic-entry", client=Mock()) as root:
+            tracing.capture_request({"requestId": REQUEST_ID, "text": "午餐385"})
+            tracing.capture_context(bad_ctx, "2026-03-02")
+            assert root.trace is not None and root.trace.io_context is not None
+            assert "not-a-dict" in root.trace.io_context[field]
+            assert (
+                build_dataset_trace(
+                    {"requestId": REQUEST_ID, "action": "analyze", "text": "午餐385"},
+                    {"status": "created", "expense": _real_row()},
+                    root.trace.io_context,
+                    [{"role": "user", "content": "[analyze] 午餐385"}],
+                )
+                is None
+            )
+
+    # Mutating caller context after capture_context must not mutate stored io_context
+    src = _real_context()
+    with tracing.observe("semantic-entry", client=Mock()) as root:
+        tracing.capture_request({"requestId": REQUEST_ID, "text": "午餐385"})
+        tracing.capture_context(src, "2026-03-02")
+        src["members"][0]["email"] = "mutated@real.org"
+        src["members"].append({"id": "x", "email": "x@real.org", "name": "X"})
+        src["categories"][0]["name"] = "已修改"
+        assert root.trace is not None and root.trace.io_context is not None
+        assert len(root.trace.io_context["members"]) == 2
+        assert root.trace.io_context["members"][0]["email"] == "bob@real-household.org"
+        assert root.trace.io_context["categories"][0]["name"] == "餐飲"
+
+
 # --- 2 & 4 & 5. End-to-end tracing, streaming, cross-midnight, privacy, SDK -> _read_dataset -> score_case ---
 
 
@@ -718,7 +828,13 @@ async def test_e2e_normal_streaming_and_score_case(
             "auth-secret-canary",
         ):
             assert leak not in dumped
-        if span is not root:
+        if span is root:
+            data = json.loads(dumped)
+            attrs = data.get("attributes", {})
+            attrs.pop(OUTPUT_ATTR, None)
+            attrs.pop(f"{META_PREFIX}evalContext", None)
+            assert "@example.test" not in json.dumps(data)
+        else:
             assert "@example.test" not in dumped
 
     # Feed real SDK-exported root directly as an ACTIVE dataset item into _read_dataset + score_case
@@ -839,6 +955,47 @@ async def test_e2e_conversion_error_preserves_conversation_io_and_response(
     assert root.attributes[OUTPUT_ATTR] == gen.attributes[OUTPUT_ATTR]
     assert "referenceDate" not in _root_metadata(root)
     assert all("conversion boom" not in s.to_json() for s in spans)
+
+
+async def test_e2e_root_span_update_error_preserves_conversation_io_and_response(
+    capture: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from langfuse import LangfuseSpan
+
+    app, collect, _, _, _ = await _make_client(capture, monkeypatch)
+    orig_update = LangfuseSpan.update
+    io_updates = 0
+
+    def failing_update(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal io_updates
+        if "input" in kwargs or "output" in kwargs:
+            io_updates += 1
+            raise RuntimeError("root update boom")
+        return orig_update(self, *args, **kwargs)
+
+    monkeypatch.setattr(LangfuseSpan, "update", failing_update)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://localhost",
+        headers={
+            "Authorization": "Bearer auth-secret",
+            "Accept": "application/json; semantic-version=3",
+            "X-Semantic-Conversation": str(uuid4()),
+        },
+    ) as http:
+        resp = await http.post(POST, json={**REQUEST, "action": "analyze"})
+        assert resp.status_code == 200 and resp.json()["status"] == "created"
+
+    assert io_updates == 1
+    spans = collect()
+    root = spans[0]
+    (gen,) = [s for s in spans if s.name == "conversation-io"]
+    assert INPUT_ATTR not in root.attributes and OUTPUT_ATTR not in root.attributes
+    assert INPUT_ATTR in gen.attributes and OUTPUT_ATTR in gen.attributes
+    (gen_output,) = json.loads(gen.attributes[OUTPUT_ATTR])
+    assert gen_output["role"] == "assistant"
+    assert json.loads(gen_output["content"].splitlines()[-1])["status"] == "created"
+    assert all("root update boom" not in s.to_json() for s in spans)
 
 
 async def test_e2e_image_commit_and_cancelled_stream(

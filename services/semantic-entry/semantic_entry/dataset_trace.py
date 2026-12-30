@@ -528,6 +528,8 @@ def build_dataset_trace(
         reference_date = date_only(context.get("referenceDate"))
     except ValueError:
         return None
+    if reference_date > today:
+        return None
 
     clean = make_cleaner(request, result)
     built_context = _build_context(context, clean)
