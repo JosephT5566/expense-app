@@ -241,6 +241,7 @@ async def test_enrich_cases_match_v3_graph_with_fake_adapter(case):
         request["referenceDate"] = case["context"]["referenceDate"]
 
     graph_result = await invoke(request, "synthetic-token", deps, version3=True)
+    assert extract.await_count == 1
 
     expected = case["expected"]
     if expected["status"] == "valid":

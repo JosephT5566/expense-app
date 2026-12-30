@@ -1079,7 +1079,7 @@
 			"amount": 851,
 			"currency": "TWD",
 			"date": {
-				"kind": "missing",
+				"kind": "absolute",
 				"value": null
 			},
 			"payerId": null,
