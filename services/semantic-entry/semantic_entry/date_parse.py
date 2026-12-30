@@ -309,7 +309,7 @@ def parse_expense_date(
         candidates = kept
         for item in dated:
             if item.get("day") is not None and used_weekdays:
-                if item["day"].weekday() not in used_weekdays:
+                if any(w != item["day"].weekday() for w in used_weekdays):
                     return {
                         "status": "needs_clarification",
                         "kind": "absolute",

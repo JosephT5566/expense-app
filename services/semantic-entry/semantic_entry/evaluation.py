@@ -20,6 +20,7 @@ from .clarification import clarification_result
 from .contracts import JSON, parse_request
 from .drafts import expense_from_draft, normalize_draft, parse_raw_extraction
 from .enrich import enrich_extraction
+from .eval_enrich import enrich_main, run_enrich_suite
 from .graph import conversation_payload
 from .history_tool import HistoryTool, references_history
 from .normalize import normalize_extraction
@@ -661,13 +662,16 @@ async def receipt_main(args: argparse.Namespace) -> None:
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("fixture", "live"), default="fixture")
-    parser.add_argument("--suite", choices=("receipt",))
+    parser.add_argument("--suite", choices=("receipt", "enrich"))
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--max-calls", type=int, default=120)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     if args.suite == "receipt":
         await receipt_main(args)
+        return
+    if args.suite == "enrich":
+        await enrich_main(args)
         return
     root = (await asyncio.to_thread(Path(__file__).resolve)).parent.parent
     case_path, cases = load_cases(args.mode)
@@ -768,7 +772,13 @@ async def main() -> None:
             }
         )
     )
-    if result["summary"]["failures"]:
+    enrich_failures = 0
+    if args.mode == "fixture":
+        enrich_result = await run_enrich_suite(
+            args.mode, args.runs, args.max_calls, out / "enrich"
+        )
+        enrich_failures = enrich_result["summary"]["failures"]
+    if result["summary"]["failures"] or enrich_failures:
         raise SystemExit(1)
 
 
