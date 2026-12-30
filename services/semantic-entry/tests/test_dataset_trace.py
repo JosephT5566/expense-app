@@ -1474,6 +1474,10 @@ def test_runner_flattened_context_validation(override: bool) -> None:
         metadata[f"evalContext.{key}"] = value
     for patch, reason in [
         ({"evalContext.members": None}, "invalid evalContext"),
+        (
+            {"evalContext.categories": [{"id": 1, "name": "晚餐"}]},
+            "invalid evalContext",
+        ),
         ({"evalContext.categories": "[broken"}, "invalid evalContext"),
         ({"evalContext.extra": "private@example.org"}, "privacy violation"),
         (
@@ -1518,6 +1522,8 @@ def test_runner_flattened_context_precedence_and_dates() -> None:
         with pytest.raises(_InvalidItem, match="^invalid evalContext$"):
             context()
     metadata["evalContext"] = {**_eval_context_two(), "categories": []}
-    metadata["evalContext.extra.deep"] = "ignored@example.org"
     assert context()["categories"] == []
     assert "extra.deep" not in context()
+    metadata["evalContext.extra.deep"] = "ignored@example.org"
+    with pytest.raises(_InvalidItem, match="^privacy violation$"):
+        context()
