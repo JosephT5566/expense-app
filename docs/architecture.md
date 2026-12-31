@@ -40,7 +40,7 @@ JoPie is a SvelteKit frontend that accesses Supabase directly from the browser. 
 
 ## Startup and authentication
 
-`src/routes/+layout.ts` skips fetching outside the browser. In the browser it gets the Supabase user, then expense categories and the settings allowlist. Its month comes from the `m` query parameter or the current Taiwan month.
+`src/routes/+layout.ts` skips fetching outside the browser. On expense routes in the browser it gets the Supabase user, then expense categories and the settings allowlist. Its month comes from the `m` query parameter or the current Taiwan month.
 
 `src/routes/+layout.svelte` initializes stores from load data, loads the initial month through `ensureMonthLoaded`, which merges it into the store so concurrent neighbouring-month loads are retained, loads pending schedules, and renders navigation and the auth modal. On mount it subscribes to auth changes through `src/lib/supabase/auth.ts`. Sign-out clears expense and scheduled stores, invokes cache cleanup, and navigates home. After navigation other than browser history traversal (`popstate`), the layout scrolls its `main` container to the top.
 
@@ -114,7 +114,7 @@ Mutations use `scheduled-expenses.fetcher.ts`. Approval creates a regular expens
 
 The app uses Tailwind CSS, DaisyUI, Bits UI, and shadcn-svelte primitives. Svelte stores and Svelte 5 runes both appear in the code.
 
-`svelte.config.js` uses `adapter-static`, outputs to `build/`, sets `404.html` as fallback, and applies `BASE_PATH` outside development. Home, summary, settlement, search, and settings page modules export `prerender = true`. There is no explicit `ssr = false` export; browser-only data loading is guarded in the layout.
+`svelte.config.js` uses `adapter-static`, outputs to `build/`, sets `404.html` as fallback, and applies `BASE_PATH` outside development. Home, summary, settlement, search, and settings page modules export `prerender = true`. The OAuth consent page uses a prerendered client shell with `ssr = false`.
 
 `vite.config.ts` configures the JoPie PWA manifest and prompt-based registration behavior. SvelteKit's automatic service-worker registration is disabled so the PWA plugin can manage registration. PWA support and browser caching do not make remote writes available offline.
 
@@ -135,3 +135,11 @@ The semantic fetcher requests version 3 SSE and validates analysis request IDs, 
 ## Bundled icons
 
 `scripts/generate-icon-subset.mjs` extracts the explicit approved Phosphor duotone names plus `logos:google-icon` and `svg-spinners:90-ring-with-bg` from installed development collections. Run `npm run icons:subset` after changing the list and commit `src/lib/icons/iconify-subset.json`. The extractor retains collection dimensions and resolves needed alias parents. `src/lib/icons/register.ts`, imported by the root layout, registers this subset with `addCollection` from `@iconify/svelte/dist/OfflineIcon.svelte`, the same offline renderer used throughout the app. It renders during prerender and has no API loader, so missing names cannot request the Iconify CDN. Full collections are read only by the Node generator. Unit tests scan source icon names, reject legacy prefixes and online renderers, and compare the committed subset with fresh extraction. Unknown categories use `ph:tag-duotone`.
+
+## Read-only MCP service
+
+The semantic-entry FastAPI app optionally serves stateless JSON requests at `/mcp` and `/mcp/` before the catch-all. Each request authenticates independently. There is no shared session, GET stream, LangGraph run or Langfuse trace. The MCP 2.4.1 session manager routes headerless requests through its legacy handshake path and uses discovery for modern clients. To accept both headerless initialization and modern discovery while supporting only 2026-07-28, `semantic_entry/mcp_endpoint.py` uses the SDK modern inbound validator and wire models with a small JSON-RPC dispatcher.
+
+Clients discover Supabase OAuth 2.1 through protected resource metadata. The `/oauth/consent` route retains the header and auth listener while skipping expense initialization, navigation, scheduled refresh and sign-out cache cleanup. Its AuthModal preserves `authorization_id` through Google login using a base-aware in-app return path. The page checks the household allowlist before requesting Supabase OAuth details, displays the client, account and read permission, and requires HTTPS redirects except for loopback HTTP. Approval and denial must match the registered callback origin and pathname. The UI check does not enforce database authorization. Keep MCP disabled until deployment and operator verification. See [operator setup](semantic-entry-deployment.md#read-only-mcp-rollout).
+
+`mcp_auth.py` checks OAuth claims after Supabase authentication. The existing adapter checks household membership and supplies caller-scoped context. Tool listing and execution both enforce the permission declared in `query_tools.py`. Only `expenses:read` exists. A future draft permission (#155) needs an explicit new grant decision. The tool schemas, validators and [expense queries](database.md#read-only-expense-queries) are reusable by #153 without HTTP or MCP dispatch.

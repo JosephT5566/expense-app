@@ -1,4 +1,5 @@
 // src/routes/+layout.ts
+import { isConsentRoute } from '$lib/oauth/route';
 import { supabase } from '$lib/supabase/supabaseClient';
 import type { LayoutLoad } from './$types';
 import { browser } from '$app/environment';
@@ -9,12 +10,15 @@ import { getTaiwanMonthKey } from '$lib/utils/dates';
 import { LOAD_DEP_KEYS } from '$lib/utils/const';
 import Logger from '$lib/utils/logger';
 
-export const load: LayoutLoad = async ({ depends, url }) => {
+export const load: LayoutLoad = async ({ depends, url, route }) => {
 	if (!browser) {
 		// ssr 下不處理
 		return {};
 	}
 
+	if (isConsentRoute(route.id)) {
+		return {};
+	}
 	const monthKey = url.searchParams.get('m') ?? getTaiwanMonthKey(); // 2025-10
 
 	depends(LOAD_DEP_KEYS.session);

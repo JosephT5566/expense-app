@@ -1,8 +1,10 @@
 <script lang="ts">
+	import { isConsentRoute, listenForExpenses } from '$lib/oauth/route';
 	import '../app.css';
 	import '$lib/icons/register';
 	import { pwaInfo } from 'virtual:pwa-info';
-	import { onMount } from 'svelte';
+	import { page } from '$app/state';
+	import { untrack, onMount } from 'svelte';
 	import { type LayoutData } from './$types';
 	import type { Snippet } from 'svelte';
 	// eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -59,24 +61,33 @@
 		children: Snippet;
 		data: LayoutData;
 	} = $props();
-	const { user, categories, allowedEmails, month } = data ?? {};
+	const consent = $derived(isConsentRoute(page.route.id));
+	function initialize(data: LayoutData) {
+		const { user, categories, allowedEmails, month } = data ?? {};
 
-	// 1) 直接 set，不要在 component 內再發請求
-	setSessionStore(user as AppUser | null);
-	if (categories) {
-		setCategoriesStore(categories);
-	}
-	if (allowedEmails) {
-		setAppSettingStore(allowedEmails);
-	}
+		// 1) 直接 set，不要在 component 內再發請求
+		setSessionStore(user as AppUser | null);
+		if (categories) {
+			setCategoriesStore(categories);
+		}
+		if (allowedEmails) {
+			setAppSettingStore(allowedEmails);
+		}
 
-	// Try to fetch expenses after the user value is set successfully.
-	if (month) {
-		// Merges into the store (keeping neighbouring months that may have finished loading
-		// first) and marks the month as fully loaded.
-		ensureMonthLoaded(month).then(() => {
-			Logger.log('User signed in, the first time we fetch month data for:', month);
-		});
+		// Try to fetch expenses after the user value is set successfully.
+		if (month) {
+			// Merges into the store (keeping neighbouring months that may have finished loading
+			// first) and marks the month as fully loaded.
+			ensureMonthLoaded(month).then(() => {
+				Logger.log('User signed in, the first time we fetch month data for:', month);
+			});
+		}
+	}
+	let wasConsent = untrack(() => consent);
+	if (!wasConsent) {
+		untrack(() => initialize(data));
+	} else {
+		setSessionStore(null);
 	}
 
 	onMount(() => {
@@ -87,13 +98,24 @@
 			window.setTimeout(() => splash.remove(), 250);
 		}
 
+		return startAuthListener();
+	});
+
+	$effect(() => {
+		if (consent) {
+			wasConsent = true;
+		} else if (wasConsent) {
+			untrack(() => initialize(data));
+			wasConsent = false;
+		}
+		return listenForExpenses(consent, () => untrack(startExpenseListeners));
+	});
+	function startExpenseListeners() {
 		const unsubExpenseStore = isDev
 			? expenseItems.subscribe(($items) => {
 					Logger.log('Expenses items changed:', $items);
 				})
 			: null;
-
-		const unsubAuthListener = startAuthListener();
 
 		let activeEmail: string | undefined;
 		let lastRefresh = 0;
@@ -140,10 +162,10 @@
 			document.removeEventListener('visibilitychange', refreshOnReturn);
 			window.removeEventListener('focus', refreshOnReturn);
 			unsubExpenseStore?.();
-			unsubAuthListener?.();
+
 			unsubUser?.();
 		};
-	});
+	}
 </script>
 
 <svelte:head>
@@ -155,7 +177,7 @@
 <div class="flex h-dvh min-h-0 flex-col">
 	<div class="shrink-0"><Header appName="JoPie" /></div>
 	<div class="flex min-h-0 flex-1">
-		<SideNav />
+		{#if !consent}<SideNav />{/if}
 		<main
 			bind:this={mainEl}
 			class={classNames(
@@ -165,7 +187,7 @@
 		>
 			{@render children?.()}
 		</main>
-		<BottomNav />
+		{#if !consent}<BottomNav />{/if}
 	</div>
 </div>
-<AuthModal />
+{#if !consent}<AuthModal />{/if}

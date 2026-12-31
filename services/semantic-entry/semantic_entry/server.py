@@ -136,7 +136,16 @@ def create_app(deps: Dependencies | None = None) -> FastAPI:
                     with suppress(Exception):
                         await asyncio.to_thread(app.state.tracing.shutdown)
 
+    mcp_enabled = os.getenv("MCP_ENABLED", "").lower() in {"1", "true"}
+
     async def endpoint(request: Request) -> Response:
+        if not mcp_enabled and request.url.path in (
+            "/mcp",
+            "/mcp/",
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-protected-resource/mcp",
+        ):
+            return Response(status_code=404)
         return await handle(request, deps or request.app.state.deps)
 
     app = FastAPI(
@@ -171,6 +180,11 @@ def create_app(deps: Dependencies | None = None) -> FastAPI:
         methods=["GET"],
         name="lookup_entry",
     )
+    if mcp_enabled:
+        from .mcp_endpoint import register
+
+        register(app, deps)
+
     # Last route preserves CORS preflight and JSON errors for unknown paths
     # and unsupported methods, including origin checks before route errors.
     app.add_api_route(
