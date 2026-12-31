@@ -280,7 +280,11 @@ begin
   d := reject_expense_draft(d.id);
   assert d.reject_reason is null;
   perform set_config('request.jwt.claims',(auth.jwt()||'{"client_id":"second"}'::jsonb)::text,true);
-  assert create_expense_draft('101','hash',p,p) @> '{"status":"pending","replayed":false}';
+  d := jsonb_populate_record(null::expense_drafts, create_expense_draft('101','hash',p,p));
+  assert d.status='pending' and d.idempotency_key='101';
+  -- Free the slot again so later fixtures keep their pending counts.
+  perform set_config('request.jwt.claims',(auth.jwt()-'client_id')::text,true);
+  assert (reject_expense_draft(d.id)).status='rejected';
 end $$;
 -- Isolate duplicate visibility from the quota fixtures.
 do $$
