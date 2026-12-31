@@ -86,11 +86,22 @@ it('requires one path-safe authorization id', () => {
 		expect(authorizationId(new URL(origin + '/' + query))).toBeNull();
 	}
 });
-it.each(['', 'openid profile email', 'expenses:read', 'phone'])('maps %s to read only', (scope) => {
-	expect(permissions(scope)).toEqual([
-		expect.objectContaining({ title: '唯讀查詢記帳紀錄', tag: '唯讀' })
-	]);
-});
+it.each(['', 'openid profile email', 'expenses:read', 'phone'])(
+	'maps %s to queries and reviewed drafts',
+	(scope) => {
+		expect(permissions(scope)).toEqual([
+			expect.objectContaining({
+				title: '唯讀查詢記帳紀錄',
+				tag: '唯讀',
+				description: expect.not.stringContaining('僅提供唯讀')
+			}),
+			expect.objectContaining({
+				title: '建立草稿支出（需家庭成員審核後才入帳）',
+				tag: '草稿'
+			})
+		]);
+	}
+);
 it('keeps names as text and extracts hostnames', () => {
 	expect(clientInfo(client, redirect_url)).toEqual({
 		name: '<script>',

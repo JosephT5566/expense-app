@@ -21,7 +21,7 @@ from .contracts import JSON
 from .errors import SemanticError
 from .flows.runtime import Dependencies
 from .mcp_auth import Caller, authenticate
-from .query_tools import TOOLS, Tool
+from .query_tools import TOOLS, Permission, Tool
 from .supabase import SupabaseAdapter
 
 VERSION = "2026-07-28"
@@ -59,12 +59,20 @@ async def invoke(
     count = 0
     try:
         async with asyncio.timeout(TIMEOUT):
-            tool.validate(args)
-            context = await caller.db.load_context(caller.user)
             if tool.required_permission not in caller.permissions:
                 status = "forbidden"
                 return tool_result({"untrusted": True, "error": status}, True)
+            issues = tool.validate(args)
+            if issues:
+                status = "invalid_arguments"
+                return tool_result(
+                    {"untrusted": True, "ok": False, "issues": issues}, True
+                )
+            context = await caller.db.load_context(caller.user)
             data = await tool.handler(caller.db, context, args)
+            if data.get("ok") is False:
+                status = "rejected"
+                return tool_result(data, True)
             result = tool_result(data)
             count = data.get("row_count", len(data.get("expenses", [])))
             if "byCurrency" in data:
@@ -178,7 +186,10 @@ async def dispatch(
                         description=t.description,
                         input_schema=t.input_schema,
                         output_schema=t.output_schema,
-                        annotations=types.ToolAnnotations(read_only_hint=True),
+                        annotations=types.ToolAnnotations(
+                            read_only_hint=t.required_permission
+                            == Permission.EXPENSES_READ
+                        ),
                     )
                     for t in TOOLS.values()
                     if t.required_permission in caller.permissions
