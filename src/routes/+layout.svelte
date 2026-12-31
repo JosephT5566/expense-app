@@ -16,7 +16,11 @@
 	import { resolve } from '$app/paths';
 	import type { AppUser } from '$lib/types/user';
 
-	import { setFromLoad as setSessionStore, user as currentUser } from '$lib/stores/session.store';
+	import {
+		accountIdentity,
+		setFromLoad as setSessionStore,
+		user as currentUser
+	} from '$lib/stores/session.store';
 	import { setFromLoad as setCategoriesStore } from '$lib/stores/categories.store';
 	import { setFromLoad as setAppSettingStore } from '$lib/stores/appSetting.store';
 	import {
@@ -128,11 +132,11 @@
 				})
 			: null;
 
-		let activeEmail: string | undefined;
+		let activeIdentity: string | null = null;
 		let lastRefresh = 0;
 		function refreshOnReturn() {
 			if (
-				!activeEmail ||
+				!activeIdentity ||
 				document.visibilityState !== 'visible' ||
 				Date.now() - lastRefresh < 1000
 			) {
@@ -146,15 +150,16 @@
 		window.addEventListener('focus', refreshOnReturn);
 
 		const unsubUser = currentUser.subscribe(($user) => {
-			if (!$user || activeEmail !== $user.email) {
-				if (!$user || activeEmail) {
+			const identity = accountIdentity($user);
+			if (!$user || activeIdentity !== identity) {
+				if (!$user || activeIdentity) {
 					clearAllExpenseDrafts();
 					clearAllScheduledExpenses();
 					void clearAllScheduledExpensesCache();
 				}
-				activeEmail = $user?.email;
+				activeIdentity = identity;
 				lastRefresh = Date.now();
-				if (activeEmail) {
+				if (activeIdentity) {
 					void loadPendingDrafts();
 					void loadPendingScheduledExpenses();
 				}

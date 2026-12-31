@@ -8,7 +8,12 @@ import {
 } from '$lib/data/expense-drafts.fetcher';
 import { forceRefetchMonthlyExpenses } from '$lib/data/expenses.fetcher';
 import { clearMonthlyBalancesCache } from '$lib/cache/monthlyBalances';
-import { markMonthNeedsRevalidation } from './expenses.store';
+import { clearExpenseCacheForMonth } from '$lib/cache/monthlyExpense';
+import {
+	invalidateMonthLoads,
+	markMonthLoaded,
+	markMonthNeedsRevalidation
+} from './expenses.store';
 import { getTaiwanMonthKey } from '$lib/utils/dates';
 import type { ApproveDraftExpenseInput, ExpenseDraftRow } from '$lib/types/expense-draft';
 
@@ -24,7 +29,7 @@ function draftList(fetchRows: () => Promise<ExpenseDraftRow[]>) {
 		if (request) {
 			return request;
 		}
-		if (loaded && !force) {
+		if (loaded && !force && !get(failure)) {
 			return Promise.resolve();
 		}
 		const version = ++revision;
@@ -74,9 +79,21 @@ function draftList(fetchRows: () => Promise<ExpenseDraftRow[]>) {
 		requested: () => loaded || !!request || !!get(failure)
 	};
 }
-const pending = draftList(async () =>
-	(await fetchPendingExpenseDrafts()).filter((d) => Date.parse(d.expires_at) > Date.now())
-);
+const unexpired = (rows: ExpenseDraftRow[]) =>
+	rows.filter((row) => Date.parse(row.expires_at) > Date.now());
+const pending = draftList(async () => unexpired(await fetchPendingExpenseDrafts()));
+let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+pending.rows.subscribe((rows) => {
+	clearTimeout(expiryTimer);
+	if (!rows.length) {
+		return;
+	}
+	const next = Math.min(...rows.map((row) => Date.parse(row.expires_at)));
+	expiryTimer = setTimeout(
+		() => pending.rows.update(unexpired),
+		Math.min(next - Date.now(), 2147483647)
+	);
+});
 const processed = draftList(fetchProcessedExpenseDrafts);
 export const { rows: pendingDrafts, loading: loadingPending, load: loadPendingDrafts } = pending;
 export const {
@@ -85,13 +102,43 @@ export const {
 	load: loadProcessedDrafts
 } = processed;
 export const pendingCount = derived(pendingDrafts, (rows) => rows.length);
-const syncError = writable<string | null>(null);
-export const error = derived(
-	[pending.failure, processed.failure, syncError],
-	(errors) => errors.find(Boolean) ?? null
-);
+export const syncError = writable<string | null>(null);
+export const pendingError = pending.failure;
+export const processedError = processed.failure;
 
-async function review(ids: string[], action: (id: string) => Promise<ExpenseDraftRow>) {
+function replayNotice(
+	row: ExpenseDraftRow,
+	expense?: ApproveDraftExpenseInput,
+	reason?: string | null
+) {
+	const prefix = '此草稿已由其他操作或成員審核，';
+	if (row.status === 'rejected' && (row.reject_reason ?? null) !== (reason?.trim() || null)) {
+		return prefix + '已保留原拒絕原因，本次原因未套用。';
+	}
+	if (
+		row.status === 'approved' &&
+		expense &&
+		(row.note !== expense.note ||
+			row.amount !== expense.amount ||
+			Date.parse(row.ts) !== Date.parse(expense.ts) ||
+			row.category_id !== expense.category_id ||
+			row.payer_email !== expense.payer_email ||
+			Object.keys(row.shares_json).length !== Object.keys(expense.shares_json).length ||
+			Object.entries(expense.shares_json).some(([email, n]) => row.shares_json[email] !== n))
+	) {
+		return prefix + '已保留原入帳內容，本次修改未套用。';
+	}
+	return '';
+}
+
+async function review(
+	ids: string[],
+	action: (id: string) => Promise<ExpenseDraftRow>,
+	expense?: ApproveDraftExpenseInput,
+	reason?: string | null
+) {
+	const notices: string[] = [];
+	const deadlines = new Map(get(pendingDrafts).map((d) => [d.id, Date.parse(d.expires_at)]));
 	const session = generation;
 	const succeeded: string[] = [];
 	const failed: { id: string; message: string }[] = [];
@@ -101,12 +148,28 @@ async function review(ids: string[], action: (id: string) => Promise<ExpenseDraf
 			break;
 		}
 		try {
+			if ((deadlines.get(id) ?? Infinity) <= Date.now()) {
+				failed.push({ id, message: '草稿已過期，無法審核。' });
+				continue;
+			}
 			const row = await action(id);
+			if (session !== generation) {
+				break;
+			}
+			const notice = replayNotice(row, expense, reason);
+			if (notice) {
+				notices.push(notice);
+			}
 			succeeded.push(id);
 			if (row.status === 'approved') {
-				months.add(getTaiwanMonthKey(row.ts));
+				const month = getTaiwanMonthKey(row.ts);
+				invalidateMonthLoads(month);
+				months.add(month);
 			}
 		} catch (e) {
+			if (session !== generation) {
+				break;
+			}
 			failed.push({ id, message: formatDraftRpcError(e) });
 		}
 	}
@@ -118,7 +181,9 @@ async function review(ids: string[], action: (id: string) => Promise<ExpenseDraf
 			months.size ? refreshExpenses(months, session) : undefined
 		]);
 	}
-	return { succeeded, failed };
+	return session === generation
+		? { succeeded, failed, notices }
+		: { succeeded: [], failed: [], notices: [] };
 }
 async function refreshExpenses(months: Set<string>, session: number) {
 	const current = () => generation === session;
@@ -126,9 +191,20 @@ async function refreshExpenses(months: Set<string>, session: number) {
 	const results = await Promise.allSettled([
 		clearMonthlyBalancesCache(),
 		...[...months].map(async (month) => {
-			if (!(await forceRefetchMonthlyExpenses(month, 0, current)) && current()) {
+			try {
+				if (!(await forceRefetchMonthlyExpenses(month, 0, current))) {
+					throw new Error('Month refresh failed');
+				}
+				if (current()) {
+					markMonthLoaded(month);
+				}
+			} catch (error) {
+				if (!current()) {
+					return;
+				}
 				markMonthNeedsRevalidation(month);
-				throw new Error('Month refresh failed');
+				await clearExpenseCacheForMonth(month);
+				throw error;
 			}
 		})
 	]);
@@ -138,17 +214,18 @@ async function refreshExpenses(months: Set<string>, session: number) {
 }
 export const batchApproveDrafts = (ids: string[]) => review(ids, (id) => approveExpenseDraft(id));
 export const batchRejectDrafts = (ids: string[], reason?: string | null) =>
-	review(ids, (id) => rejectExpenseDraft(id, reason));
-async function single(id: string, action: (id: string) => Promise<ExpenseDraftRow>) {
-	const { failed } = await review([id], action);
+	review(ids, (id) => rejectExpenseDraft(id, reason), undefined, reason);
+async function single(result: ReturnType<typeof review>) {
+	const { failed, notices } = await result;
 	if (failed.length) {
 		throw new Error(failed[0].message);
 	}
+	return notices[0] ?? '';
 }
 export const approveDraft = (id: string, expense?: ApproveDraftExpenseInput) =>
-	single(id, (id) => approveExpenseDraft(id, expense));
+	single(review([id], (id) => approveExpenseDraft(id, expense), expense));
 export const rejectDraft = (id: string, reason?: string | null) =>
-	single(id, (id) => rejectExpenseDraft(id, reason));
+	single(batchRejectDrafts([id], reason));
 export function clearAll() {
 	generation++;
 	pending.reset();

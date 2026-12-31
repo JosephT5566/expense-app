@@ -3,21 +3,29 @@
 	import { Button } from '$lib/components/shadcn/button';
 	import { allowedUserInfo, allowedUsers } from '$lib/stores/appSetting.store';
 	import { expenseOptions } from '$lib/stores/categories.store';
-	import { user } from '$lib/stores/session.store';
+	import { accountIdentity, user } from '$lib/stores/session.store';
 	import type { ExpenseDraftRow, ApproveDraftExpenseInput } from '$lib/types/expense-draft';
 	import { editPayload, equalShares, taiwanDay } from './drafts';
-	import { untrack } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	let {
 		draft,
 		count,
+		originalCount,
 		submit,
 		close
 	}: {
 		draft?: ExpenseDraftRow;
 		count: number;
+		originalCount: number;
 		submit: (expense?: ApproveDraftExpenseInput, reason?: string) => Promise<void>;
 		close: () => void;
 	} = $props();
+	const owner = untrack(() => accountIdentity($user));
+	let active = true;
+	const current = () => active && accountIdentity($user) === owner;
+	onDestroy(() => {
+		active = false;
+	});
 	const initial = untrack(() => draft);
 	let note = $state(initial?.note ?? '');
 	let amount = $state(initial?.amount ?? 0);
@@ -25,12 +33,15 @@
 	let category = $state(initial?.category_id ?? '');
 	let payer = $state(initial?.payer_email ?? '');
 	let shares = $state({ ...initial?.shares_json });
+	const removed = $derived(
+		Object.keys(initial?.shares_json ?? {}).filter((email) => !$allowedUsers.includes(email))
+	);
 	let reason = $state('');
 	let busy = $state(false);
 	let message = $state('');
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
-		if (busy) {
+		if (!current() || busy || !count) {
 			return;
 		}
 		busy = true;
@@ -44,7 +55,11 @@
 							category_id: category,
 							payer_email: payer,
 							scope: draft.scope,
-							shares_json: shares
+							shares_json: Object.fromEntries(
+								Object.entries(shares).filter(([email]) =>
+									$allowedUsers.includes(email)
+								)
+							)
 						},
 						$user?.email ?? '',
 						$allowedUsers,
@@ -52,11 +67,17 @@
 					)
 				: undefined;
 			await submit(expense, reason);
-			close();
+			if (current()) {
+				close();
+			}
 		} catch (e) {
-			message = (e as Error).message;
+			if (current()) {
+				message = (e as Error).message;
+			}
 		} finally {
-			busy = false;
+			if (current()) {
+				busy = false;
+			}
 		}
 	}
 </script>
@@ -80,6 +101,9 @@
 			></Dialog.Header
 		>
 		<form onsubmit={save} class="space-y-4 text-sm">
+			{#if !busy && count < originalCount}<p role="alert">
+					部分草稿已由其他成員審核或已過期，剩餘 {count} 筆可審核。
+				</p>{/if}
 			{#if draft}
 				<label>支出說明<input required bind:value={note} /></label>
 				<div class="grid grid-cols-2 gap-3">
@@ -108,6 +132,9 @@
 					></label
 				>
 				{#if draft.scope === 'household'}
+					{#if removed.length}<p role="alert">
+							已移除不在家庭中的成員（{removed.join('、')}），請重新確認分攤金額。
+						</p>{/if}
 					<label
 						>付款人<select bind:value={payer}
 							>{#each $allowedUsers as email (email)}<option value={email}
@@ -119,7 +146,8 @@
 						自訂分攤<Button
 							type="button"
 							variant="outline"
-							onclick={() => (shares = equalShares(amount, Object.keys(shares)))}
+							onclick={() =>
+								(shares = equalShares(amount, Object.keys(shares), $allowedUsers))}
 							>平均分攤</Button
 						>
 					</div>
@@ -155,7 +183,10 @@
 			{#if message}<p role="alert" class="text-red-600">{message}</p>{/if}
 			<div class="flex justify-end gap-2">
 				<Button type="button" variant="outline" disabled={busy} onclick={close}>取消</Button
-				><Button type="submit" disabled={busy} variant={draft ? 'default' : 'destructive'}
+				><Button
+					type="submit"
+					disabled={busy || !count}
+					variant={draft ? 'default' : 'destructive'}
 					>{draft ? '儲存並通過' : '確認拒絕'}</Button
 				>
 			</div>

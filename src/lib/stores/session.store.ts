@@ -12,3 +12,7 @@ export function setFromLoad(u: AppUser | null) {
 export function reset() {
 	user.set(null);
 }
+
+export function accountIdentity(account: { id?: string; email: string } | null) {
+	return account?.id ?? account?.email ?? null;
+}

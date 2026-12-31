@@ -9,11 +9,15 @@ const api = vi.hoisted(() => ({
 	formatDraftRpcError: vi.fn(() => '已過期'),
 	clearMonthlyBalancesCache: vi.fn(),
 	forceRefetchMonthlyExpenses: vi.fn(),
+	clearExpenseCacheForMonth: vi.fn(),
+	invalidateMonthLoads: vi.fn(),
+	markMonthLoaded: vi.fn(),
 	markMonthNeedsRevalidation: vi.fn()
 }));
 vi.mock('$lib/data/expense-drafts.fetcher', () => api);
 vi.mock('$lib/data/expenses.fetcher', () => api);
 vi.mock('$lib/cache/monthlyBalances', () => api);
+vi.mock('$lib/cache/monthlyExpense', () => api);
 vi.mock('./expenses.store', () => api);
 const row = { id: 'a', expires_at: '2099-01-01', ts: '2025-01-31T16:00:00Z' };
 beforeEach(() => {
@@ -68,7 +72,10 @@ it.each([true, false])('continues after a failed batch item (approve=%s)', async
 	const result = await (approve
 		? store.batchApproveDrafts(ids)
 		: store.batchRejectDrafts(ids, 'reason'));
-	expect(result).toEqual({ succeeded: ['b', 'c'], failed: [{ id: 'a', message: '已過期' }] });
+	expect(result).toMatchObject({
+		succeeded: ['b', 'c'],
+		failed: [{ id: 'a', message: '已過期' }]
+	});
 	expect(api.fetchPendingExpenseDrafts).toHaveBeenCalledTimes(1);
 	expect(api.forceRefetchMonthlyExpenses).toHaveBeenCalledTimes(approve ? 1 : 0);
 	expect(api.clearMonthlyBalancesCache).toHaveBeenCalledTimes(approve ? 1 : 0);
@@ -80,13 +87,14 @@ it('separates sync failures from successful approvals', async () => {
 	api.forceRefetchMonthlyExpenses.mockResolvedValueOnce(false);
 	await store.approveDraft('a');
 	expect(api.markMonthNeedsRevalidation).toHaveBeenCalledWith('2025-02');
-	expect(get(store.error)).toContain('已入帳');
+	expect(api.clearExpenseCacheForMonth).toHaveBeenCalledWith('2025-02');
+	expect(get(store.syncError)).toContain('已入帳');
 });
 it('drops outstanding results on sign-out and resets errors and history', async () => {
 	api.fetchPendingExpenseDrafts.mockRejectedValueOnce(new Error());
 	api.fetchProcessedExpenseDrafts.mockResolvedValueOnce([row]);
 	await Promise.all([store.loadPendingDrafts(), store.loadProcessedDrafts()]);
-	expect(get(store.error)).toBeTruthy();
+	expect(get(store.pendingError)).toBeTruthy();
 	expect(get(store.processedDrafts)).toHaveLength(1);
 	api.fetchPendingExpenseDrafts.mockResolvedValueOnce([row]);
 	const pending = store.loadPendingDrafts();
@@ -95,7 +103,7 @@ it('drops outstanding results on sign-out and resets errors and history', async 
 	expect(get(store.pendingCount)).toBe(0);
 	expect(get(store.processedDrafts)).toEqual([]);
 	expect(get(store.loadingPending)).toBe(false);
-	expect(get(store.error)).toBeNull();
+	expect(get(store.pendingError)).toBeNull();
 });
 it('does not let a stale query restore a reviewed row', async () => {
 	let finish!: (rows: (typeof row)[]) => void;
@@ -105,4 +113,96 @@ it('does not let a stale query restore a reviewed row', async () => {
 	finish([row]);
 	await old;
 	expect(get(store.pendingCount)).toBe(0);
+});
+it('drops late RPC results and stops the batch on account replacement', async () => {
+	const result = store.batchApproveDrafts(['a', 'b']);
+	store.clearAll();
+	expect(await result).toEqual({ succeeded: [], failed: [], notices: [] });
+	expect(api.approveExpenseDraft).toHaveBeenCalledTimes(1);
+	expect(api.invalidateMonthLoads).not.toHaveBeenCalled();
+	expect(api.fetchPendingExpenseDrafts).not.toHaveBeenCalled();
+});
+it('invalidates persistent months even on thrown refresh errors and tolerates deletion failure', async () => {
+	api.forceRefetchMonthlyExpenses.mockRejectedValueOnce(new Error());
+	api.clearExpenseCacheForMonth.mockRejectedValueOnce(new Error());
+	expect((await store.batchApproveDrafts(['a', 'b'])).succeeded).toEqual(['a', 'b']);
+	expect(api.clearExpenseCacheForMonth).toHaveBeenCalledWith('2025-02');
+	expect(get(store.syncError)).toBeTruthy();
+	expect(get(store.pendingError)).toBeNull();
+	await store.approveDraft('a');
+	expect(get(store.syncError)).toBeNull();
+});
+it('separates pending and history errors and retries', async () => {
+	api.fetchProcessedExpenseDrafts.mockRejectedValueOnce(new Error());
+	await store.loadProcessedDrafts();
+	expect(get(store.pendingError)).toBeNull();
+	expect(get(store.processedError)).toBeTruthy();
+	api.fetchPendingExpenseDrafts.mockRejectedValueOnce(new Error());
+	await store.loadPendingDrafts();
+	await store.loadProcessedDrafts();
+	expect(get(store.processedError)).toBeNull();
+	expect(get(store.pendingError)).toBeTruthy();
+	await store.loadPendingDrafts();
+	expect(get(store.pendingError)).toBeNull();
+});
+it('prunes at expiry, skips expired batch items and cancels the timer on reset', async () => {
+	vi.useFakeTimers();
+	try {
+		api.fetchPendingExpenseDrafts.mockResolvedValueOnce([
+			row,
+			{ ...row, id: 'b', expires_at: new Date(Date.now() + 100).toISOString() }
+		]);
+		await store.loadPendingDrafts();
+		const batch = store.batchRejectDrafts(['a', 'b']);
+		vi.advanceTimersByTime(100);
+		expect(get(store.pendingCount)).toBe(1);
+		expect(vi.getTimerCount()).toBe(1);
+		expect((await batch).failed[0].id).toBe('b');
+		expect(api.rejectExpenseDraft).toHaveBeenCalledTimes(1);
+		api.fetchPendingExpenseDrafts.mockResolvedValueOnce([row]);
+		await store.loadPendingDrafts({ force: true });
+		store.clearAll();
+		expect(vi.getTimerCount()).toBe(0);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+const edit = {
+	note: '茶',
+	amount: 5,
+	ts: row.ts,
+	category_id: 'c',
+	payer_email: 'a',
+	shares_json: { a: 2, b: 3 },
+	scope: 'household' as const,
+	currency: 'TWD' as const
+};
+it.each([
+	{ note: '飯' },
+	{ amount: 4 },
+	{ ts: '2025-02-02' },
+	{ category_id: 'd' },
+	{ payer_email: 'b' },
+	{ shares_json: { a: 3, b: 2 } }
+])('reports retained approval for %j', async (difference) => {
+	api.approveExpenseDraft.mockResolvedValueOnce({
+		...row,
+		...edit,
+		status: 'approved',
+		...difference
+	});
+	expect(await store.approveDraft('a', edit)).toContain('保留原入帳內容');
+});
+it('compares instants, unordered shares and trimmed rejection reasons on replay', async () => {
+	api.approveExpenseDraft.mockResolvedValueOnce({
+		...row,
+		...edit,
+		status: 'approved',
+		ts: '2025-02-01T00:00:00+08:00',
+		shares_json: { b: 3, a: 2 }
+	});
+	expect(await store.approveDraft('a', edit)).toBe('');
+	api.rejectExpenseDraft.mockResolvedValue({ ...row, status: 'rejected', reject_reason: '舊' });
+	expect(await store.rejectDraft('a', ' 舊 ')).toBe('');
+	expect(await store.rejectDraft('a', '新')).toContain('保留原拒絕原因');
 });

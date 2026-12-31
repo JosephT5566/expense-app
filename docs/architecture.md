@@ -41,9 +41,9 @@ JoPie is a SvelteKit frontend that accesses Supabase directly from the browser. 
 
 ## MCP draft inbox
 
-The signed-in home bell, navigation badges, settings and inbox share `expense-drafts.store.ts`. Pending drafts refresh on login, visible return, focus, bell opening and navigation to home, settings or the inbox. Sign-out clears in-memory drafts. The bell links to a pending card with `?highlight=<id>` or to `?tab=history` for the latest 50 reviewed drafts. The client displays the creator and a generic MCP label.
+The signed-in home bell, navigation badges, settings and inbox share `expense-drafts.store.ts`. Pending drafts refresh on login, visible return, focus, bell opening and navigation to home, settings or the inbox. Account changes clear drafts and review state. A timer removes expired pending rows. Pending, history and expense sync errors are independent. The bell links to a pending card with `?highlight=<id>` or to `?tab=history` for the latest 50 reviewed drafts. The client displays the creator and a generic MCP label.
 
-Reviews use the [draft RPCs](database.md#mcp-expense-drafts). Batch reviews call one RPC per draft and report partial failures. Approvals clear monthly balances and refresh each affected Taiwan month once using `forceRefetchMonthlyExpenses`. Edits preserve scope and submit Taiwan midnight.
+Reviews use the [draft RPCs](database.md#mcp-expense-drafts). Batch reviews call one RPC per draft and report partial failures. Approvals clear monthly balances and refresh each affected Taiwan month once using `forceRefetchMonthlyExpenses`. Approval retires older month loads. A failed refresh marks the month for revalidation and attempts to delete its persistent cache. Edits preserve scope and submit Taiwan midnight. If a replay returns different edits or a different rejection reason, the inbox reports that the earlier result was retained.
 
 ## Startup and authentication
 

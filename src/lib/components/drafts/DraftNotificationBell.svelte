@@ -8,7 +8,7 @@
 		pendingDrafts,
 		loadingPending,
 		loadPendingDrafts,
-		error
+		pendingError
 	} from '$lib/stores/expense-drafts.store';
 	import DraftBadge from './DraftBadge.svelte';
 	import { money, source } from './drafts';
@@ -62,7 +62,7 @@
 					><Icon icon="ph:x-duotone" width={20} /></button
 				>
 			</header>
-			{#if $error}<p role="alert" class="px-4 text-red-600">{$error}</p>{/if}
+			{#if $pendingError}<p role="alert" class="px-4 text-red-600">{$pendingError}</p>{/if}
 			{#each $pendingDrafts.slice(0, 3) as d (d.id)}
 				<a
 					href={resolve(`/drafts?highlight=${encodeURIComponent(d.id)}`)}
@@ -81,15 +81,14 @@
 						<p class="mt-1 text-xs opacity-75 [overflow-wrap:anywhere]">
 							{source(d, $allowedUserInfo, true)}
 						</p>
-						{#if d.possible_duplicate}<span class="text-xs text-amber-700"
-								>可能重複</span
+						{#if d.possible_duplicate}<span class="text-xs draft-badge">可能重複</span
 							>{/if}
 					</div>
 				</a>
 			{:else}
-				{#if $loadingPending}<p class="p-4 text-center">載入中…</p>{:else if !$error}<p
-						class="p-4 text-center"
-					>
+				{#if $loadingPending}<p class="p-4 text-center">
+						載入中…
+					</p>{:else if !$pendingError}<p class="p-4 text-center">
 						目前沒有待審核草稿
 					</p>{/if}
 			{/each}

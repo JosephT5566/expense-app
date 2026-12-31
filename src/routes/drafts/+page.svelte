@@ -1,38 +1,81 @@
 <script lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import { page } from '$app/state';
 	import { resolve } from '$app/paths';
-	import { tick } from 'svelte';
+	import { onMount } from 'svelte';
 	import Icon from '@iconify/svelte/dist/OfflineIcon.svelte';
 	import { Button } from '$lib/components/shadcn/button';
 	import { allowedUserInfo } from '$lib/stores/appSetting.store';
 	import { categoryIconMap, expenseOptions } from '$lib/stores/categories.store';
-	import { user } from '$lib/stores/session.store';
+	import { accountIdentity, user } from '$lib/stores/session.store';
 	import {
 		pendingDrafts,
 		pendingCount,
 		processedDrafts,
 		loadingPending,
 		loadingProcessed,
-		error,
+		pendingError,
+		processedError,
+		syncError,
 		loadProcessedDrafts,
 		approveDraft,
 		rejectDraft,
 		batchApproveDrafts,
 		batchRejectDrafts
 	} from '$lib/stores/expense-drafts.store';
-	import { money, source, time, taiwanDay } from '$lib/components/drafts/drafts';
+	import {
+		liveTargets,
+		scheduleHighlight,
+		money,
+		source,
+		time,
+		taiwanDay
+	} from '$lib/components/drafts/drafts';
 	import ReviewDialog from '$lib/components/drafts/ReviewDialog.svelte';
 	import type { ExpenseDraftRow, ApproveDraftExpenseInput } from '$lib/types/expense-draft';
 
 	const history = $derived(page.url.searchParams.get('tab') === 'history');
-	const highlight = $derived(page.url.searchParams.get('highlight'));
+	let dismissedUrl = $state<URL | null>(null);
+	const highlight = $derived(
+		page.url === dismissedUrl ? null : page.url.searchParams.get('highlight')
+	);
+	const listError = $derived(history ? $processedError : $pendingError);
 	const rows = $derived(history ? $processedDrafts : $pendingDrafts);
 	let selecting = $state(false);
 	let selected = $state<string[]>([]);
-	const ids = $derived($pendingDrafts.filter((d) => selected.includes(d.id)).map((d) => d.id));
+	const ids = $derived(liveTargets($pendingDrafts, selected));
 	let busy = $state(false);
 	let message = $state('');
-	let dialog = $state<{ draft?: ExpenseDraftRow; ids: string[]; batch: boolean } | null>(null);
+	let dialog = $state<{ draft?: ExpenseDraftRow; id?: string; originalCount: number } | null>(
+		null
+	);
+	const targets = $derived(dialog?.id ? liveTargets($pendingDrafts, [dialog.id]) : ids);
+	let generation = 0;
+	const handled = new SvelteSet<string>();
+	onMount(() => {
+		let previous: string | null = null;
+		const unsubscribe = user.subscribe((account) => {
+			const identity = accountIdentity(account);
+			if (identity === previous) {
+				return;
+			}
+			if (previous !== null) {
+				dismissedUrl = page.url;
+			}
+			previous = identity;
+			generation++;
+			dialog = null;
+			selected = [];
+			selecting = false;
+			busy = false;
+			message = '';
+			handled.clear();
+		});
+		return () => {
+			generation++;
+			unsubscribe();
+		};
+	});
 	const name = (email: string) => $allowedUserInfo[email]?.name ?? email;
 	$effect(() => {
 		if (history && $user) {
@@ -40,10 +83,10 @@
 		}
 	});
 	$effect(() => {
-		if (!history && highlight && rows.some((d) => d.id === highlight)) {
-			const id = 'draft-' + highlight;
-			void tick().then(() =>
-				document.getElementById(id)?.scrollIntoView({ block: 'center' })
+		const id = highlight;
+		if (!history && id && rows.some((d) => d.id === id)) {
+			return scheduleHighlight(id, handled, () =>
+				document.getElementById('draft-' + id)?.scrollIntoView({ block: 'center' })
 			);
 		}
 	});
@@ -53,51 +96,70 @@
 		message = '';
 	}
 	async function batch(targets: string[], reject = false, reason?: string) {
+		const session = generation;
 		busy = true;
 		const notes = new Map(rows.map((d) => [d.id, d.note]));
 		try {
-			const { succeeded, failed } = await (reject
+			const { succeeded, failed, notices } = await (reject
 				? batchRejectDrafts(targets, reason)
 				: batchApproveDrafts(targets));
+			if (session !== generation) {
+				return;
+			}
 			message = [
 				'成功 ' + succeeded.length + ' 筆，失敗 ' + failed.length + ' 筆',
+				...notices,
 				...failed.map((f) => (notes.get(f.id) ?? f.id) + '：' + f.message)
 			].join('\n');
 			selected = failed.map((f) => f.id);
 			selecting = failed.length > 0;
 		} finally {
-			busy = false;
+			if (session === generation) {
+				busy = false;
+			}
 		}
 	}
 	async function submit(expense?: ApproveDraftExpenseInput, reason?: string) {
 		if (!dialog) {
 			return;
 		}
-		const { ids, batch: multiple } = dialog;
-		if (multiple) {
-			return batch(ids, true, reason);
+		const current = liveTargets($pendingDrafts, dialog.id ? [dialog.id] : selected);
+		if (!current.length) {
+			throw new Error('草稿已被審核或已過期。');
 		}
+		if (!dialog.id) {
+			return batch(current, true, reason);
+		}
+		const session = generation;
 		busy = true;
 		message = '';
 		try {
-			if (expense) {
-				await approveDraft(ids[0], expense);
-			} else {
-				await rejectDraft(ids[0], reason);
+			const notice = await (expense
+				? approveDraft(dialog.id, expense)
+				: rejectDraft(dialog.id, reason));
+			if (session === generation) {
+				message = notice;
 			}
 		} finally {
-			busy = false;
+			if (session === generation) {
+				busy = false;
+			}
 		}
 	}
 	async function approve(id: string) {
+		const session = generation;
 		busy = true;
 		message = '';
 		try {
 			await approveDraft(id);
 		} catch (e) {
-			message = (e as Error).message;
+			if (session === generation) {
+				message = (e as Error).message;
+			}
 		} finally {
-			busy = false;
+			if (session === generation) {
+				busy = false;
+			}
 		}
 	}
 </script>
@@ -124,7 +186,8 @@
 			>已處理</a
 		>
 	</nav>
-	{#if $error}<p role="alert" class="text-red-600">{$error}</p>{/if}
+	{#if listError}<p role="alert" class="text-red-600">{listError}</p>{/if}
+	{#if $syncError}<p role="alert">{$syncError}</p>{/if}
 	{#if message}<p role="status" class="card whitespace-pre-line p-3 text-sm">{message}</p>{/if}
 	{#if selecting && !history && $pendingCount}
 		<Button
@@ -138,7 +201,7 @@
 		<article
 			id={'draft-' + d.id}
 			class="card space-y-3 p-4 text-sm"
-			class:ring-2={!history && highlight === d.id}
+			class:draft-highlight={!history && highlight === d.id}
 		>
 			<div class="flex items-center gap-2">
 				{#if selecting && !history}<input
@@ -154,8 +217,7 @@
 				<span class="rounded bg-muted px-2 py-0.5 text-xs"
 					>{d.scope === 'household' ? 'H' : 'P'}</span
 				>
-				{#if history}<strong
-						class={d.status === 'approved' ? 'text-green-700' : 'text-red-600'}
+				{#if history}<strong class="draft-badge"
 						>{d.status === 'approved' ? '已通過' : '已拒絕'}</strong
 					>{/if}
 			</div>
@@ -180,29 +242,29 @@
 				</p>
 				{#if d.reject_reason}<p>拒絕原因：{d.reject_reason}</p>{/if}
 			{:else}
-				{#if d.possible_duplicate}<p class="rounded-lg bg-amber-100 p-3 text-amber-900">
+				{#if d.possible_duplicate}<p class="draft-badge">
 						可能重複：近期已有相似的支出或草稿，請確認後再通過
 					</p>{/if}
 				{#if !selecting}
-					<div class="grid grid-cols-3 gap-2 border-t pt-3">
+					<div class="grid grid-cols-[1fr_auto_1fr] gap-2 border-t pt-3">
 						<Button disabled={busy} onclick={() => approve(d.id)}>通過</Button>
 						<Button
 							disabled={busy}
 							variant="outline"
-							onclick={() => (dialog = { draft: d, ids: [d.id], batch: false })}
-							>修改</Button
+							onclick={() => (dialog = { draft: d, id: d.id, originalCount: 1 })}
+							>修改後通過</Button
 						>
 						<Button
 							disabled={busy}
 							variant="destructive"
-							onclick={() => (dialog = { ids: [d.id], batch: false })}>拒絕</Button
+							onclick={() => (dialog = { id: d.id, originalCount: 1 })}>拒絕</Button
 						>
 					</div>
 				{/if}
 			{/if}
 		</article>
 	{:else}
-		{#if history ? $loadingProcessed : $loadingPending}<p>載入中…</p>{:else if !$error}<p
+		{#if history ? $loadingProcessed : $loadingPending}<p>載入中…</p>{:else if !listError}<p
 				class="card p-8 text-center opacity-75"
 			>
 				{history ? '目前沒有已處理紀錄' : '目前沒有待審核草稿'}
@@ -218,14 +280,16 @@
 			<Button
 				variant="destructive"
 				disabled={busy || !ids.length}
-				onclick={() => (dialog = { ids, batch: true })}>批次拒絕 ({ids.length})</Button
+				onclick={() => (dialog = { originalCount: ids.length })}
+				>批次拒絕 ({ids.length})</Button
 			>
 		</div>
 	{/if}
 </section>
 {#if dialog}<ReviewDialog
 		draft={dialog.draft}
-		count={dialog.ids.length}
+		count={targets.length}
+		originalCount={dialog.originalCount}
 		{submit}
 		close={() => (dialog = null)}
 	/>{/if}

@@ -32,7 +32,8 @@ export function source(
 		time(d.created_at)
 	);
 }
-export function equalShares(amount: number, emails: string[]) {
+export function equalShares(amount: number, selected: string[], allowed: string[]) {
+	const emails = selected.filter((email) => allowed.includes(email));
 	return Object.fromEntries(
 		emails.map((email, i) => [
 			email,
@@ -80,4 +81,23 @@ export function editPayload(
 		currency: 'TWD',
 		ts: midnight(day)
 	};
+}
+
+export function liveTargets(
+	rows: Pick<ExpenseDraftRow, 'id' | 'expires_at'>[],
+	selected: string[]
+) {
+	return rows
+		.filter((d) => selected.includes(d.id) && Date.parse(d.expires_at) > Date.now())
+		.map((d) => d.id);
+}
+export function scheduleHighlight(id: string, handled: Set<string>, scroll: () => void) {
+	if (handled.has(id)) {
+		return;
+	}
+	const frame = requestAnimationFrame(() => {
+		handled.add(id);
+		scroll();
+	});
+	return () => cancelAnimationFrame(frame);
 }

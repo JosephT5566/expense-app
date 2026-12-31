@@ -333,3 +333,38 @@ describe('month snapshots dedupe rows by id', () => {
 		expect(storeRow('oct-1')?.amount).toBe(123);
 	});
 });
+it.each([true, false])(
+	'retires pre-approval snapshots in memory and IndexedDB (old first=%s)',
+	async (oldFirst) => {
+		const month = '2026-10';
+		const old = deferred<PageResult<ExpenseRow>>();
+		const fresh = deferred<PageResult<ExpenseRow>>();
+		fetcher.listExpensesMonthly
+			.mockReturnValueOnce(old.promise)
+			.mockReturnValueOnce(fresh.promise);
+		const staleLoad = loadMonthIntoStore(month);
+		await settle();
+		const version = expensesStore.monthMutationVersion(month);
+		expensesStore.invalidateMonthLoads(month);
+		expect(expensesStore.monthMutationVersion(month)).toBeGreaterThan(version);
+		const refresh = loadMonthIntoStore(month);
+		const finishOld = async () => {
+			old.resolve(page([oct1]));
+			await staleLoad;
+		};
+		const finishFresh = async () => {
+			fresh.resolve(page([oct1, oct2]));
+			await refresh;
+		};
+		if (oldFirst) {
+			await finishOld();
+			await finishFresh();
+		} else {
+			await finishFresh();
+			await finishOld();
+		}
+		expect(storeIds(month)).toEqual(['oct-1', 'oct-2']);
+		expect(idb.set).toHaveBeenCalledTimes(1);
+		expect([...idb.data.values()]).toMatchObject([{ data: [oct1, oct2] }]);
+	}
+);

@@ -144,3 +144,15 @@ body {
 	--color-input: var(--input);
 	--color-ring: var(--ring);
 }
+
+.draft-badge {
+	color: var(--c-text);
+	background: var(--muted);
+	padding: 0.25rem 0.5rem;
+	border-radius: 0.5rem;
+	font-weight: 600;
+}
+.draft-highlight {
+	outline: 2px solid var(--c-text);
+	outline-offset: 2px;
+}
