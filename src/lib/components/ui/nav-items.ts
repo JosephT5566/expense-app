@@ -29,6 +29,7 @@ export function matchNavTab(
 	switch (routeId) {
 		case '/settle':
 		case '/search':
+		case '/drafts':
 		case '/scheduled':
 			return { tab: 'setting', current: 'true' };
 		default:

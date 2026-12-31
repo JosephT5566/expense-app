@@ -1,4 +1,5 @@
 <script lang="ts">
+	import DraftBadge from '$lib/components/drafts/DraftBadge.svelte';
 	import Icon from '@iconify/svelte/dist/OfflineIcon.svelte';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
@@ -30,7 +31,7 @@
 						width={it.key === 'ai-entry' ? 32 : 24}
 						height={it.key === 'ai-entry' ? 32 : 24}
 					/>
-					<span>{it.label}</span>
+					<span>{it.label}</span>{#if it.key === 'setting'}<DraftBadge />{/if}
 				</a>
 			</li>
 		{/each}

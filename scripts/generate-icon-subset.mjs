@@ -8,6 +8,7 @@ export const usedIcons = [
 	'ph:arrow-clockwise-duotone',
 	'ph:backspace-duotone',
 	'ph:beer-bottle-duotone',
+	'ph:bell-duotone',
 	'ph:book-open-duotone',
 	'ph:bread-duotone',
 	'ph:bus-duotone',
@@ -44,6 +45,7 @@ export const usedIcons = [
 	'ph:t-shirt-duotone',
 	'ph:tag-duotone',
 	'ph:toilet-paper-duotone',
+	'ph:tray-duotone',
 	'ph:x-circle-duotone',
 	'ph:x-duotone',
 	'svg-spinners:90-ring-with-bg'

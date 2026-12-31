@@ -1,4 +1,8 @@
 <script lang="ts">
+	import {
+		loadPendingDrafts,
+		clearAll as clearAllExpenseDrafts
+	} from '$lib/stores/expense-drafts.store';
 	import { isConsentRoute, listenForExpenses } from '$lib/oauth/route';
 	import '../app.css';
 	import '$lib/icons/register';
@@ -46,6 +50,13 @@
 			(to?.route.id === '/' || to?.route.id === '/scheduled')
 		) {
 			void loadPendingScheduledExpenses({ force: true });
+		}
+		if (
+			type !== 'enter' &&
+			$currentUser?.email &&
+			['/', '/setting', '/drafts'].includes(to?.route.id ?? '')
+		) {
+			void loadPendingDrafts({ force: true });
 		}
 		if (type !== 'popstate') {
 			mainEl?.scrollTo({ top: 0 });
@@ -128,6 +139,7 @@
 				return;
 			}
 			lastRefresh = Date.now();
+			void loadPendingDrafts({ force: true });
 			void loadPendingScheduledExpenses({ force: true });
 		}
 		document.addEventListener('visibilitychange', refreshOnReturn);
@@ -136,12 +148,14 @@
 		const unsubUser = currentUser.subscribe(($user) => {
 			if (!$user || activeEmail !== $user.email) {
 				if (!$user || activeEmail) {
+					clearAllExpenseDrafts();
 					clearAllScheduledExpenses();
 					void clearAllScheduledExpensesCache();
 				}
 				activeEmail = $user?.email;
 				lastRefresh = Date.now();
 				if (activeEmail) {
+					void loadPendingDrafts();
 					void loadPendingScheduledExpenses();
 				}
 			}

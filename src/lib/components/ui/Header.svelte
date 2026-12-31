@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { page } from '$app/state';
+	import DraftNotificationBell from '$lib/components/drafts/DraftNotificationBell.svelte';
 	import { base } from '$app/paths';
 	import * as sessionStore from '$lib/stores/session.store';
 	import { theme } from '$lib/stores/theme.store';
@@ -23,6 +25,7 @@
 		<button class="text-sm opacity-70" onclick={cycleTheme} aria-label="Switch theme">
 			Theme
 		</button>
+		{#if $user && page.route.id === '/'}<DraftNotificationBell />{/if}
 		{#if $user?.photo_url}
 			<img src={$user.photo_url} alt="avatar" class="w-8 h-8 rounded-full object-cover" />
 		{:else if $user}

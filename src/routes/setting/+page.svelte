@@ -1,4 +1,5 @@
 <script>
+	import DraftBadge from '$lib/components/drafts/DraftBadge.svelte';
 	import Icon from '@iconify/svelte/dist/OfflineIcon.svelte';
 	import { resolve } from '$app/paths';
 	import { signOut } from '$lib/supabase/auth';
@@ -13,6 +14,9 @@
 	<Button href={resolve('/search')} variant="outline" class="justify-center gap-2">
 		<Icon icon="ph:magnifying-glass-duotone" width="24" height="24" />
 		搜尋
+	</Button>
+	<Button href={resolve('/drafts')} variant="outline" class="justify-center gap-2">
+		<Icon icon="ph:tray-duotone" width="24" height="24" /> 草稿收件夾 <DraftBadge />
 	</Button>
 	<Button href={resolve('/scheduled')} variant="outline" class="justify-center gap-2">
 		<Icon icon="ph:calendar-dots-duotone" width="24" height="24" />
