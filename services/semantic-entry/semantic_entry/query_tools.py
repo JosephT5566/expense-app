@@ -164,7 +164,7 @@ TOOLS = {
                     scope=choice("personal", "household"),
                     splitMembers={"type": "array", "items": TEXT},
                     shares=GROUP,
-                    idempotencyKey=TEXT,
+                    idempotencyKey={**TEXT, "maxLength": 200},
                 ),
             },
             closed(
@@ -181,9 +181,9 @@ TOOLS = {
                             amount=AMOUNT,
                             currency=TEXT,
                             ts=TEXT,
-                            payer_email=TEXT,
+                            payer=TEXT,
                             scope=choice("personal", "household"),
-                            shares_json=GROUP,
+                            shares=GROUP,
                             category_id=TEXT,
                         )
                     ),

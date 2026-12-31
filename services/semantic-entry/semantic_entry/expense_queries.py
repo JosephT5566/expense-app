@@ -99,10 +99,7 @@ def project(
     )
 
 
-async def query_expenses(
-    tool: str, db: SupabaseAdapter, context: JSON, args: JSON
-) -> JSON:
-    me = context["currentUserEmail"]
+def member_labels(context: JSON) -> dict[str, str]:
     members = {
         m["email"]: m["name"] if m["name"] and "@" not in m["name"] else m["id"]
         for m in context["members"]
@@ -110,6 +107,14 @@ async def query_expenses(
     # Duplicate labels would overwrite monetary shares in a JSON object.
     if len(set(members.values())) != len(members):
         members = {m["email"]: m["id"] for m in context["members"]}
+    return members
+
+
+async def query_expenses(
+    tool: str, db: SupabaseAdapter, context: JSON, args: JSON
+) -> JSON:
+    me = context["currentUserEmail"]
+    members = member_labels(context)
     categories = {c["id"]: c["name"] for c in context["categories"]}
     settlement = tool == "last_settlement"
     summary = tool == "summarize_spending"

@@ -10,6 +10,7 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from semantic_entry import mcp_auth, mcp_endpoint, tracing
+from semantic_entry.errors import SemanticError
 from semantic_entry.mcp_endpoint import PRM, VERSION
 from semantic_entry.query_tools import TOOLS
 from semantic_entry.server import create_app, environment_dependencies
@@ -148,6 +149,7 @@ class Backend:
 
     async def rpc(self, method="tools/list", params=None, **kwargs):
         headers = {"Authorization": "Bearer " + self.token, **kwargs.pop("headers", {})}
+        headers.setdefault("Content-Type", "application/json")
         params = dict(params or {})
         if method != "initialize":
             params.setdefault("_meta", META)
@@ -157,7 +159,9 @@ class Backend:
                 headers.setdefault("Mcp-Name", params["name"])
         return await self.client.post(
             "/mcp",
-            json={"jsonrpc": "2.0", "method": method, "params": params or {}, "id": 1},
+            content=json.dumps(
+                {"jsonrpc": "2.0", "method": method, "params": params or {}, "id": 1}
+            ),
             headers=headers,
             **kwargs,
         )
@@ -648,6 +652,7 @@ async def proposal(b, **changes):
     )
     result = response.json()["result"]
     data = result["structuredContent"]
+    assert "@" not in response.text
     assert data["untrusted"]
     if not result["isError"]:
         Draft202012Validator(TOOLS["create_expense_draft"].output_schema).validate(data)
@@ -709,13 +714,13 @@ async def test_proposal_normalization(backend):
         shares={"me": 60, OTHER: 41},
     )
     assert duplicate["possibleDuplicate"]
-    assert duplicate["expense"]["payer_email"] == OTHER
-    assert duplicate["expense"]["shares_json"] == {ME: 60, OTHER: 41}
+    assert duplicate["expense"]["payer"] == "甲"
+    assert duplicate["expense"]["shares"] == {"乙": 60, "甲": 41}
     assert (
         json.loads(backend.requests[-1].content)["p_input_hash"] != body["p_input_hash"]
     )
     equal = await proposal(backend, scope="household", splitMembers=["乙", "甲"])
-    assert sorted(equal["expense"]["shares_json"].values()) == [50, 51]
+    assert sorted(equal["expense"]["shares"].values()) == [50, 51]
 
 
 @pytest.mark.parametrize(
@@ -780,9 +785,67 @@ async def test_omitted_date_retry_across_taipei_midnight(backend):
 async def test_small_household_split(backend):
     members = ["me", "甲"]
     equal = await proposal(backend, scope="household", amount=1, splitMembers=members)
-    assert sorted(equal["expense"]["shares_json"].values()) == [0, 1]
+    assert sorted(equal["expense"]["shares"].values()) == [0, 1]
     args = dict(scope="household", amount=1, shares={"me": 1, "甲": 0})
     implicit = await proposal(backend, **args)
     explicit = await proposal(backend, **args, splitMembers=members)
     assert implicit["expense"] == explicit["expense"]
-    assert explicit["expense"]["shares_json"] == {ME: 1, OTHER: 0}
+    assert explicit["expense"]["shares"] == {"乙": 1, "甲": 0}
+
+
+@pytest.mark.parametrize(
+    "field,value,code",
+    [
+        ("amount", 10_000_000_000, "invalid"),
+        ("note", "  \t", "invalid"),
+        ("currency", "TW", "invalid"),
+        ("currency", "ＴＷＤ", "invalid"),
+        ("currency", "USD", "non_twd"),
+        ("idempotencyKey", "k" * 201, "invalid"),
+        *(
+            (field, "\ud800", "invalid")
+            for field in (
+                "note",
+                "category",
+                "payer",
+                "currency",
+                "date",
+                "idempotencyKey",
+                "scope",
+            )
+        ),
+        ("splitMembers", ["\ud800"], "invalid"),
+        ("shares", {"\ud800": 101}, "invalid"),
+        ("extra", "unexpected", "invalid"),
+    ],
+)
+async def test_proposal_issue_codes(backend, field, value, code):
+    data = await proposal(backend, **{field: value})
+    assert data["ok"] is False
+    assert data["issues"] == [
+        {"field": "arguments" if field == "extra" else field, "code": code}
+    ]
+    assert all(r.method == "GET" for r in backend.requests)
+
+
+async def test_missing_proposal_fields(backend):
+    response = await backend.rpc(
+        "tools/call", {"name": "create_expense_draft", "arguments": {}}
+    )
+    data = response.json()["result"]["structuredContent"]
+    assert data["ok"] is False
+    assert data["issues"] == [{"field": key, "code": "missing"} for key in DRAFT]
+
+
+@pytest.mark.parametrize("result", [[], {}])
+async def test_malformed_draft_rpc_result(result):
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=result))
+    async with httpx.AsyncClient(transport=transport) as client:
+        db = SupabaseAdapter(client, "https://db.invalid", "public", {}, "token")
+        with pytest.raises(SemanticError) as err:
+            await db.create_expense_draft("key", "hash", {}, {})
+        assert (err.value.status, err.value.code, err.value.uncertain) == (
+            504,
+            "persist_uncertain",
+            True,
+        )

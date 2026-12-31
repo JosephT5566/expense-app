@@ -235,7 +235,23 @@ class SupabaseAdapter:
             ),
             uncertain=True,
         )
-        return object_(result)
+        try:
+            row = object_(result)
+            required = {
+                "id",
+                "status",
+                "replayed",
+                "possible_duplicate",
+                "shares_json",
+                *expense,
+            }
+            required.discard("is_settled")
+            if not required <= row.keys():
+                raise ValueError
+            object_(row["shares_json"])
+            return row
+        except (ValueError, TypeError):
+            raise SemanticError(504, "persist_uncertain", True) from None
 
     async def persist_expense(
         self, request_id: str, input_hash: str, expense: JSON

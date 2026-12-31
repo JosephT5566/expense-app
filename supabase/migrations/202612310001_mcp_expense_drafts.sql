@@ -2,7 +2,8 @@ begin;
 
 create function public.is_oauth_client_token() returns boolean
 language sql stable set search_path = public, pg_temp as $$
-  select coalesce(auth.jwt(), '{}'::jsonb) ? 'client_id'
+  select coalesce(jsonb_typeof(auth.jwt()->'client_id') = 'string', false)
+    and coalesce(auth.jwt()->>'client_id','') ~ '[^[:space:]]'
 $$;
 
 -- Restrictive policies compose with existing allowlist and owner policies.
@@ -29,6 +30,25 @@ create policy web_delete on public.categories as restrictive for delete
   using (not public.is_oauth_client_token());
 
 -- Preserve signatures, ownership and ACLs. Only the entry guard changes.
+create or replace function public.consume_semantic_entry_quota() returns boolean
+language plpgsql security definer set search_path='' as $$
+declare caller uuid := auth.uid(); affected integer;
+begin
+  if public.is_oauth_client_token() then
+    raise exception 'oauth_client_write_forbidden' using errcode = '42501';
+  end if;
+ if caller is null then raise sqlstate 'PT401' using message='Authentication required'; end if;
+ if not exists(select 1 from public.app_settings where id=true and (auth.jwt()->>'email')=any(allowed_emails)) then
+  raise sqlstate 'PT403' using message='Membership required';
+ end if;
+ insert into public.semantic_entry_quota(user_id,day,count)
+ values(caller,(now() at time zone 'Asia/Taipei')::date,1)
+ on conflict(user_id,day) do update set count=public.semantic_entry_quota.count+1 where public.semantic_entry_quota.count<100;
+ get diagnostics affected = row_count;
+ return affected=1;
+end;
+$$;
+
 CREATE OR REPLACE FUNCTION "public"."fn_insert_expense"("p_ts" timestamp with time zone, "p_payer_email" "public"."citext", "p_amount" numeric, "p_currency" "text", "p_category_id" "uuid", "p_note" "text", "p_shares_json" "jsonb", "p_meta" "jsonb" DEFAULT '{}'::"jsonb", "p_scope" "text" DEFAULT 'household'::"text") RETURNS "uuid"
     LANGUAGE "plpgsql" SECURITY DEFINER
     SET "search_path" TO 'public'
@@ -554,19 +574,22 @@ begin
      client is null or client !~ '[^[:space:]]' then
     raise insufficient_privilege using message='oauth_client_required';
   end if;
-  if nullif(btrim(p_idempotency_key),'') is null or nullif(btrim(p_input_hash),'') is null then
+  if nullif(btrim(p_idempotency_key),'') is null or char_length(p_idempotency_key)>200 or
+     nullif(btrim(p_input_hash),'') is null then
     raise sqlstate 'PT400' using message='Invalid request identity';
+  end if;
+  if jsonb_typeof(p_original_payload) is distinct from 'object' then
+    raise sqlstate 'PT422' using message='Original payload must be an object';
   end if;
   -- One lock across all clients of this user, before replay and both quotas.
   perform pg_advisory_xact_lock(hashtextextended(caller::text,155));
   e := public.validate_draft_expense(p_expense);
   -- Snapshot validated fields independently of subsequent review edits.
-  -- Only a server-day default may omit the date from the request identity.
+  -- Only an explicit date key counts, even if Taipei midnight passed before the RPC.
   fingerprint := jsonb_build_object(
     'note',e.note,'amount',e.amount,'currency',e.currency,'payer_email',e.payer_email,
     'scope',e.scope,'shares_json',e.shares_json,'category_id',e.category_id,
-    'date',case when p_original_payload ?| array['date','ts'] or
-      e.ts <> date_trunc('day',now(),'Asia/Taipei') then (e.ts at time zone 'Asia/Taipei')::date end);
+    'date',case when p_original_payload ? 'date' then (e.ts at time zone 'Asia/Taipei')::date end);
   select * into d from public.expense_drafts
     where created_by=caller and source_client_id=client and idempotency_key=p_idempotency_key;
   if found then
@@ -588,11 +611,11 @@ begin
   duplicate_found := exists(
     select from public.expense_drafts x where x.status='pending' and x.expires_at>now()
       and (x.scope='household' or (e.scope='personal' and x.created_by_email=email))
-      and x.amount=e.amount and x.payer_email=e.payer_email and btrim(x.note)=e.note
+      and x.amount=e.amount and x.currency=e.currency and x.payer_email=e.payer_email and btrim(x.note)=e.note
       and x.ts>=e.ts and x.ts<next_midnight
   ) or exists(
     select from public.expenses x where (x.scope='household' or (e.scope='personal' and x.payer_email=email))
-      and x.amount=e.amount and x.payer_email=e.payer_email and btrim(x.note)=e.note
+      and x.amount=e.amount and x.currency=e.currency and x.payer_email=e.payer_email and btrim(x.note)=e.note
       and x.ts>=e.ts and x.ts<next_midnight
   );
   insert into public.expense_drafts(created_by,created_by_email,source_client_id,idempotency_key,

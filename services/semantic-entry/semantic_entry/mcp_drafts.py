@@ -2,11 +2,13 @@
 
 import hashlib
 import json
+import re
 
-from .contracts import JSON, safe_integer
+from .contracts import JSON, safe_integer, trim
 from .drafts import draft_issues, expense_from_draft, normalize_draft
 from .errors import SemanticError
-from .normalize import resolve_member, split_shares
+from .expense_queries import member_labels
+from .normalize import MAX_EXPENSE_AMOUNT, resolve_member, split_shares
 from .scheduled_tool import _resolve_category_id
 from .supabase import SupabaseAdapter
 
@@ -24,9 +26,22 @@ async def create_expense_draft(db: SupabaseAdapter, ctx: JSON, args: JSON) -> JS
             return ""
         return str(found["email"])
 
+    for field, value in args.items():
+        # Include nested member names and share keys in the UTF-8 check.
+        try:
+            json.dumps(value, ensure_ascii=False).encode()
+        except UnicodeEncodeError:
+            issue(field)
+    if issues:
+        return {"untrusted": True, "ok": False, "issues": issues}
+
+    if not trim(args["note"]):
+        issue("note")
+    if not re.fullmatch(r"[A-Za-z]{3}", args.get("currency", "TWD")):
+        issue("currency")
     if not args["idempotencyKey"].strip():
         issue("idempotencyKey")
-    if not safe_integer(args["amount"], 1):
+    if not safe_integer(args["amount"], 1) or args["amount"] > MAX_EXPENSE_AMOUNT:
         issue("amount")
     category, code = _resolve_category_id(args["category"], ctx)
     if code:
@@ -105,12 +120,22 @@ async def create_expense_draft(db: SupabaseAdapter, ctx: JSON, args: JSON) -> JS
         if exc.status not in (409, 429):
             raise
         return {"untrusted": True, "ok": False, "error": exc.code}
+    labels = member_labels(ctx)
     return dict(
         untrusted=True,
         ok=True,
         id=row["id"],
         status=row["status"],
-        expense={k: row[k] for k in expense if k != "is_settled"},
+        expense={
+            **{
+                k: row[k]
+                for k in ("note", "amount", "currency", "ts", "category_id", "scope")
+            },
+            "payer": labels.get(row["payer_email"], "未知成員"),
+            "shares": {
+                labels.get(k, "未知成員"): v for k, v in row["shares_json"].items()
+            },
+        },
         replayed=row["replayed"],
         possibleDuplicate=row["possible_duplicate"],
     )
