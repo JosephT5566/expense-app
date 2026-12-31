@@ -1,4 +1,5 @@
 // src/routes/+layout.ts
+import { isConsentRoute } from '$lib/oauth/route';
 import { supabase } from '$lib/supabase/supabaseClient';
 import type { LayoutLoad } from './$types';
 import { browser } from '$app/environment';
@@ -15,7 +16,7 @@ export const load: LayoutLoad = async ({ depends, url, route }) => {
 		return {};
 	}
 
-	if (route.id === '/oauth/consent') {
+	if (isConsentRoute(route.id)) {
 		return {};
 	}
 	const monthKey = url.searchParams.get('m') ?? getTaiwanMonthKey(); // 2025-10

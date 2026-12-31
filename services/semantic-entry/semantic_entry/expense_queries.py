@@ -115,16 +115,13 @@ async def query_expenses(
     summary = tool == "summarize_spending"
     top = tool == "top_expenses"
     purchase = tool == "last_purchase"
-    rank_share = top and args.get("basis") == "my_share"
-    capped = summary or rank_share
-    limit = args.get("limit", 5 if top or purchase else 20)
+    capped = summary or top
+    limit = 1 if purchase else args.get("limit", 5 if top else 20)
     scope = "household" if settlement else args.get("scope", "all")
     settled = "settled" if settlement else args.get("settled", "all")
     order = "ts.desc,id.desc"
     if settlement:
-        order = "updated_at.desc"
-    elif top and not rank_share:
-        order = "amount.desc,id.desc"
+        order = "updated_at.desc,id.desc"
     params: JSON = {
         "select": "id,ts,amount,currency,scope,category_id,note,payer_email,shares_json,is_settled"
         + (",updated_at" if settlement else ""),
@@ -192,12 +189,19 @@ async def query_expenses(
         result["truncated"] = truncated
     if summary:
         return {**result, "totals": summarize(rows, args), "row_count": len(rows)}
-    if rank_share:
-        rows.sort(key=lambda r: r["my_share"], reverse=True)
+    if top:
+        groups: dict[str, list[JSON]] = {}
+        for row in rows:
+            groups.setdefault(row["currency"], []).append(row)
+        basis = args.get("basis", "amount")
+        for group in groups.values():
+            group.sort(key=lambda r: r[basis], reverse=True)
+            del group[limit:]
+        return {**result, "byCurrency": groups}
     if purchase:
-        result["match_count"] = (
-            count if count is not None and len(rows) == len(raw) else len(rows)
-        )
+        if count is None or len(rows) != len(raw):
+            raise ValueError
+        result["count"] = count
     if settlement:
         result.update(
             approximate=True,

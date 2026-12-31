@@ -3,16 +3,11 @@
 import base64
 import json
 from dataclasses import dataclass
-from enum import StrEnum
 
 from .contracts import JSON
 from .errors import SemanticError
+from .query_tools import Permission
 from .supabase import SupabaseAdapter
-
-
-class Permission(StrEnum):
-    EXPENSES_READ = "expenses:read"
-    # #155 must define a separate grant before introducing drafts:write.
 
 
 def granted_permissions(claims: JSON) -> frozenset[Permission]:
@@ -34,7 +29,9 @@ async def authenticate(db: SupabaseAdapter, token: str) -> Caller:
     try:
         header, payload, signature = token.split(".")
         claims = json.loads(
-            base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+            base64.b64decode(
+                payload + "=" * (-len(payload) % 4), altchars=b"-_", validate=True
+            )
         )
         if not header or not signature or not isinstance(claims, dict):
             raise ValueError

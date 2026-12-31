@@ -47,13 +47,13 @@
 	});
 
 	async function submit(approve: boolean) {
-		if (!id || submitting) {
+		if (!id || submitting || typeof result !== 'object' || result?.kind !== 'ready') {
 			return;
 		}
 		submitting = true;
 		const token = generation;
 		try {
-			const url = await submitConsent(id, approve);
+			const url = await submitConsent(id, approve, result.redirectUri);
 			if (token === generation) {
 				window.location.assign(url);
 			}

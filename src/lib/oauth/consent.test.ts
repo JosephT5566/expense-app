@@ -1,3 +1,4 @@
+import { isConsentRoute, listenForExpenses } from './route';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { loginRedirect, signIn } from '$lib/supabase/auth';
 import {
@@ -145,8 +146,41 @@ it.each([true, false])('validates the decision redirect (approve=%s)', async (ap
 		.mockResolvedValueOnce({ data: { redirect_url } })
 		.mockResolvedValueOnce({ error: new Error('failed') })
 		.mockResolvedValueOnce({ data: { redirect_url: 'javascript:alert(1)' } });
-	expect(await submitConsent('abc', approve)).toBe(redirect_url);
+	expect(await submitConsent('abc', approve, details.redirect_uri)).toBe(redirect_url);
 	expect(action).toHaveBeenCalledWith('abc', { skipBrowserRedirect: true });
-	await expect(submitConsent('abc', approve)).rejects.toThrow('failed');
-	await expect(submitConsent('abc', approve)).rejects.toThrow();
+	await expect(submitConsent('abc', approve, details.redirect_uri)).rejects.toThrow('failed');
+	await expect(submitConsent('abc', approve, details.redirect_uri)).rejects.toThrow();
+});
+it.each([
+	'http://remote.test/cb',
+	'https://user:pass@client.test/callback',
+	'http://localhost.example/cb'
+])('blocks %s', (value) => expect(() => safeRedirect(value)).toThrow());
+it.each(['localhost', '127.0.0.1', '[::1]'])('allows loopback %s', (host) => {
+	const url = 'http://' + host + ':3000/cb';
+	expect(safeRedirect(url)).toBe(url);
+});
+it.each([true, false])('binds the decision to the callback (approve=%s)', async (approve) => {
+	const action = approve ? mocks.oauth.approveAuthorization : mocks.oauth.denyAuthorization;
+	for (const url of [
+		'https://other.test/callback',
+		'https://client.test/other',
+		'https://client.test:8443/callback'
+	]) {
+		action.mockResolvedValueOnce({ data: { redirect_url: url } });
+		await expect(submitConsent('abc', approve, details.redirect_uri)).rejects.toThrow();
+	}
+	expect(safeRedirect(redirect_url, 'https://client.test/callback')).toBe(redirect_url);
+});
+it.each(['', '/expense-app'])('isolates consent on sign-out under %s', (base) => {
+	const url = new URL(origin + base + path);
+	const start = vi.fn(() => {
+		url.href = origin + base + '/';
+		return vi.fn();
+	});
+	listenForExpenses(isConsentRoute(url.pathname.slice(base.length)), start);
+	expect(start).not.toHaveBeenCalled();
+	expect(authorizationId(url)).toBe('abc');
+	listenForExpenses(isConsentRoute('/'), start);
+	expect(start).toHaveBeenCalledOnce();
 });

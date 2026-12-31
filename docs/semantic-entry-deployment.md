@@ -457,6 +457,8 @@ Hosted Langfuse filtering, **Add to dataset** input shape, queue review and Expe
 
 ## Read-only MCP rollout
 
+The read-only restriction applies to JoPie MCP tools. Until #58 implements a Custom Access Token Hook, the issued Supabase OAuth JWT shares `aud=authenticated` with regular sessions. Direct Data API access depends on deployed grants and RLS policies. Do not assume the token prevents writes.
+
 Operator steps for #154 are pending. Keep MCP off until the Phase 2 consent page is deployed and verified.
 
 1. Enable Supabase Auth OAuth 2.1 Server (beta). Set Site URL to the JoPie Pages URL including `/expense-app`, and Authorization Path to `/oauth/consent`. Allow Google login to return to that consent route with its `authorization_id`. Enable Dynamic Client Registration (DCR). Any client can register, so users must check the client and requested access before approving.

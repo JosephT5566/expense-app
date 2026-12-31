@@ -14,6 +14,7 @@ from typing import cast
 import httpx
 import mcp.types as types
 from fastapi import FastAPI, Request
+from mcp.shared import inbound
 from starlette.responses import JSONResponse, Response
 
 from .contracts import JSON
@@ -66,6 +67,8 @@ async def invoke(
             data = await tool.handler(caller.db, context, args)
             result = tool_result(data)
             count = data.get("row_count", len(data.get("expenses", [])))
+            if "byCurrency" in data:
+                count = sum(map(len, data["byCurrency"].values()))
             status = "ok"
             return result
     except SemanticError:
@@ -109,23 +112,41 @@ async def dispatch(
         return rpc_error(-32600, "Invalid request", status=400)
     params = message.params or {}
     method = message.method
-    meta = params.get("_meta", {})
-    if not isinstance(meta, dict):
-        return rpc_error(-32602, "Invalid metadata", rid)
-    if any(
-        v != VERSION
-        for v in (
-            request.headers.get("mcp-protocol-version", VERSION),
-            params.get("protocolVersion", VERSION),
-            meta.get("io.modelcontextprotocol/protocolVersion", VERSION),
+    headers = request.headers
+    if inbound.find_duplicated_routing_header(headers.items()):
+        return rpc_error(types.HEADER_MISMATCH, "Duplicate routing header", rid, 400)
+    # Only the headerless handshake uses the legacy parameter shape.
+    if (
+        method in ("initialize", "notifications/initialized")
+        and not any(
+            key in headers for key in ("mcp-protocol-version", "mcp-method", "mcp-name")
         )
+        and "_meta" not in params
     ):
-        return rpc_error(-32602, "Unsupported protocol version", rid, 400)
-    if request.headers.get("mcp-method", method) != method or (
-        "mcp-name" in request.headers
-        and request.headers["mcp-name"] != params.get("name")
-    ):
-        return rpc_error(-32600, "Header mismatch", rid, 400)
+        if method == "initialize":
+            version = params.get("protocolVersion")
+            if not isinstance(version, str):
+                return rpc_error(
+                    types.INVALID_PARAMS, "Missing protocolVersion", rid, 400
+                )
+            rejection = inbound.unsupported_protocol_version_rejection(
+                version, [VERSION]
+            )
+        else:
+            rejection = None
+    else:
+        route = inbound.classify_inbound_request(
+            raw, headers=headers, supported_modern_versions=[VERSION]
+        )
+        rejection = route if isinstance(route, inbound.InboundLadderRejection) else None
+    if rejection:
+        error = types.ErrorData(
+            code=rejection.code, message=rejection.message, data=rejection.data
+        )
+        return JSONResponse(
+            {"jsonrpc": "2.0", "id": rid, "error": error.model_dump(exclude_none=True)},
+            inbound.ERROR_CODE_HTTP_STATUS[rejection.code],
+        )
     result: types.Result
     if method == "tools/call" and rid is not None:
         name = params.get("name")

@@ -1,9 +1,11 @@
 import asyncio
 import base64
 import json
+import re
 from unittest.mock import Mock
 
 import httpx
+import mcp.types as types
 import pytest
 from jsonschema import Draft202012Validator
 
@@ -17,6 +19,10 @@ ME = "b@test.invalid"
 OTHER = "a@test.invalid"
 ORIGIN = "https://client.invalid"
 MONTH = "2026-12"
+META = {
+    types.PROTOCOL_VERSION_META_KEY: VERSION,
+    types.CLIENT_CAPABILITIES_META_KEY: {},
+}
 
 
 def token(**claims):
@@ -98,18 +104,34 @@ class Backend:
                 assert "meta" not in p["select"]
                 # Deliberately return other personal rows too to exercise the second guard.
                 data = self.rows.copy()
-                if p["order"].startswith("amount.desc"):
-                    data.sort(key=lambda r: r["amount"], reverse=True)
-                if self.total:
-                    return httpx.Response(
-                        200, json=data, headers={"Content-Range": f"0-999/{self.total}"}
-                    )
+                if "note" in p:
+                    pattern = p["note"]
+                    assert pattern.startswith("ilike.*") and pattern.endswith("*")
+                    term = re.sub(r"\\([%_*\\])", r"\1", pattern[7:-1])
+                    data = [r for r in data if term.casefold() in r["note"].casefold()]
+                if p["order"] == "updated_at.desc,id.desc":
+                    data.sort(key=lambda r: (r["updated_at"], r["id"]), reverse=True)
+                if "note" in p:
+                    data.sort(key=lambda r: (r["ts"], r["id"]), reverse=True)
+                total = self.total if self.total is not None else len(data)
+                return httpx.Response(
+                    200,
+                    json=data[: int(p["limit"])],
+                    headers={"Content-Range": f"0-999/{total}"},
+                )
             case _:
                 pytest.fail("unexpected Supabase request")
         return httpx.Response(200, json=data)
 
     async def rpc(self, method="tools/list", params=None, **kwargs):
         headers = {"Authorization": "Bearer " + self.token, **kwargs.pop("headers", {})}
+        params = dict(params or {})
+        if method != "initialize":
+            params.setdefault("_meta", META)
+            headers.setdefault("MCP-Protocol-Version", VERSION)
+            headers.setdefault("Mcp-Method", method)
+            if "name" in params:
+                headers.setdefault("Mcp-Name", params["name"])
         return await self.client.post(
             "/mcp",
             json={"jsonrpc": "2.0", "method": method, "params": params or {}, "id": 1},
@@ -241,12 +263,12 @@ async def test_access(backend, monkeypatch):
 
 async def test_questions(backend):
     b = backend
-    assert (await b.tool("top_expenses"))["expenses"][0]["amount"] == 75
-    assert b.requests[-1].url.params["order"].startswith("amount.desc")
-    assert (await b.tool("top_expenses", scope="household"))["expenses"][0][
+    assert (await b.tool("top_expenses"))["byCurrency"]["TWD"][0]["amount"] == 75
+    assert b.requests[-1].url.params["order"].startswith("ts.desc")
+    assert (await b.tool("top_expenses", scope="household"))["byCurrency"]["TWD"][0][
         "amount"
     ] == 40
-    assert (await b.tool("top_expenses", basis="my_share"))["expenses"][0][
+    assert (await b.tool("top_expenses", basis="my_share"))["byCurrency"]["TWD"][0][
         "my_share"
     ] == 75
     purchase = await b.tool("last_purchase", query="茶")
@@ -259,7 +281,7 @@ async def test_questions(backend):
     assert (p["scope"], p["is_settled"], p["order"]) == (
         "eq.household",
         "eq.true",
-        "updated_at.desc",
+        "updated_at.desc,id.desc",
     )
     for group, expected in [
         ("category", {"餐飲": 137.25}),
@@ -287,7 +309,7 @@ async def test_search(backend):
     b = backend
     b.rows = [
         row(1, 10, ts="2026-11-30T15:59:59Z"),
-        row(2, 20),
+        row(2, 20, note="茶" * 220 + "%_*"),
         row(3, 30, ts="2026-12-01T16:00:00Z"),
     ]
     result = await b.tool(
@@ -343,6 +365,10 @@ async def test_search(backend):
     + [
         ("top_expenses", {"limit": 21}),
         ("last_purchase", {}),
+        ("last_purchase", {"query": ""}),
+        ("last_purchase", {"query": "a" * 51}),
+        ("last_purchase", {"category": "餐飲"}),
+        ("last_purchase", {"query": "茶", "limit": 1}),
         ("summarize_spending", {"month": "2026-13"}),
     ],
 )
@@ -367,8 +393,17 @@ async def test_limits(backend, monkeypatch):
             assert (
                 await client.post(
                     "/mcp",
-                    headers={"Authorization": "Bearer " + b.token},
-                    json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                    headers={
+                        "Authorization": "Bearer " + b.token,
+                        "Mcp-Method": "ping",
+                        "MCP-Protocol-Version": VERSION,
+                    },
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "ping",
+                        "params": {"_meta": META},
+                    },
                 )
             ).status_code == status
     monkeypatch.setattr(mcp_endpoint, "TIMEOUT", 0.001)
@@ -437,8 +472,8 @@ async def test_counts_sentinel_and_labels(backend):
     b = backend
     b.rows = [row(1, 20, shares_json={ME: 15, OTHER: 5})]
     b.total = 7
-    result = await b.tool("last_purchase", category="餐飲", payer="me", limit=1)
-    assert result["match_count"] == 7
+    result = await b.tool("last_purchase", category="餐飲", payer="me", query="茶")
+    assert result["count"] == 7
     assert b.requests[-1].headers["prefer"] == "count=exact"
     assert b.requests[-1].url.params["payer_email"] == "eq." + ME
     b.total = None
@@ -454,3 +489,122 @@ async def test_counts_sentinel_and_labels(backend):
     b.deps.create_adapter("unused").member_names.clear()
     data = await b.tool("search_expenses")
     assert data["expenses"][0]["shares"] == {"member-0": 15, "member-1": 5}
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        types.PROTOCOL_VERSION_META_KEY,
+        types.CLIENT_CAPABILITIES_META_KEY,
+        "Mcp-Method",
+        "Mcp-Name",
+        "MCP-Protocol-Version",
+    ],
+)
+async def test_missing_envelope(backend, missing):
+    meta = META.copy()
+    headers = {
+        "Authorization": "Bearer " + backend.token,
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": "search_expenses",
+        "MCP-Protocol-Version": VERSION,
+    }
+    headers.pop(missing, None)
+    meta.pop(missing, None)
+    response = await backend.client.post(
+        "/mcp",
+        headers=headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "search_expenses", "_meta": meta},
+        },
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == (
+        types.INVALID_PARAMS if missing in META else types.HEADER_MISMATCH
+    )
+
+
+@pytest.mark.parametrize("header", ["Mcp-Method", "Mcp-Name", "MCP-Protocol-Version"])
+async def test_mismatched_headers(backend, header):
+    response = await backend.rpc(
+        "tools/call", {"name": "search_expenses"}, headers={header: "wrong"}
+    )
+    assert (
+        response.status_code == 400
+        and response.json()["error"]["code"] == types.HEADER_MISMATCH
+    )
+
+
+async def test_negotiation(backend):
+    response = await backend.rpc(
+        params={"_meta": {**META, types.PROTOCOL_VERSION_META_KEY: "old"}},
+        headers={"MCP-Protocol-Version": "old"},
+    )
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == -32022
+    assert error["data"] == {"supported": [VERSION], "requested": "old"}
+    assert (await backend.rpc("initialize")).status_code == 400
+
+
+@pytest.mark.parametrize("basis", ["amount", "my_share"])
+async def test_currency_ranks(backend, basis):
+    backend.rows = [
+        row(1, 50),
+        row(2, 500, shares_json={ME: 500}),
+        row(3, 100, currency="USD"),
+    ]
+    groups = (await backend.tool("top_expenses", limit=1, basis=basis))["byCurrency"]
+    assert {k: [r["amount"] for r in v] for k, v in groups.items()} == {
+        "TWD": [500],
+        "USD": [100],
+    }
+
+
+async def test_batch(backend):
+    backend.rows = [row(i, 20) for i in (1, 3, 2)]
+    result = await backend.tool("last_settlement", limit=2)
+    assert [r["id"] for r in result["expenses"]] == ["3", "2"]
+
+
+async def test_literal_purchase(backend):
+    term = r"Tea%_*\,(x)"
+    backend.rows = [
+        row(1, 10, note=term),
+        row(2, 20, note="hot " + term.lower()),
+        row(3, 30, note="TeaXX,(x)"),
+    ]
+    result = await backend.tool("last_purchase", query=term)
+    assert backend.requests[-1].url.params["limit"] == "1"
+    assert backend.requests[-1].url.params["note"] == r"ilike.*Tea\%\_\*\\,(x)*"
+    assert result["count"] == 2 and [r["id"] for r in result["expenses"]] == ["2"]
+    matches = await backend.tool("search_expenses", query=term)
+    assert [r["id"] for r in matches["expenses"]] == ["2", "1"]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "h.s",
+        "h.p.s.extra",
+        ".e30.s",
+        "h.e30.",
+        "h.!!!.s",
+        "h.bm90anNvbg.s",
+        "h.W10.s",
+        token(client_id=123),
+        token(client_id="app").replace("h.", "h.!!!!"),
+    ],
+)
+async def test_bad_claims(backend, bad):
+    backend.token = bad
+    response = await backend.rpc("tools/call", {"name": "search_expenses"})
+    assert (
+        response.status_code == 401
+        and response.headers["WWW-Authenticate"]
+        == f'Bearer resource_metadata="https://local{PRM}/mcp"'
+    )
+    assert not any(r.url.path.endswith("/expenses") for r in backend.requests)

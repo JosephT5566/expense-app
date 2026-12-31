@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { isConsentRoute, listenForExpenses } from '$lib/oauth/route';
 	import '../app.css';
 	import '$lib/icons/register';
 	import { pwaInfo } from 'virtual:pwa-info';
@@ -60,7 +61,7 @@
 		children: Snippet;
 		data: LayoutData;
 	} = $props();
-	const consent = $derived(page.route.id === '/oauth/consent');
+	const consent = $derived(isConsentRoute(page.route.id));
 	function initialize(data: LayoutData) {
 		const { user, categories, allowedEmails, month } = data ?? {};
 
@@ -103,13 +104,11 @@
 	$effect(() => {
 		if (consent) {
 			wasConsent = true;
-			return;
-		}
-		if (wasConsent) {
+		} else if (wasConsent) {
 			untrack(() => initialize(data));
 			wasConsent = false;
 		}
-		return untrack(startExpenseListeners);
+		return listenForExpenses(consent, () => untrack(startExpenseListeners));
 	});
 	function startExpenseListeners() {
 		const unsubExpenseStore = isDev

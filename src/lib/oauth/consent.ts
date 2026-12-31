@@ -45,7 +45,8 @@ export function permissions(scope: string) {
 			item: {
 				title: '唯讀查詢記帳紀錄',
 				tag: '唯讀',
-				description: '查看你和家庭的支出、分類統計與結算狀態。不能新增、修改或刪除。'
+				description:
+					'透過 JoPie MCP 唯讀查詢你和家庭的支出、分類統計與結算狀態（MCP 服務僅提供唯讀查詢工具）。'
 			}
 		}
 	];
@@ -54,10 +55,19 @@ export function permissions(scope: string) {
 		.map((rule) => rule.item);
 }
 
-export function safeRedirect(value: string) {
+export function safeRedirect(value: string, expected?: string) {
 	const url = webUrl(value);
-	if (!url) {
+	if (
+		!url ||
+		(url.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))
+	) {
 		throw new Error('Invalid OAuth redirect');
+	}
+	if (expected !== undefined) {
+		const target = webUrl(expected);
+		if (!target || target.origin !== url.origin || target.pathname !== url.pathname) {
+			throw new Error('OAuth redirect mismatch');
+		}
 	}
 	return url.href;
 }
@@ -80,12 +90,13 @@ export async function loadConsent(id: string, user: AppUser) {
 	}
 	return {
 		kind: 'ready',
+		redirectUri: safeRedirect(data.redirect_uri),
 		client: clientInfo(data.client, data.redirect_uri),
 		permissions: permissions(data.scope)
 	} as const;
 }
 
-export async function submitConsent(id: string, approve: boolean) {
+export async function submitConsent(id: string, approve: boolean, redirectUri: string) {
 	const oauth = supabase.auth.oauth;
 	const options = { skipBrowserRedirect: true };
 	const { data, error } = approve
@@ -94,5 +105,5 @@ export async function submitConsent(id: string, approve: boolean) {
 	if (error) {
 		throw error;
 	}
-	return safeRedirect(data.redirect_url);
+	return safeRedirect(data.redirect_url, redirectUri);
 }
