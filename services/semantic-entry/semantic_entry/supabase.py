@@ -61,6 +61,14 @@ class SupabaseAdapter:
                     code = ""
                 if code in {f"PT{s}" for s in (400, 401, 403, 409, 422, 429)}:
                     status = int(code[2:])
+                    if path == "/rest/v1/rpc/create_expense_draft":
+                        message = response.json().get("message")
+                        if message in (
+                            "idempotency_conflict",
+                            "daily_draft_limit_exceeded",
+                            "pending_draft_limit_exceeded",
+                        ):
+                            raise SemanticError(status, message)
                     diagnostics: JSON = {}
                     if status == 422:
                         try:
@@ -212,6 +220,22 @@ class SupabaseAdapter:
         if type(data) is not bool:
             raise SemanticError(502, "database_invalid")
         return data
+
+    async def create_expense_draft(
+        self, key: str, digest: str, expense: JSON, original: JSON
+    ) -> JSON:
+        result = await self.call(
+            "POST",
+            "/rest/v1/rpc/create_expense_draft",
+            body=dict(
+                p_idempotency_key=key,
+                p_input_hash=digest,
+                p_expense=expense,
+                p_original_payload=original,
+            ),
+            uncertain=True,
+        )
+        return object_(result)
 
     async def persist_expense(
         self, request_id: str, input_hash: str, expense: JSON

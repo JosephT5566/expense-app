@@ -13,7 +13,7 @@ from .supabase import SupabaseAdapter
 def granted_permissions(claims: JSON) -> frozenset[Permission]:
     client = claims.get("client_id")
     if isinstance(client, str) and client.strip():
-        return frozenset({Permission.EXPENSES_READ})
+        return frozenset({Permission.EXPENSES_READ, Permission.DRAFTS_WRITE})
     return frozenset()
 
 

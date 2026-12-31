@@ -35,7 +35,7 @@ export function clientInfo(
 }
 
 export function permissions(scope: string) {
-	// Supabase's standard identity scopes all grant the same MCP read access in #154.
+	// Supabase's standard identity scopes all grant the same MCP permissions.
 	const scopes = new Set(scope.split(/\s+/).filter(Boolean));
 	const rules: {
 		requiredScope?: string;
@@ -45,8 +45,14 @@ export function permissions(scope: string) {
 			item: {
 				title: '唯讀查詢記帳紀錄',
 				tag: '唯讀',
-				description:
-					'透過 JoPie MCP 唯讀查詢你和家庭的支出、分類統計與結算狀態（MCP 服務僅提供唯讀查詢工具）。'
+				description: '透過 JoPie MCP 唯讀查詢你和家庭的支出、分類統計與結算狀態。'
+			}
+		},
+		{
+			item: {
+				title: '建立草稿支出（需家庭成員審核後才入帳）',
+				tag: '草稿',
+				description: '應用程式可以提出支出草稿，經家庭成員審核通過後才會記入帳本。'
 			}
 		}
 	];
