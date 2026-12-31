@@ -285,3 +285,97 @@ def test_release_log_io(tmp_path, enabled, value):
         assert runtime["LANGFUSE_LOG_IO"] == (value or "false")
     else:
         assert "LANGFUSE_LOG_IO" not in runtime
+
+
+MCP_SETTINGS = {
+    "MCP_ENABLED": "true",
+    "MCP_PUBLIC_URL": "https://fake-service.example.test/mcp",
+    "MCP_ALLOWED_ORIGINS": "https://fake-one.example.test,https://fake-two.example.test:8443",
+    "MCP_RATE_LIMIT_PER_MINUTE": "30",
+}
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {},
+        dict.fromkeys(MCP_SETTINGS, ""),
+        {"MCP_ENABLED": "false"},
+        MCP_SETTINGS,
+        {
+            "MCP_ENABLED": "true",
+            "MCP_PUBLIC_URL": "https://fake-service.example.test:8443/prefix/mcp",
+        },
+        {**MCP_SETTINGS, "MCP_ENABLED": "false"},
+        {
+            "MCP_ENABLED": "true",
+            "MCP_PUBLIC_URL": "https://fake-service.example.test/team+one/%20x/mcp",
+        },
+    ],
+)
+def test_deploy_mcp_configuration(tmp_path, settings):
+    workflow = (
+        Path(__file__).parents[3] / ".github/workflows/semantic-entry-deploy.yml"
+    ).read_text()
+    env = workflow.split("\n    deploy:\n", 1)[1].split("\n        steps:\n", 1)[0]
+    mappings = env.split("\n        env:\n", 1)[1].splitlines()
+    for name in MCP_SETTINGS:
+        expected_mapping = "            " + name + ": $" + "{{ vars." + name + " }}"
+        assert expected_mapping in mappings
+    result = run_release(tmp_path, (FIXTURES / "valid.json").read_text(), **settings)
+    assert result.returncode == 0, result.stderr
+    runtime = json.loads((tmp_path / "semantic-runtime.json").read_text())
+    expected = {name: value for name, value in settings.items() if value}
+    expected["MCP_ENABLED"] = settings.get("MCP_ENABLED") or "false"
+    assert {
+        name: value for name, value in runtime.items() if name.startswith("MCP_")
+    } == expected
+    assert result.stdout == result.stderr == ""
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("MCP_ENABLED", "FAKE_INVALID"),
+        ("MCP_ENABLED", "1"),
+        ("MCP_ENABLED", "TRUE"),
+        ("MCP_PUBLIC_URL", ""),
+        ("MCP_PUBLIC_URL", "http://fake-service.example.test/mcp"),
+        ("MCP_PUBLIC_URL", "https:///mcp"),
+        ("MCP_PUBLIC_URL", "https://fake-service.example.test/notmcp"),
+        ("MCP_PUBLIC_URL", "https://fake-service.example.test/mcp/"),
+        ("MCP_PUBLIC_URL", "https://fake-service.example.test/%zz/mcp"),
+        ("MCP_PUBLIC_URL", "https://fake-service.example.test/../mcp"),
+        ("MCP_PUBLIC_URL", "https://fake-service.example.test/mcp?fake=1"),
+        ("MCP_PUBLIC_URL", "https://fake-user@fake-service.example.test/mcp"),
+        ("MCP_ALLOWED_ORIGINS", "https://fake.example.test/"),
+        ("MCP_ALLOWED_ORIGINS", "https://fake.example.test/path"),
+        ("MCP_ALLOWED_ORIGINS", "https://fake.example.test?"),
+        ("MCP_ALLOWED_ORIGINS", "http://fake.example.test"),
+        ("MCP_ALLOWED_ORIGINS", "https://fake.example.test,"),
+        (
+            "MCP_ALLOWED_ORIGINS",
+            "https://fake.example.test, https://other.example.test",
+        ),
+        ("MCP_ALLOWED_ORIGINS", "https://*"),
+        ("MCP_ALLOWED_ORIGINS", "https://fake.example.test:0"),
+        ("MCP_ALLOWED_ORIGINS", "https://fake.example.test:65536"),
+        ("MCP_ALLOWED_ORIGINS", "https://fake.example.test:"),
+        ("MCP_ALLOWED_ORIGINS", "https://[fake.example.test"),
+        ("MCP_RATE_LIMIT_PER_MINUTE", "0"),
+        ("MCP_RATE_LIMIT_PER_MINUTE", "-987"),
+        ("MCP_RATE_LIMIT_PER_MINUTE", "1.5"),
+        ("MCP_RATE_LIMIT_PER_MINUTE", "FAKE_RATE"),
+        ("MCP_RATE_LIMIT_PER_MINUTE", "9" * 5000),
+    ],
+)
+def test_invalid_deploy_mcp_configuration(tmp_path, name, value):
+    result = run_release(
+        tmp_path,
+        (FIXTURES / "valid.json").read_text(),
+        **{**MCP_SETTINGS, name: value},
+    )
+    assert result.returncode != 0
+    assert result.stderr == f"Invalid configuration: {name}\n"
+    assert result.stdout == ""
+    assert not (tmp_path / "semantic-runtime.json").exists()

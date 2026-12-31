@@ -63,6 +63,10 @@ jobs:
             PUBLIC_EMAIL_NAME_MAPPING: ${{ vars.PUBLIC_EMAIL_NAME_MAPPING }}
             SEMANTIC_UPLOAD_BUCKET: ${{ vars.SEMANTIC_UPLOAD_BUCKET }}
             SEMANTIC_ALLOWED_ORIGINS: ${{ vars.SEMANTIC_ALLOWED_ORIGINS }}
+            MCP_ENABLED: ${{ vars.MCP_ENABLED }}
+            MCP_PUBLIC_URL: ${{ vars.MCP_PUBLIC_URL }}
+            MCP_ALLOWED_ORIGINS: ${{ vars.MCP_ALLOWED_ORIGINS }}
+            MCP_RATE_LIMIT_PER_MINUTE: ${{ vars.MCP_RATE_LIMIT_PER_MINUTE }}
             SUPABASE_URL: ${{ vars.PUBLIC_SUPABASE_URL }}
             SUPABASE_PUBLISHABLE_KEY: ${{ secrets.PUBLIC_SUPABASE_PUBLISHABLE_KEY }}
         steps:
@@ -187,6 +191,48 @@ jobs:
                       except (ValueError, OverflowError, RecursionError):
                         raise SystemExit('Invalid configuration: SEMANTIC_TRACE_RATES') from None
                       runtime['SEMANTIC_TRACE_RATES'] = rates
+                  mcp_enabled = os.environ.get('MCP_ENABLED', '')
+                  if mcp_enabled not in ('', 'false', 'true'):
+                    raise SystemExit('Invalid configuration: MCP_ENABLED')
+
+                  def mcp_authority(value):
+                    label = r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+                    host = rf'(?:{label}(?:\.{label})*|\[[0-9A-Fa-f:.]+\])'
+                    if not re.fullmatch(host + r'(?::[1-9][0-9]{0,4})?', value):
+                      return False
+                    try:
+                      port = urlparse('https://' + value).port
+                      return port is None or 1 <= port <= 65535
+                    except ValueError:
+                      return False
+
+                  mcp_public_url = os.environ.get('MCP_PUBLIC_URL', '')
+                  if mcp_public_url or mcp_enabled == 'true':
+                    authority, _, path = mcp_public_url.removeprefix('https://').partition('/')
+                    if (not mcp_public_url.startswith('https://') or not mcp_authority(authority)
+                        or not re.fullmatch(r'(?:(?:[A-Za-z0-9._~!$&\'()*+,;=:@-]|%[0-9A-Fa-f]{2})+/)*mcp', path)
+                        or any(part in ('.', '..') for part in path.split('/'))):
+                      raise SystemExit('Invalid configuration: MCP_PUBLIC_URL')
+                  mcp_origins = os.environ.get('MCP_ALLOWED_ORIGINS', '')
+                  if mcp_origins and not all(
+                      value.startswith('https://') and mcp_authority(value.removeprefix('https://'))
+                      for value in mcp_origins.split(',')):
+                    raise SystemExit('Invalid configuration: MCP_ALLOWED_ORIGINS')
+                  mcp_rate = os.environ.get('MCP_RATE_LIMIT_PER_MINUTE', '')
+                  if mcp_rate:
+                    try:
+                      if not re.fullmatch(r'[0-9]+', mcp_rate) or int(mcp_rate) <= 0:
+                        raise ValueError
+                    except ValueError:
+                      raise SystemExit('Invalid configuration: MCP_RATE_LIMIT_PER_MINUTE') from None
+                  runtime['MCP_ENABLED'] = 'true' if mcp_enabled == 'true' else 'false'
+                  for name, value in {
+                      'MCP_PUBLIC_URL': mcp_public_url,
+                      'MCP_ALLOWED_ORIGINS': mcp_origins,
+                      'MCP_RATE_LIMIT_PER_MINUTE': mcp_rate,
+                  }.items():
+                    if value:
+                      runtime[name] = value
                   Path(os.environ['RUNNER_TEMP'],'semantic-runtime.json').write_text(json.dumps(runtime))
                   image = f"{os.environ['GCP_REGION']}-docker.pkg.dev/{os.environ['GCP_PROJECT_ID']}/{os.environ['GCP_ARTIFACT_REPOSITORY']}/{os.environ['GCP_CLOUD_RUN_SERVICE']}:{os.environ['GITHUB_SHA']}"
                   with open(os.environ['GITHUB_ENV'],'a') as output:
