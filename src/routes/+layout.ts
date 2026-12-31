@@ -9,12 +9,15 @@ import { getTaiwanMonthKey } from '$lib/utils/dates';
 import { LOAD_DEP_KEYS } from '$lib/utils/const';
 import Logger from '$lib/utils/logger';
 
-export const load: LayoutLoad = async ({ depends, url }) => {
+export const load: LayoutLoad = async ({ depends, url, route }) => {
 	if (!browser) {
 		// ssr 下不處理
 		return {};
 	}
 
+	if (route.id === '/oauth/consent') {
+		return {};
+	}
 	const monthKey = url.searchParams.get('m') ?? getTaiwanMonthKey(); // 2025-10
 
 	depends(LOAD_DEP_KEYS.session);

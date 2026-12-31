@@ -7,6 +7,7 @@
 	import { onDestroy } from 'svelte';
 	import Icon from '@iconify/svelte/dist/OfflineIcon.svelte';
 
+	let { returnTo }: { returnTo?: string } = $props();
 	let open = $state(false);
 
 	const unsubscribe = loading.subscribe(($loading) => {
@@ -31,7 +32,7 @@
 	});
 
 	async function signInWithGoogle() {
-		await signIn();
+		await signIn(returnTo);
 	}
 </script>
 
@@ -66,7 +67,7 @@
 					'left-[50%]',
 					'top-[50%]',
 					'w-full',
-					'max-w-[calc(100%-2rem)]',
+					returnTo ? 'max-w-[min(360px,calc(100%-2rem))]' : 'max-w-[calc(100%-2rem)]',
 					'translate-x-[-50%]',
 					'translate-y-[-50%]',
 					'p-5'
@@ -75,7 +76,11 @@
 				interactOutsideBehavior="ignore"
 			>
 				<Dialog.Title class="text-lg font-semibold">Sign in</Dialog.Title>
-				<Dialog.Description class="opacity-80 mb-4">請先登入</Dialog.Description>
+				<Dialog.Description class="opacity-80 mb-4"
+					>請先登入{#if returnTo}<span class="mt-2 block text-sm"
+							>應用程式要求存取你的 JoPie。登入後會回到授權頁面。</span
+						>{/if}</Dialog.Description
+				>
 
 				<div class="grid gap-2">
 					<button

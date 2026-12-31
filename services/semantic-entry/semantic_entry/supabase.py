@@ -339,3 +339,20 @@ class SupabaseAdapter:
             return {"scheduledExpense": row, "replayed": result["replayed"]}
         except (ValueError, TypeError):
             raise SemanticError(504, "persist_uncertain", True) from None
+
+    async def expense_page(
+        self, params: JSON, *, count: bool
+    ) -> tuple[list[JSON], int | None]:
+        headers = self.headers.copy()
+        if count:
+            headers["Prefer"] = "count=exact"
+        response = await self.client.get(
+            self.url + "/rest/v1/expenses", headers=headers, params=params
+        )
+        if not response.is_success:
+            raise SemanticError(502, "database_error")
+        rows = response.json()
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise SemanticError(502, "database_invalid")
+        total = response.headers.get("content-range", "").split("/")[-1]
+        return rows, int(total) if total.isdecimal() else None

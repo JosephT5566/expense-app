@@ -373,7 +373,7 @@ Replace `EXISTING_MAPPINGS` with the current mappings in `key=value,key=value` f
 
 4. Add `GCP_PROJECT_ID`, `GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_EVAL_SERVICE_ACCOUNT`, `SEMANTIC_GEMINI_SECRET`, `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY_SECRET` as variables to `semantic-entry-eval`. `GCP_PROJECT_ID`, `SEMANTIC_GEMINI_SECRET`, `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY_SECRET` must match `semantic-entry-production`. Langfuse needs no GitHub secrets in the eval environment; only the optional `CF_AIG_TOKEN` remains a GitHub secret.
 
-   Eval and production share the same Langfuse API key pair. Revoking or disabling that key affects both; when rotating it, update the Langfuse setup and the Secret Manager version references for both environments. Both environments must use the same Langfuse project so eval can read the private datasets created from production traces.
+    Eval and production share the same Langfuse API key pair. Revoking or disabling that key affects both; when rotating it, update the Langfuse setup and the Secret Manager version references for both environments. Both environments must use the same Langfuse project so eval can read the private datasets created from production traces.
 
 5. Before the first run, audit which federated identities can impersonate the existing deployer and other privileged service accounts:
 
@@ -454,3 +454,14 @@ Both private modes first run `check` without Gemini credentials. If any item is 
 Private runs do not post or update a PR comment and do not upload artifacts. Logs contain counts, item IDs, error reasons and aggregate metrics. View private results in **Langfuse Experiments** for the private dataset. Actual GitHub Actions execution with `suite=private` remains **UNVERIFIED**.
 
 Hosted Langfuse filtering, **Add to dataset** input shape, queue review and Experiment recording remain **UNVERIFIED**. Tests use mocks.
+
+## Read-only MCP rollout
+
+Operator steps for #154 are pending. Keep MCP off until the Phase 2 consent page is deployed and verified.
+
+1. Enable Supabase Auth OAuth 2.1 Server (beta). Set Site URL to the JoPie Pages URL including `/expense-app`, and Authorization Path to `/oauth/consent`. Allow Google login to return to that consent route with its `authorization_id`. Enable Dynamic Client Registration (DCR). Any client can register, so users must check the client and requested access before approving.
+2. Deploy Pages first. Verify login, approval and denial at `/expense-app/oauth/consent`. Then deploy the service and check `/health`. The current manual workflow supplies an explicit `--env-vars-file` without MCP values. GitHub environment variables alone will not configure the service. Apply the following runtime settings separately and recheck them after each deployment.
+3. Set `MCP_PUBLIC_URL` to the full external HTTPS endpoint ending in `/mcp`. Otherwise the service derives it from the request. Set `MCP_ALLOWED_ORIGINS` to comma-separated exact browser origins, independent of semantic-entry CORS. The empty default accepts only clients without Origin. Set `MCP_RATE_LIMIT_PER_MINUTE` if needed (default 60 authenticated requests per user per instance, best effort). Bodies are capped at 64 KiB and tool execution has a 10-second deadline.
+4. Set `MCP_ENABLED=true` last. The default is off. Verify both `/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/mcp` advertise the public endpoint and `<SUPABASE_URL>/auth/v1`. Check that unauthenticated POST returns 401 with the metadata challenge. Connect a 2026-07-28 client, authorize, list five tools and test [visibility](database.md#read-only-expense-queries) with two test accounts. Disable MCP to roll back.
+
+The resource accepts Supabase-verified tokens with audience `authenticated` and a nonblank OAuth `client_id`. Ordinary web sessions are rejected. This audience is shared and does not bind tokens to this resource. Read-only enforcement applies to the exposed tools. Review database policies independently. Use the existing publishable key and member display names. Tool logs contain only name, status, duration and row count.

@@ -36,9 +36,8 @@ export function startAuthListener() {
  * The URL in redirectTo should match the Redirect URLs list configuration.
  * (https://supabase.com/dashboard/project/_/auth/url-configuration)
  */
-export async function signIn() {
-	const pageUrl = page.url;
-	const redirectTo = `${pageUrl.origin}${base}/`;
+export async function signIn(returnTo?: string) {
+	const redirectTo = loginRedirect(page.url.origin, base, returnTo);
 
 	sessionLoading.set(true);
 	await supabase.auth.signInWithOAuth({
@@ -61,4 +60,23 @@ export async function signOut() {
 	sessionLoading.set(true);
 	await supabase.auth.signOut();
 	sessionLoading.set(false);
+}
+
+export function loginRedirect(origin: string, basePath: string, returnTo?: string) {
+	const home = origin + basePath + '/';
+	if (
+		!returnTo?.startsWith('/') ||
+		returnTo.startsWith('//') ||
+		returnTo.includes('\\') ||
+		/\s/.test(returnTo)
+	) {
+		return home;
+	}
+	const path = returnTo.split(/[?#]/, 1)[0];
+	const prefixed = path === basePath || path.startsWith(basePath + '/');
+	const target = new URL((prefixed ? '' : basePath) + returnTo, origin);
+	return target.origin === origin &&
+		(target.pathname === basePath || target.pathname.startsWith(basePath + '/'))
+		? target.href
+		: home;
 }
