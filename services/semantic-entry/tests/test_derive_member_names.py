@@ -307,6 +307,10 @@ MCP_SETTINGS = {
             "MCP_PUBLIC_URL": "https://fake-service.example.test:8443/prefix/mcp",
         },
         {**MCP_SETTINGS, "MCP_ENABLED": "false"},
+        {
+            "MCP_ENABLED": "true",
+            "MCP_PUBLIC_URL": "https://fake-service.example.test/team+one/%20x/mcp",
+        },
     ],
 )
 def test_deploy_mcp_configuration(tmp_path, settings):
@@ -340,6 +344,8 @@ def test_deploy_mcp_configuration(tmp_path, settings):
         ("MCP_PUBLIC_URL", "https:///mcp"),
         ("MCP_PUBLIC_URL", "https://fake-service.example.test/notmcp"),
         ("MCP_PUBLIC_URL", "https://fake-service.example.test/mcp/"),
+        ("MCP_PUBLIC_URL", "https://fake-service.example.test/%zz/mcp"),
+        ("MCP_PUBLIC_URL", "https://fake-service.example.test/../mcp"),
         ("MCP_PUBLIC_URL", "https://fake-service.example.test/mcp?fake=1"),
         ("MCP_PUBLIC_URL", "https://fake-user@fake-service.example.test/mcp"),
         ("MCP_ALLOWED_ORIGINS", "https://fake.example.test/"),

@@ -208,9 +208,9 @@ jobs:
 
                   mcp_public_url = os.environ.get('MCP_PUBLIC_URL', '')
                   if mcp_public_url or mcp_enabled == 'true':
-                    authority, separator, path = mcp_public_url.removeprefix('https://').partition('/')
+                    authority, _, path = mcp_public_url.removeprefix('https://').partition('/')
                     if (not mcp_public_url.startswith('https://') or not mcp_authority(authority)
-                        or not re.fullmatch(r'(?:[A-Za-z0-9._~-]+/)*mcp', path)
+                        or not re.fullmatch(r'(?:(?:[A-Za-z0-9._~!$&\'()*+,;=:@-]|%[0-9A-Fa-f]{2})+/)*mcp', path)
                         or any(part in ('.', '..') for part in path.split('/'))):
                       raise SystemExit('Invalid configuration: MCP_PUBLIC_URL')
                   mcp_origins = os.environ.get('MCP_ALLOWED_ORIGINS', '')
