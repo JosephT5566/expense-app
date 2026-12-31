@@ -58,6 +58,8 @@ def row(i, amount, **kwargs):
 
 
 class Backend:
+    today = "2026-12-15"
+
     def __init__(self):
         self.token = token(client_id="app")
         self.allowed = [ME, OTHER]
@@ -190,7 +192,7 @@ async def backend(monkeypatch):
     original = SupabaseAdapter.load_context
 
     async def fixed(self, user):
-        return {**await original(self, user), "today": "2026-12-15"}
+        return {**await original(self, user), "today": b.today}
 
     monkeypatch.setattr(SupabaseAdapter, "load_context", fixed)
     async with httpx.AsyncClient(transport=httpx.MockTransport(b.respond)) as upstream:
@@ -736,7 +738,7 @@ async def test_proposal_normalization(backend):
         (dict(scope="household"), "splitMembers"),
         (dict(scope="household", splitMembers=["me", "乙"]), "splitMembers"),
         (dict(scope="household", shares={"me": 10, "甲": 90}), "shares"),
-        (dict(scope="household", shares={"me": 101, "甲": 0}), "shares"),
+        (dict(scope="household", shares={"me": 102, "甲": -1}), "shares"),
         (dict(idempotencyKey=" "), "idempotencyKey"),
     ],
 )
@@ -758,3 +760,29 @@ async def test_invalid_proposal(backend, change, field):
 )
 async def test_proposal_rpc_error(backend, error):
     assert (await proposal(backend, idempotencyKey=error))["error"] == error
+
+
+async def test_omitted_date_retry_across_taipei_midnight(backend):
+    await proposal(backend)
+    first = json.loads(backend.requests[-1].content)
+    backend.today = "2026-12-16"
+    await proposal(backend)
+    retry = json.loads(backend.requests[-1].content)
+    assert first["p_expense"]["ts"] != retry["p_expense"]["ts"]
+    assert first["p_input_hash"] == retry["p_input_hash"]
+    await proposal(backend, date=backend.today)
+    assert (
+        json.loads(backend.requests[-1].content)["p_input_hash"]
+        != retry["p_input_hash"]
+    )
+
+
+async def test_small_household_split(backend):
+    members = ["me", "甲"]
+    equal = await proposal(backend, scope="household", amount=1, splitMembers=members)
+    assert sorted(equal["expense"]["shares_json"].values()) == [0, 1]
+    args = dict(scope="household", amount=1, shares={"me": 1, "甲": 0})
+    implicit = await proposal(backend, **args)
+    explicit = await proposal(backend, **args, splitMembers=members)
+    assert implicit["expense"] == explicit["expense"]
+    assert explicit["expense"]["shares_json"] == {ME: 1, OTHER: 0}

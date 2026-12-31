@@ -2,7 +2,7 @@ begin;
 
 create function public.is_oauth_client_token() returns boolean
 language sql stable set search_path = public, pg_temp as $$
-  select nullif(btrim(coalesce(auth.jwt()->>'client_id', '')), '') is not null
+  select coalesce(auth.jwt(), '{}'::jsonb) ? 'client_id'
 $$;
 
 -- Restrictive policies compose with existing allowlist and owner policies.
@@ -448,8 +448,10 @@ create table public.expense_drafts (
   payer_email citext not null,
   scope text not null check (scope in ('personal','household')),
   shares_json jsonb not null,
-  category_id uuid not null references public.categories(id),
+  category_id uuid not null,
   original_payload jsonb not null,
+  request_fingerprint jsonb not null,
+  possible_duplicate boolean not null default false,
   reviewed_by_email citext,
   reviewed_at timestamptz,
   reject_reason text,
@@ -518,7 +520,7 @@ begin
   end if;
   if exists(select from jsonb_each(e.shares_json)
             where not coalesce(key=any(allowed),false) or jsonb_typeof(value)<>'number'
-               or value::numeric<=0 or value::numeric<>trunc(value::numeric)) then
+               or value::numeric<0 or value::numeric<>trunc(value::numeric)) then
     raise sqlstate 'PT422' using message='Invalid share';
   end if;
   select count(*),sum(value::numeric) into members,total from jsonb_each(e.shares_json);
@@ -540,13 +542,16 @@ create function public.create_expense_draft(
 declare
   caller uuid := auth.uid();
   email citext := public.current_email();
-  client text := btrim(auth.jwt()->>'client_id');
+  client text := nullif(btrim(coalesce(auth.jwt()->>'client_id', '')), '');
+  fingerprint jsonb;
   d public.expense_drafts;
   e public.expenses;
   duplicate_found boolean;
   next_midnight timestamptz;
 begin
-  if caller is null or email is null or not public.email_allowed() or not public.is_oauth_client_token() then
+  if caller is null or email is null or not public.email_allowed() or
+     jsonb_typeof(auth.jwt()->'client_id') is distinct from 'string' or
+     client is null or client !~ '[^[:space:]]' then
     raise insufficient_privilege using message='oauth_client_required';
   end if;
   if nullif(btrim(p_idempotency_key),'') is null or nullif(btrim(p_input_hash),'') is null then
@@ -554,15 +559,22 @@ begin
   end if;
   -- One lock across all clients of this user, before replay and both quotas.
   perform pg_advisory_xact_lock(hashtextextended(caller::text,155));
+  e := public.validate_draft_expense(p_expense);
+  -- Snapshot validated fields independently of subsequent review edits.
+  -- Only a server-day default may omit the date from the request identity.
+  fingerprint := jsonb_build_object(
+    'note',e.note,'amount',e.amount,'currency',e.currency,'payer_email',e.payer_email,
+    'scope',e.scope,'shares_json',e.shares_json,'category_id',e.category_id,
+    'date',case when p_original_payload ?| array['date','ts'] or
+      e.ts <> date_trunc('day',now(),'Asia/Taipei') then (e.ts at time zone 'Asia/Taipei')::date end);
   select * into d from public.expense_drafts
     where created_by=caller and source_client_id=client and idempotency_key=p_idempotency_key;
   if found then
-    if d.input_hash<>p_input_hash then
+    if d.input_hash<>p_input_hash or d.request_fingerprint<>fingerprint then
       raise sqlstate 'PT409' using message='idempotency_conflict';
     end if;
-    return to_jsonb(d) || jsonb_build_object('replayed',true,'possible_duplicate',false);
+    return to_jsonb(d) || jsonb_build_object('replayed',true);
   end if;
-  e := public.validate_draft_expense(p_expense);
   if (select count(*) from public.expense_drafts where created_by=caller and
       (created_at at time zone 'Asia/Taipei')::date=(now() at time zone 'Asia/Taipei')::date)>=50 then
     raise sqlstate 'PT429' using message='daily_draft_limit_exceeded';
@@ -575,19 +587,20 @@ begin
   next_midnight := ((e.ts at time zone 'Asia/Taipei')::date + 1)::timestamp at time zone 'Asia/Taipei';
   duplicate_found := exists(
     select from public.expense_drafts x where x.status='pending' and x.expires_at>now()
-      and (x.scope='household' or x.created_by_email=email)
+      and (x.scope='household' or (e.scope='personal' and x.created_by_email=email))
       and x.amount=e.amount and x.payer_email=e.payer_email and btrim(x.note)=e.note
       and x.ts>=e.ts and x.ts<next_midnight
   ) or exists(
-    select from public.expenses x where (x.scope='household' or x.payer_email=email)
+    select from public.expenses x where (x.scope='household' or (e.scope='personal' and x.payer_email=email))
       and x.amount=e.amount and x.payer_email=e.payer_email and btrim(x.note)=e.note
       and x.ts>=e.ts and x.ts<next_midnight
   );
   insert into public.expense_drafts(created_by,created_by_email,source_client_id,idempotency_key,
-    input_hash,note,amount,currency,ts,payer_email,scope,shares_json,category_id,original_payload)
+    input_hash,note,amount,currency,ts,payer_email,scope,shares_json,category_id,original_payload,
+    request_fingerprint,possible_duplicate)
   values(caller,email,client,p_idempotency_key,p_input_hash,e.note,e.amount,e.currency,e.ts,
-    e.payer_email,e.scope,e.shares_json,e.category_id,p_original_payload) returning * into d;
-  return to_jsonb(d) || jsonb_build_object('replayed',false,'possible_duplicate',duplicate_found);
+    e.payer_email,e.scope,e.shares_json,e.category_id,p_original_payload,fingerprint,duplicate_found) returning * into d;
+  return to_jsonb(d) || jsonb_build_object('replayed',false);
 end;
 $$;
 
@@ -625,6 +638,9 @@ begin
   e := public.validate_draft_expense(coalesce(p_expense,jsonb_build_object(
     'note',d.note,'amount',d.amount,'currency',d.currency,'ts',d.ts,'payer_email',d.payer_email,
     'scope',d.scope,'shares_json',d.shares_json,'category_id',d.category_id)));
+  if e.scope is distinct from d.scope then
+    raise sqlstate 'PT422' using message='Draft scope cannot change';
+  end if;
   insert into public.expenses(note,amount,currency,ts,payer_email,scope,shares_json,category_id,is_settled)
   values(e.note,e.amount,e.currency,e.ts,e.payer_email,e.scope,e.shares_json,e.category_id,e.is_settled)
   returning id into expense_id;

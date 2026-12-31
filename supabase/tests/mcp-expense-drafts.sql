@@ -21,6 +21,15 @@ begin
   raise exception 'Expected % from %',expected,statement;
 end $$;
 
+set local role anon;
+do $$ begin
+  perform set_config('request.jwt.claims','{}',true);
+  perform pg_temp.expect_error('select * from expense_drafts','42501');
+  perform pg_temp.expect_error($q$select create_expense_draft('k','h','{}','{}')$q$,'42501');
+  perform pg_temp.expect_error('select approve_expense_draft(gen_random_uuid())','42501');
+  perform pg_temp.expect_error('select reject_expense_draft(gen_random_uuid())','42501');
+end $$;
+reset role;
 set local role authenticated;
 do $$
 declare
@@ -66,6 +75,11 @@ declare
 begin
   perform set_config('request.jwt.claims',web::text,true);
   perform pg_temp.expect_error(format('select create_expense_draft(''p'',''hash'',%L,''{}'')',p),'42501');
+  assert not is_oauth_client_token();
+  foreach stmt in array array['insert into expense_drafts default values',
+    'update expense_drafts set status=''approved''','delete from expense_drafts'] loop
+    perform pg_temp.expect_error(stmt,'42501');
+  end loop;
   foreach stmt in array inserts loop execute stmt; end loop;
   perform set_config('request.jwt.claims',client::text,true);
   foreach stmt in array inserts loop perform pg_temp.expect_error(stmt,'42501'); end loop;
@@ -103,7 +117,7 @@ begin
     '{"payer_email":"b@example.test","shares_json":{"b@example.test":100}}',
     '{"scope":"household","is_settled":false}',
     '{"shares_json":{"a@example.test":99}}',
-    '{"scope":"household","is_settled":false,"shares_json":{"a@example.test":100,"b@example.test":0}}',
+    '{"scope":"household","is_settled":false,"shares_json":{"a@example.test":101,"b@example.test":-1}}',
     '{"scope":"household","is_settled":false,"shares_json":{"a@example.test":99,"x@example.test":1}}',
     jsonb_build_object('ts',midnight+interval '24 hours')
   ] loop
@@ -119,9 +133,32 @@ begin
   replay := create_expense_draft('p','hash',p,p);
   assert replay=first_row || '{"replayed":true}'::jsonb;
   perform pg_temp.expect_error(format('select create_expense_draft(''p'',''different'',%L,''{}'')',p),'PT409','idempotency_conflict');
+  perform pg_temp.expect_error(format('select create_expense_draft(''p'',''hash'',%L,%L)',
+    p||'{"note":"Changed"}'::jsonb,p),'PT409','idempotency_conflict');
+  perform pg_temp.expect_error(format('select create_expense_draft(''p'',''hash'',%L,%L)',
+    p||jsonb_build_object('ts',midnight-interval '24 hours'),p),'PT409','idempotency_conflict');
   shared := (create_expense_draft('h','hash',h,h)->>'id')::uuid;
   replay := create_expense_draft('second','hash',h,h);
   assert replay @> '{"possible_duplicate":true,"replayed":false}';
+  assert create_expense_draft('second','hash',h,h) @> '{"possible_duplicate":true,"replayed":true}';
+  foreach invalid in array array[client-'sub',web-'sub',web||'{"client_id":""}'::jsonb,
+    web||'{"client_id":"   "}'::jsonb,web||'{"client_id":null}'::jsonb,web||'{"client_id":42}'::jsonb] loop
+    perform set_config('request.jwt.claims',invalid::text,true);
+    perform pg_temp.expect_error(format('select create_expense_draft(''bad'',''h'',%L,%L)',p,p),'42501');
+    perform pg_temp.expect_error(format('select approve_expense_draft(%L)',shared),'42501','web_session_required');
+    perform pg_temp.expect_error(format('select reject_expense_draft(%L)',shared),'42501','web_session_required');
+    if invalid ? 'client_id' then
+      assert is_oauth_client_token();
+      foreach stmt in array inserts loop perform pg_temp.expect_error(stmt,'42501'); end loop;
+      foreach stmt in array writes loop
+        perform pg_temp.expect_error(stmt,'42501','oauth_client_write_forbidden');
+      end loop;
+    end if;
+  end loop;
+  perform set_config('request.jwt.claims',web::text,true);
+  perform pg_temp.expect_error(format('select approve_expense_draft(%L,%L)',personal,h),'PT422','Draft scope cannot change');
+  perform pg_temp.expect_error(format('select approve_expense_draft(%L,%L)',shared,p),'PT422','Draft scope cannot change');
+  perform set_config('request.jwt.claims',client::text,true);
   refused := (replay->>'id')::uuid;
   assert (select count(*) from expense_drafts)=3 and not exists(select from expenses);
   perform pg_temp.expect_error(format('select approve_expense_draft(%L)',shared),'42501');
@@ -156,6 +193,7 @@ begin
   reviewed := approve_expense_draft(shared);
   assert reviewed.approved_expense_id=posted and (select count(*) from expenses)=1;
   perform set_config('request.jwt.claims',client::text,true);
+  assert create_expense_draft('h','hash',h,h) @> '{"replayed":true,"note":"Edited"}';
   replay := create_expense_draft('posted','hash',p,p);
   assert replay @> '{"possible_duplicate":true}';
   perform set_config('request.jwt.claims',web::text,true);
@@ -173,6 +211,7 @@ declare
   p jsonb;
   expired uuid;
 begin
+  perform set_config('request.jwt.claims','{"sub":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email":"a@example.test"}',true);
   select id,original_payload into strict expired,p from expense_drafts where idempotency_key='posted';
   perform pg_temp.expect_error(format('select approve_expense_draft(%L)',expired),'P0001','draft_expired');
   perform pg_temp.expect_error(format('select reject_expense_draft(%L)',expired),'P0001','draft_expired');
@@ -190,6 +229,7 @@ do $$
 declare
   p jsonb;
 begin
+  perform set_config('request.jwt.claims','{"sub":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email":"a@example.test"}',true);
   select original_payload into strict p from expense_drafts where idempotency_key='posted';
   perform set_config('request.jwt.claims',(auth.jwt()||'{"client_id":"second"}'::jsonb)::text,true);
   for i in 1..50 loop
@@ -204,11 +244,60 @@ declare
   p jsonb;
   d expense_drafts;
 begin
+  perform set_config('request.jwt.claims','{"sub":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email":"a@example.test","client_id":"second"}',true);
   select * into strict d from expense_drafts where idempotency_key='daily1' and source_client_id='second';
   p := d.original_payload;
   perform pg_temp.expect_error(format('select create_expense_draft(''101'',''hash'',%L,''{}'')',p),'PT429','pending_draft_limit_exceeded');
   perform set_config('request.jwt.claims',(auth.jwt()-'client_id')::text,true);
   d := reject_expense_draft(d.id);
   assert d.reject_reason is null;
+end $$;
+-- Isolate duplicate visibility from the quota fixtures.
+do $$
+declare
+  a jsonb := '{"sub":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email":"a@example.test"}';
+  b jsonb := '{"sub":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","email":"b@example.test"}';
+  oauth jsonb := '{"client_id":"privacy"}';
+  cat uuid := gen_random_uuid();
+  p jsonb := jsonb_build_object('note','Private match','amount',1,'currency','TWD',
+    'ts',date_trunc('day',now(),'Asia/Taipei'),'payer_email','b@example.test','scope','personal',
+    'category_id',cat,'shares_json','{"b@example.test":1}'::jsonb);
+  h jsonb := p || '{"scope":"household","shares_json":{"a@example.test":1,"b@example.test":0}}'::jsonb;
+  private_id uuid;
+  result jsonb;
+  actor jsonb;
+  phase text;
+begin
+  perform set_config('request.jwt.claims',b::text,true);
+  insert into categories(id,name) values(cat,'Disposable category');
+  perform set_config('request.jwt.claims',(b||oauth)::text,true);
+  private_id := (create_expense_draft('private','h',p,p)->>'id')::uuid;
+  foreach phase in array array['pending','posted'] loop
+    foreach actor in array array[a,b] loop
+      perform set_config('request.jwt.claims',(actor||oauth)::text,true);
+      result := create_expense_draft(phase,'h',h,h);
+      assert result @> '{"possible_duplicate":false}';
+      perform set_config('request.jwt.claims',actor::text,true);
+      perform reject_expense_draft((result->>'id')::uuid);
+    end loop;
+    if phase='pending' then
+      perform approve_expense_draft(private_id);
+    end if;
+  end loop;
+  -- Only rejected household drafts reference this second category.
+  cat := gen_random_uuid();
+  insert into categories(id,name) values(cat,'Rejected only');
+  h := h || jsonb_build_object('category_id',cat);
+  perform set_config('request.jwt.claims',(b||oauth)::text,true);
+  result := create_expense_draft('discard','h',h,'{}');
+  assert result->'request_fingerprint'->'date' = 'null'::jsonb;
+  assert create_expense_draft('discard','h',h,'{}') @> '{"replayed":true}';
+  perform pg_temp.expect_error(format('select create_expense_draft(''discard'',''h'',%L,%L)',
+    h,jsonb_build_object('date',(now() at time zone 'Asia/Taipei')::date)),'PT409','idempotency_conflict');
+  perform set_config('request.jwt.claims',b::text,true);
+  perform reject_expense_draft((result->>'id')::uuid);
+  delete from categories where id=cat;
+  assert found;
+  assert exists(select from expense_drafts where category_id=cat and status='rejected');
 end $$;
 rollback;

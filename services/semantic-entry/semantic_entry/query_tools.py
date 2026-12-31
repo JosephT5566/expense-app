@@ -27,10 +27,11 @@ class Tool:
     output_schema: JSON
     required_permission: Permission
     handler: Callable[[SupabaseAdapter, JSON, JSON], Awaitable[JSON]]
+    report_field_issues: bool = False
 
     def validate(self, args: JSON) -> list[JSON]:
         validator = Draft202012Validator(self.input_schema)
-        if self.required_permission == Permission.DRAFTS_WRITE:
+        if self.report_field_issues:
             if not isinstance(args, dict):
                 return [{"field": "arguments", "code": "invalid"}]
             issues = [
@@ -190,6 +191,7 @@ TOOLS = {
             ),
             Permission.DRAFTS_WRITE,
             create_expense_draft,
+            report_field_issues=True,
         ),
         define(
             "search_expenses",

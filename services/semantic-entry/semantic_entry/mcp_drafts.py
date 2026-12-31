@@ -36,7 +36,11 @@ async def create_expense_draft(db: SupabaseAdapter, ctx: JSON, args: JSON) -> JS
     shares = {member(k, "shares"): v for k, v in args.get("shares", {}).items()}
     if len(shares) != len(args.get("shares", {})):
         issue("shares")
-    members = [member(k, "splitMembers") for k in args.get("splitMembers", shares)]
+    members = (
+        [member(k, "splitMembers") for k in args["splitMembers"]]
+        if "splitMembers" in args
+        else list(shares)
+    )
     if scope == "personal" and "splitMembers" not in args and "shares" not in args:
         members = [ctx["currentUserEmail"]]
     if len(set(members)) != len(members) or (
@@ -87,14 +91,10 @@ async def create_expense_draft(db: SupabaseAdapter, ctx: JSON, args: JSON) -> JS
     if issues:
         return {"untrusted": True, "ok": False, "issues": issues}
     expense = expense_from_draft(draft, ctx)
-    if min(expense["shares_json"].values()) <= 0:
-        return {
-            "untrusted": True,
-            "ok": False,
-            "issues": [{"field": "shares", "code": "invalid"}],
-        }
+    # Only the first execution resolves an omitted date for storage.
+    request = {**expense, "ts": expense["ts"] if "date" in args else None}
     canonical = json.dumps(
-        expense, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        request, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     )
     digest = hashlib.sha256(canonical.encode()).hexdigest()
     try:
