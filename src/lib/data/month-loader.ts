@@ -6,8 +6,8 @@ import { setExpenseCache } from '$lib/cache/monthlyExpense';
 import { fetchMonthSnapshot, readMonthFromCache } from '$lib/data/monthly-cache-first';
 import Logger from '$lib/utils/logger';
 
-// In-flight `ensureMonthLoaded` requests, keyed by store generation and month so a request
-// started before sign-out (`clearAll`) is never shared with the next session.
+// In-flight `ensureMonthLoaded` requests, keyed by generation, month and mutation version so a request
+// started before sign-out or approval cannot be reused afterwards.
 const pendingMonths = new Map<string, Promise<void>>();
 
 /**
@@ -16,7 +16,7 @@ const pendingMonths = new Map<string, Promise<void>>();
  * - Cache hit: its rows are merged into the store (never removing rows) and the month is
  *   marked loaded. A stale hit (older than ten minutes) also starts a background
  *   revalidation that applies the fresh server rows when it finishes, whichever page started
- *   it; only sign-out (a new store generation) discards it.
+ *   it; sign-out or draft approval can retire it.
  * - Cache miss, or a month marked as needing revalidation: the server rows are fetched first.
  *
  * Server rows replace the month in the store (rows absent from the server are removed), except
@@ -67,7 +67,7 @@ async function revalidateInBackground(token: MonthLoadToken) {
 	try {
 		await applyServerSnapshot(token, await fetchMonthSnapshot(token.monthKey));
 	} catch (error) {
-		if (expensesStore.storeGenerationVersion() === token.generation) {
+		if (expensesStore.isMonthLoadActive(token)) {
 			// Keep showing the cached rows, but fetch from the server on the next load.
 			expensesStore.markMonthNeedsRevalidation(token.monthKey);
 		}
@@ -82,7 +82,7 @@ export async function ensureMonthLoaded(monthKey: string): Promise<void> {
 	if (expensesStore.isMonthLoaded(monthKey)) {
 		return;
 	}
-	const key = `${expensesStore.storeGenerationVersion()}:${monthKey}`;
+	const key = `${expensesStore.storeGenerationVersion()}:${expensesStore.monthMutationVersion(monthKey)}:${monthKey}`;
 	const pending = pendingMonths.get(key);
 	if (pending) {
 		await pending;

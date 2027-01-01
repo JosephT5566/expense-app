@@ -47,6 +47,7 @@ export function isMonthLoaded(monthKey: string) {
 }
 
 export function markMonthLoaded(monthKey: string) {
+	monthsNeedingRevalidation.delete(monthKey);
 	loadedMonths.add(monthKey);
 }
 
@@ -81,6 +82,21 @@ export function beginMonthLoad(monthKey: string): MonthLoadToken {
 	return token;
 }
 
+// An approval changes the server without a local expense row to merge.
+// Retire older snapshots and make concurrent forced refreshes retry.
+export function invalidateMonthLoads(monthKey: string) {
+	monthMutations.set(monthKey, monthMutationVersion(monthKey) + 1);
+	for (const token of activeLoads) {
+		if (token.monthKey === monthKey) {
+			activeLoads.delete(token);
+		}
+	}
+	markMonthNeedsRevalidation(monthKey);
+}
+
+export function isMonthLoadActive(token: MonthLoadToken) {
+	return activeLoads.has(token) && token.generation === storeGeneration;
+}
 export function endMonthLoad(token: MonthLoadToken) {
 	activeLoads.delete(token);
 }
@@ -120,7 +136,7 @@ export function applyMonthSnapshot(
 	snapshot: MonthSnapshot,
 	mode: 'merge' | 'replace'
 ): ExpenseRow[] | null {
-	if (token.generation !== storeGeneration) {
+	if (!isMonthLoadActive(token)) {
 		return null;
 	}
 	const { monthKey, touched } = token;

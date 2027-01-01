@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { page } from '$app/state';
+	import DraftNotificationBell from '$lib/components/drafts/DraftNotificationBell.svelte';
 	import { base } from '$app/paths';
 	import * as sessionStore from '$lib/stores/session.store';
 	import { theme } from '$lib/stores/theme.store';
@@ -13,7 +15,7 @@
 </script>
 
 <header
-	class="flex items-center justify-between px-4 py-3 sticky top-0 z-20 backdrop-blur supports-[backdrop-filter]:bg-white/60"
+	class="flex items-center justify-between px-4 py-3 sticky top-0 z-20 has-[[aria-controls=draft-notifications]]:z-30 backdrop-blur supports-[backdrop-filter]:bg-white/60"
 >
 	<div class="flex items-center gap-2">
 		<img src="{base}/icon-192.png" class="w-8 h-8" alt="JoPie" width="32" height="32" />
@@ -23,6 +25,7 @@
 		<button class="text-sm opacity-70" onclick={cycleTheme} aria-label="Switch theme">
 			Theme
 		</button>
+		{#if $user && page.route.id === '/'}<DraftNotificationBell />{/if}
 		{#if $user?.photo_url}
 			<img src={$user.photo_url} alt="avatar" class="w-8 h-8 rounded-full object-cover" />
 		{:else if $user}

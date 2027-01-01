@@ -1,4 +1,5 @@
 <script lang="ts">
+	import DraftBadge from '$lib/components/drafts/DraftBadge.svelte';
 	import Icon from '@iconify/svelte/dist/OfflineIcon.svelte';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
@@ -135,7 +136,9 @@
 					draggable="false"
 				>
 					<Icon icon={it.icon} width={22} height={22} aria-hidden="true" />
-					<span>{it.label}</span>
+					<span>{it.label}</span>{#if it.key === 'setting'}<span
+							class="absolute top-0 right-1"><DraftBadge /></span
+						>{/if}
 				</a>
 			</li>
 		{/each}

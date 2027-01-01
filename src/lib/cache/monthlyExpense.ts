@@ -58,11 +58,10 @@ export async function clearAllExpensesCache() {
 
 export async function clearExpenseCacheForMonth(monthKey: MonthKey) {
 	const key = getExpenseCacheKey(monthKey);
-	await del(key);
-
 	const m = get(mem);
 	m.delete(monthKey);
 	mem.set(m);
+	await del(key);
 }
 
 // 同月 upsert

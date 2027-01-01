@@ -1,4 +1,8 @@
 <script lang="ts">
+	import {
+		loadPendingDrafts,
+		clearAll as clearAllExpenseDrafts
+	} from '$lib/stores/expense-drafts.store';
 	import { isConsentRoute, listenForExpenses } from '$lib/oauth/route';
 	import '../app.css';
 	import '$lib/icons/register';
@@ -12,7 +16,11 @@
 	import { resolve } from '$app/paths';
 	import type { AppUser } from '$lib/types/user';
 
-	import { setFromLoad as setSessionStore, user as currentUser } from '$lib/stores/session.store';
+	import {
+		accountIdentity,
+		setFromLoad as setSessionStore,
+		user as currentUser
+	} from '$lib/stores/session.store';
 	import { setFromLoad as setCategoriesStore } from '$lib/stores/categories.store';
 	import { setFromLoad as setAppSettingStore } from '$lib/stores/appSetting.store';
 	import {
@@ -46,6 +54,13 @@
 			(to?.route.id === '/' || to?.route.id === '/scheduled')
 		) {
 			void loadPendingScheduledExpenses({ force: true });
+		}
+		if (
+			type !== 'enter' &&
+			$currentUser?.email &&
+			['/', '/setting', '/drafts'].includes(to?.route.id ?? '')
+		) {
+			void loadPendingDrafts({ force: true });
 		}
 		if (type !== 'popstate') {
 			mainEl?.scrollTo({ top: 0 });
@@ -117,31 +132,35 @@
 				})
 			: null;
 
-		let activeEmail: string | undefined;
+		let activeIdentity: string | null = null;
 		let lastRefresh = 0;
 		function refreshOnReturn() {
 			if (
-				!activeEmail ||
+				!activeIdentity ||
 				document.visibilityState !== 'visible' ||
 				Date.now() - lastRefresh < 1000
 			) {
 				return;
 			}
 			lastRefresh = Date.now();
+			void loadPendingDrafts({ force: true });
 			void loadPendingScheduledExpenses({ force: true });
 		}
 		document.addEventListener('visibilitychange', refreshOnReturn);
 		window.addEventListener('focus', refreshOnReturn);
 
 		const unsubUser = currentUser.subscribe(($user) => {
-			if (!$user || activeEmail !== $user.email) {
-				if (!$user || activeEmail) {
+			const identity = accountIdentity($user);
+			if (!$user || activeIdentity !== identity) {
+				if (!$user || activeIdentity) {
+					clearAllExpenseDrafts();
 					clearAllScheduledExpenses();
 					void clearAllScheduledExpensesCache();
 				}
-				activeEmail = $user?.email;
+				activeIdentity = identity;
 				lastRefresh = Date.now();
-				if (activeEmail) {
+				if (activeIdentity) {
+					void loadPendingDrafts();
 					void loadPendingScheduledExpenses();
 				}
 			}

@@ -7,6 +7,7 @@
 	/* default theme (Sunset Clay) */
 	--c-primary: #d97d55;
 	--c-bg: #f4e9d7;
+	--c-error: #b42318;
 	--c-muted: #b8c4a9;
 	--c-accent: #6fa4af;
 	--c-text: #1f2937;
@@ -62,6 +63,7 @@ html[data-theme='sunset'] {
 html[data-theme='moss'] {
 	--c-primary: #6fa4af;
 	--c-bg: #0b1215;
+	--c-error: #ff9999;
 	--c-muted: #334e3b;
 	--c-accent: #b8c4a9;
 	--c-text: #e5e7eb;
@@ -143,4 +145,16 @@ body {
 	--color-border: var(--border);
 	--color-input: var(--input);
 	--color-ring: var(--ring);
+}
+
+.draft-badge {
+	color: var(--c-text);
+	background: var(--muted);
+	padding: 0.25rem 0.5rem;
+	border-radius: 0.5rem;
+	font-weight: 600;
+}
+.draft-highlight {
+	outline: 2px solid var(--c-text);
+	outline-offset: 2px;
 }

@@ -333,3 +333,56 @@ describe('month snapshots dedupe rows by id', () => {
 		expect(storeRow('oct-1')?.amount).toBe(123);
 	});
 });
+it.each([true, false])(
+	'retires pre-approval snapshots in memory and IndexedDB (old first=%s)',
+	async (oldFirst) => {
+		const month = '2026-10';
+		const old = deferred<PageResult<ExpenseRow>>();
+		const fresh = deferred<PageResult<ExpenseRow>>();
+		fetcher.listExpensesMonthly
+			.mockReturnValueOnce(old.promise)
+			.mockReturnValueOnce(fresh.promise);
+		const staleLoad = ensureMonthLoaded(month);
+		await settle();
+		const version = expensesStore.monthMutationVersion(month);
+		expensesStore.invalidateMonthLoads(month);
+		expect(expensesStore.monthMutationVersion(month)).toBeGreaterThan(version);
+		const refresh = ensureMonthLoaded(month);
+		const finishOld = async () => {
+			old.resolve(page([oct1]));
+			await staleLoad;
+		};
+		const finishFresh = async () => {
+			fresh.resolve(page([oct1, oct2]));
+			await withTimeout(refresh);
+		};
+		if (oldFirst) {
+			await finishOld();
+			await finishFresh();
+		} else {
+			await finishFresh();
+			await finishOld();
+		}
+		expect(storeIds(month)).toEqual(['oct-1', 'oct-2']);
+		expect(idb.set).toHaveBeenCalledTimes(1);
+		expect([...idb.data.values()]).toMatchObject([{ data: [oct1, oct2] }]);
+	}
+);
+
+it('ignores failure of a retired background request after a successful sync', async () => {
+	const month = '2026-10';
+	await seedStaleCache(month, [oct1]);
+	const old = deferred<PageResult<ExpenseRow>>();
+	fetcher.listExpensesMonthly
+		.mockReturnValueOnce(old.promise)
+		.mockResolvedValueOnce(page([oct1, oct2]));
+	await ensureMonthLoaded(month);
+	expect(fetcher.listExpensesMonthly).toHaveBeenCalledTimes(1);
+	expensesStore.invalidateMonthLoads(month);
+	await ensureMonthLoaded(month);
+	expect(expensesStore.isMonthLoaded(month)).toBe(true);
+	old.reject(new Error('late timeout'));
+	await settle();
+	expect(expensesStore.isMonthLoaded(month)).toBe(true);
+	expect(storeIds(month)).toEqual(['oct-1', 'oct-2']);
+});

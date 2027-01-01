@@ -37,7 +37,7 @@ describe('matchNavTab', () => {
 		expect(matchNavTab(routeId)).toEqual({ tab, current: 'page' });
 	});
 
-	it.each(['/settle', '/search', '/scheduled'])(
+	it.each(['/settle', '/search', '/drafts', '/scheduled'])(
 		'matches %s to the setting section',
 		(routeId) => {
 			expect(matchNavTab(routeId)).toEqual({ tab: 'setting', current: 'true' });
@@ -51,7 +51,7 @@ describe('matchNavTab', () => {
 		}
 	);
 
-	it.each(['/settle', '/search', '/scheduled', '/ai-entry/details'])(
+	it.each(['/settle', '/search', '/drafts', '/scheduled', '/ai-entry/details'])(
 		'does not select AI entry for non-tab route %s',
 		(routeId) => {
 			expect(matchNavTab(routeId)?.tab).not.toBe('ai-entry');
