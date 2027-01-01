@@ -7,6 +7,7 @@
 	/* default theme (Sunset Clay) */
 	--c-primary: #d97d55;
 	--c-bg: #f4e9d7;
+	--c-error: #b42318;
 	--c-muted: #b8c4a9;
 	--c-accent: #6fa4af;
 	--c-text: #1f2937;
@@ -62,6 +63,7 @@ html[data-theme='sunset'] {
 html[data-theme='moss'] {
 	--c-primary: #6fa4af;
 	--c-bg: #0b1215;
+	--c-error: #ff9999;
 	--c-muted: #334e3b;
 	--c-accent: #b8c4a9;
 	--c-text: #e5e7eb;

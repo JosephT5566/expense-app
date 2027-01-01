@@ -15,7 +15,7 @@
 </script>
 
 <header
-	class="flex items-center justify-between px-4 py-3 sticky top-0 z-20 backdrop-blur supports-[backdrop-filter]:bg-white/60"
+	class="flex items-center justify-between px-4 py-3 sticky top-0 z-20 has-[[aria-controls=draft-notifications]]:z-30 backdrop-blur supports-[backdrop-filter]:bg-white/60"
 >
 	<div class="flex items-center gap-2">
 		<img src="{base}/icon-192.png" class="w-8 h-8" alt="JoPie" width="32" height="32" />

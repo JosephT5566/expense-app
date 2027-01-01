@@ -32,15 +32,6 @@ export function source(
 		time(d.created_at)
 	);
 }
-export function equalShares(amount: number, selected: string[], allowed: string[]) {
-	const emails = selected.filter((email) => allowed.includes(email));
-	return Object.fromEntries(
-		emails.map((email, i) => [
-			email,
-			Math.floor(amount / emails.length) + Number(i < amount % emails.length)
-		])
-	);
-}
 export function editPayload(
 	input: Omit<ApproveDraftExpenseInput, 'currency' | 'ts'> & { day: string },
 	me: string,

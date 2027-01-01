@@ -342,19 +342,19 @@ it.each([true, false])(
 		fetcher.listExpensesMonthly
 			.mockReturnValueOnce(old.promise)
 			.mockReturnValueOnce(fresh.promise);
-		const staleLoad = loadMonthIntoStore(month);
+		const staleLoad = ensureMonthLoaded(month);
 		await settle();
 		const version = expensesStore.monthMutationVersion(month);
 		expensesStore.invalidateMonthLoads(month);
 		expect(expensesStore.monthMutationVersion(month)).toBeGreaterThan(version);
-		const refresh = loadMonthIntoStore(month);
+		const refresh = ensureMonthLoaded(month);
 		const finishOld = async () => {
 			old.resolve(page([oct1]));
 			await staleLoad;
 		};
 		const finishFresh = async () => {
 			fresh.resolve(page([oct1, oct2]));
-			await refresh;
+			await withTimeout(refresh);
 		};
 		if (oldFirst) {
 			await finishOld();
@@ -368,3 +368,21 @@ it.each([true, false])(
 		expect([...idb.data.values()]).toMatchObject([{ data: [oct1, oct2] }]);
 	}
 );
+
+it('ignores failure of a retired background request after a successful sync', async () => {
+	const month = '2026-10';
+	await seedStaleCache(month, [oct1]);
+	const old = deferred<PageResult<ExpenseRow>>();
+	fetcher.listExpensesMonthly
+		.mockReturnValueOnce(old.promise)
+		.mockResolvedValueOnce(page([oct1, oct2]));
+	await ensureMonthLoaded(month);
+	expect(fetcher.listExpensesMonthly).toHaveBeenCalledTimes(1);
+	expensesStore.invalidateMonthLoads(month);
+	await ensureMonthLoaded(month);
+	expect(expensesStore.isMonthLoaded(month)).toBe(true);
+	old.reject(new Error('late timeout'));
+	await settle();
+	expect(expensesStore.isMonthLoaded(month)).toBe(true);
+	expect(storeIds(month)).toEqual(['oct-1', 'oct-2']);
+});

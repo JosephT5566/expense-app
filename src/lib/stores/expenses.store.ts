@@ -94,6 +94,9 @@ export function invalidateMonthLoads(monthKey: string) {
 	markMonthNeedsRevalidation(monthKey);
 }
 
+export function isMonthLoadActive(token: MonthLoadToken) {
+	return activeLoads.has(token) && token.generation === storeGeneration;
+}
 export function endMonthLoad(token: MonthLoadToken) {
 	activeLoads.delete(token);
 }
@@ -133,7 +136,7 @@ export function applyMonthSnapshot(
 	snapshot: MonthSnapshot,
 	mode: 'merge' | 'replace'
 ): ExpenseRow[] | null {
-	if (!activeLoads.has(token) || token.generation !== storeGeneration) {
+	if (!isMonthLoadActive(token)) {
 		return null;
 	}
 	const { monthKey, touched } = token;

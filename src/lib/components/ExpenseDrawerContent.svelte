@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { splitShares } from '$lib/utils/splitShares';
+	import type { ApproveDraftExpenseInput } from '$lib/types/expense-draft';
 	import { untrack } from 'svelte';
 	import type { Draft, DraftField } from '@jopie/semantic-entry-contract';
 	import DraftFieldChip from './semantic-entry/DraftFieldChip.svelte';
@@ -46,9 +48,15 @@
 		onSubmitExpense,
 		onSubmitFinish,
 		aiDraft,
+		onReview,
+		reviewDisabled = false,
 		onApplyDraft
 	}: {
 		aiDraft?: Draft;
+		onReview?: (
+			fields: Omit<ApproveDraftExpenseInput, 'currency' | 'ts' | 'scope'> & { day: string }
+		) => void;
+		reviewDisabled?: boolean;
 		onApplyDraft?: (draft: Draft) => void;
 		expenseId?: string;
 		editMode?: boolean;
@@ -64,6 +72,10 @@
 		onSubmitFinish?: () => void;
 	} = $props();
 
+	const reviewShares = untrack(() => (onReview ? initialExpense?.shares_json : undefined));
+	const removedMembers = $derived(
+		Object.keys(reviewShares ?? {}).filter((email) => !$allowedUsers.includes(email))
+	);
 	const initialDraft = untrack(() => aiDraft);
 	let expenseData = $state(
 		untrack(
@@ -106,6 +118,9 @@
 	const foreignCurrency = $derived(!!aiDraft && aiDraft.currency.value !== 'TWD');
 	let draftMembers = $state<string[]>(
 		untrack(() => {
+			if (reviewShares) {
+				return $allowedUsers.filter((email) => Object.hasOwn(reviewShares, email));
+			}
 			const members = [...new Set(initialDraft?.splitMemberEmails.value ?? [])];
 			return members.length >= 2 && members.every((email) => $allowedUsers.includes(email))
 				? members
@@ -127,6 +142,12 @@
 
 	const equalDraftShares = $derived.by(() => {
 		const amount = Number(expenseData.amount) || 0;
+		if (onReview) {
+			return splitShares(
+				amount,
+				$allowedUsers.filter((email) => draftMembers.includes(email))
+			);
+		}
 		const count = draftMembers.length;
 		return Object.fromEntries(
 			[...draftMembers]
@@ -138,7 +159,13 @@
 		);
 	});
 	let customDraftShares = $state<Record<string, number> | null>(
-		initialDraft?.shares ? { ...initialDraft.shares } : null
+		reviewShares
+			? untrack(() =>
+					Object.fromEntries(draftMembers.map((email) => [email, reviewShares[email]]))
+				)
+			: initialDraft?.shares
+				? { ...initialDraft.shares }
+				: null
 	);
 	const draftShares = $derived(customDraftShares ?? equalDraftShares);
 	const draftSharesTotal = $derived(
@@ -247,7 +274,7 @@
 
 	// 新增：當 scope/成員變動時初始化 shares 的 key（不覆蓋已填值）
 	$effect(() => {
-		if (expenseData.scope === 'household' && $allowedUsers.length > 0) {
+		if (!onReview && expenseData.scope === 'household' && $allowedUsers.length > 0) {
 			for (const email of $allowedUsers) {
 				if (!(email in shares)) {
 					shares[email] = 0;
@@ -298,16 +325,7 @@
 	}
 
 	function splitSharesEqually() {
-		const users = $allowedUsers;
-		const amount = Number(expenseData.amount);
-		if (users.length === 0 || !Number.isFinite(amount) || amount <= 0) {
-			return;
-		}
-
-		const equalShare = Math.floor(amount / users.length);
-		users.forEach((email, index) => {
-			shares[email] = index === 0 ? amount - equalShare * (users.length - 1) : equalShare;
-		});
+		Object.assign(shares, splitShares(Number(expenseData.amount), $allowedUsers));
 	}
 
 	function validateForm() {
@@ -359,6 +377,19 @@
 
 	async function handleSubmit(e: Event) {
 		e.preventDefault(); // prevent page reload
+		if (onReview) {
+			if (!reviewDisabled) {
+				onReview({
+					note: expenseData.note,
+					amount: Number(expenseData.amount),
+					day: selectedDate,
+					category_id: expenseData.category_id ?? '',
+					payer_email: expenseData.payer_email ?? '',
+					shares_json: { ...draftShares }
+				});
+			}
+			return;
+		}
 		if (aiDraft) {
 			applyDraft();
 			return;
@@ -587,7 +618,7 @@
 
 	<fieldset class="grid gap-2">
 		<legend class="text-sm font-semibold">範圍</legend>
-		<RadioGroup.Root bind:value={expenseData.scope}>
+		<RadioGroup.Root disabled={!!onReview} bind:value={expenseData.scope}>
 			<div class="flex gap-2">
 				<Label
 					for="scope-personal"
@@ -616,7 +647,12 @@
 			<div class="grid gap-4 mt-2">
 				<div class="grid gap-2">
 					<Label>付款人</Label>
-					{#if aiDraft}
+					{#if onReview && expenseData.payer_email && !$allowedUsers.includes(expenseData.payer_email)}<p
+							class="text-[var(--c-error)]"
+						>
+							付款人 {expenseData.payer_email} 已移除，請重新選擇。
+						</p>{/if}
+					{#if aiDraft || onReview}
 						<RadioGroup.Root
 							bind:value={expenseData.payer_email}
 							aria-label="草稿付款人"
@@ -651,11 +687,14 @@
 					{/if}
 				</div>
 
-				{#if aiDraft}
+				{#if aiDraft || onReview}
 					<fieldset class="rounded-lg border px-4 pb-2" aria-label="草稿分帳">
 						<legend class="text-sm font-semibold">分帳</legend>
 						<div class="mb-3 space-y-2">
 							<p class="text-xs text-muted-foreground">選擇分攤成員，至少兩位。</p>
+							{#if removedMembers.length}<p class="text-[var(--c-error)]">
+									已移除的分攤成員：{removedMembers.join('、')}
+								</p>{/if}
 							{#each $allowedUsers as email, memberIndex (email)}
 								<RadioGroup.Root
 									aria-label={`${getDraftMemberLabel(email)}是否分攤`}
@@ -709,7 +748,11 @@
 						{/each}
 						<p
 							class="text-right text-xs"
-							class:text-destructive={draftSharesTotal !== Number(expenseData.amount)}
+							style:color={onReview && draftSharesTotal !== Number(expenseData.amount)
+								? 'var(--c-error)'
+								: undefined}
+							class:text-destructive={!onReview &&
+								draftSharesTotal !== Number(expenseData.amount)}
 						>
 							合計：{draftSharesTotal} / 金額：{expenseData.amount}
 						</p>
@@ -718,6 +761,7 @@
 								type="button"
 								variant="outline"
 								size="xs"
+								disabled={!!onReview && !(Number(expenseData.amount) > 0)}
 								onclick={() => {
 									customDraftShares = null;
 								}}>平分</Button
@@ -797,7 +841,8 @@
 	<Button
 		type="submit"
 		class="w-full"
-		disabled={(!aiDraft && disableSubmitUntilChanged && !isUpdated) ||
+		disabled={reviewDisabled ||
+			(!aiDraft && disableSubmitUntilChanged && !isUpdated) ||
 			$submitIsLoading ||
 			$submitIsDone}
 	>

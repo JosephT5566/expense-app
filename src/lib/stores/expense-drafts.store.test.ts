@@ -206,3 +206,13 @@ it('compares instants, unordered shares and trimmed rejection reasons on replay'
 	expect(await store.rejectDraft('a', ' 舊 ')).toBe('');
 	expect(await store.rejectDraft('a', '新')).toContain('保留原拒絕原因');
 });
+it('compares direct and batch approvals with the original card and identifies the draft', async () => {
+	const original = { ...row, ...edit };
+	api.fetchPendingExpenseDrafts.mockResolvedValue([original]);
+	api.approveExpenseDraft.mockResolvedValue({ ...original, status: 'approved', amount: 15 });
+	await store.loadPendingDrafts();
+	expect(await store.approveDraft('a')).toContain('茶：此草稿已由其他操作或成員審核');
+	expect((await store.batchApproveDrafts(['a'])).notices[0]).toContain(
+		'茶：此草稿已由其他操作或成員審核'
+	);
+});

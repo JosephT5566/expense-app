@@ -118,7 +118,9 @@ function replayNotice(
 	if (
 		row.status === 'approved' &&
 		expense &&
-		(row.note !== expense.note ||
+		(row.scope !== expense.scope ||
+			row.currency !== expense.currency ||
+			row.note !== expense.note ||
 			row.amount !== expense.amount ||
 			Date.parse(row.ts) !== Date.parse(expense.ts) ||
 			row.category_id !== expense.category_id ||
@@ -126,7 +128,7 @@ function replayNotice(
 			Object.keys(row.shares_json).length !== Object.keys(expense.shares_json).length ||
 			Object.entries(expense.shares_json).some(([email, n]) => row.shares_json[email] !== n))
 	) {
-		return prefix + '已保留原入帳內容，本次修改未套用。';
+		return prefix + '已保留原入帳內容，入帳內容與本次審核不同。';
 	}
 	return '';
 }
@@ -138,7 +140,7 @@ async function review(
 	reason?: string | null
 ) {
 	const notices: string[] = [];
-	const deadlines = new Map(get(pendingDrafts).map((d) => [d.id, Date.parse(d.expires_at)]));
+	const originals = new Map(get(pendingDrafts).map((d) => [d.id, d]));
 	const session = generation;
 	const succeeded: string[] = [];
 	const failed: { id: string; message: string }[] = [];
@@ -148,7 +150,8 @@ async function review(
 			break;
 		}
 		try {
-			if ((deadlines.get(id) ?? Infinity) <= Date.now()) {
+			const original = originals.get(id);
+			if (original && Date.parse(original.expires_at) <= Date.now()) {
 				failed.push({ id, message: '草稿已過期，無法審核。' });
 				continue;
 			}
@@ -156,9 +159,9 @@ async function review(
 			if (session !== generation) {
 				break;
 			}
-			const notice = replayNotice(row, expense, reason);
+			const notice = replayNotice(row, expense ?? original, reason);
 			if (notice) {
-				notices.push(notice);
+				notices.push((original?.note ?? row.note ?? id) + '：' + notice);
 			}
 			succeeded.push(id);
 			if (row.status === 'approved') {

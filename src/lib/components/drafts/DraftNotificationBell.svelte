@@ -33,10 +33,21 @@
 		}
 	}}
 />
-<div bind:this={root} class="md:relative">
+<div
+	role="group"
+	onfocusout={(event) => {
+		if (!root.contains(event.relatedTarget as Node | null)) {
+			open = false;
+		}
+	}}
+	bind:this={root}
+	class="md:relative"
+>
 	<button
 		bind:this={trigger}
-		aria-label="通知"
+		type="button"
+		aria-controls={open ? 'draft-notifications' : undefined}
+		aria-label={$pendingCount ? '通知，' + $pendingCount + ' 筆草稿待審核' : '通知'}
 		aria-expanded={open}
 		class="relative grid size-9 place-items-center"
 		onclick={() => {
@@ -52,17 +63,20 @@
 	</button>
 	{#if open}
 		<section
+			id="draft-notifications"
 			aria-label="草稿通知"
 			class="absolute top-full right-3 mt-1 w-[min(23rem,calc(100vw-1.5rem))] max-h-[75dvh] overflow-auto rounded-2xl border bg-[var(--c-card)] shadow-xl md:right-0"
 		>
 			<header class="flex items-center gap-3 p-4">
 				<strong>通知</strong><span class="text-sm opacity-75"
 					>{$pendingCount} 筆草稿待審核</span
-				><button aria-label="關閉通知" class="ml-auto p-1" onclick={close}
+				><button type="button" aria-label="關閉通知" class="ml-auto p-1" onclick={close}
 					><Icon icon="ph:x-duotone" width={20} /></button
 				>
 			</header>
-			{#if $pendingError}<p role="alert" class="px-4 text-red-600">{$pendingError}</p>{/if}
+			{#if $pendingError}<p role="alert" class="px-4 text-[var(--c-error)]">
+					{$pendingError}
+				</p>{/if}
 			{#each $pendingDrafts.slice(0, 3) as d (d.id)}
 				<a
 					href={resolve(`/drafts?highlight=${encodeURIComponent(d.id)}`)}
@@ -76,12 +90,16 @@
 					/>
 					<div class="min-w-0 flex-1">
 						<div class="flex justify-between gap-2 font-medium">
-							<span class="truncate">{d.note}</span>{money(d.amount)}
+							<span class="truncate">{d.note}</span><span
+								class="shrink-0 whitespace-nowrap tabular-nums"
+								>{money(d.amount)}</span
+							>
 						</div>
 						<p class="mt-1 text-xs opacity-75 [overflow-wrap:anywhere]">
 							{source(d, $allowedUserInfo, true)}
 						</p>
-						{#if d.possible_duplicate}<span class="text-xs draft-badge">可能重複</span
+						{#if d.possible_duplicate}<span
+								class="mt-1 inline-block text-xs draft-badge">可能重複</span
 							>{/if}
 					</div>
 				</a>

@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { SvelteSet } from 'svelte/reactivity';
 	import { page } from '$app/state';
 	import { resolve } from '$app/paths';
 	import { onMount } from 'svelte';
@@ -51,7 +50,9 @@
 	);
 	const targets = $derived(dialog?.id ? liveTargets($pendingDrafts, [dialog.id]) : ids);
 	let generation = 0;
-	const handled = new SvelteSet<string>();
+	// Scroll bookkeeping must not retrigger the highlight effect.
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity
+	const handled = new Set<string>();
 	onMount(() => {
 		let previous: string | null = null;
 		const unsubscribe = user.subscribe((account) => {
@@ -90,6 +91,12 @@
 			);
 		}
 	});
+	$effect(() => {
+		if (history || !$pendingCount) {
+			selecting = false;
+			selected = [];
+		}
+	});
 	function toggle() {
 		selecting = !selecting;
 		selected = [];
@@ -111,8 +118,13 @@
 				...notices,
 				...failed.map((f) => (notes.get(f.id) ?? f.id) + '：' + f.message)
 			].join('\n');
-			selected = failed.map((f) => f.id);
-			selecting = failed.length > 0;
+			selected = history
+				? []
+				: liveTargets(
+						$pendingDrafts,
+						failed.map((f) => f.id)
+					);
+			selecting = selected.length > 0;
 		} finally {
 			if (session === generation) {
 				busy = false;
@@ -151,7 +163,10 @@
 		busy = true;
 		message = '';
 		try {
-			await approveDraft(id);
+			const notice = await approveDraft(id);
+			if (session === generation) {
+				message = notice;
+			}
 		} catch (e) {
 			if (session === generation) {
 				message = (e as Error).message;
@@ -164,7 +179,7 @@
 	}
 </script>
 
-<section class="space-y-4 [overflow-wrap:anywhere]">
+<section class:pb-20={selecting && !history} class="md:pb-0 space-y-4 [overflow-wrap:anywhere]">
 	<div class="flex items-center justify-between">
 		<h2 class="text-xl font-bold">草稿收件夾</h2>
 		{#if !history && $pendingCount}<Button variant="outline" disabled={busy} onclick={toggle}
@@ -186,8 +201,8 @@
 			>已處理</a
 		>
 	</nav>
-	{#if listError}<p role="alert" class="text-red-600">{listError}</p>{/if}
-	{#if $syncError}<p role="alert">{$syncError}</p>{/if}
+	{#if listError}<p role="alert" class="text-[var(--c-error)]">{listError}</p>{/if}
+	{#if $syncError}<p role="alert" class="text-[var(--c-error)]">{$syncError}</p>{/if}
 	{#if message}<p role="status" class="card whitespace-pre-line p-3 text-sm">{message}</p>{/if}
 	{#if selecting && !history && $pendingCount}
 		<Button
@@ -215,7 +230,9 @@
 				<Icon icon={$categoryIconMap[d.category_id] ?? 'ph:tag-duotone'} width={24} />
 				{$expenseOptions.find((c) => c.value === d.category_id)?.label ?? '未知分類'}
 				<span class="rounded bg-muted px-2 py-0.5 text-xs"
-					>{d.scope === 'household' ? 'H' : 'P'}</span
+					><span aria-hidden="true">{d.scope === 'household' ? 'H' : 'P'}</span><span
+						class="sr-only">{d.scope === 'household' ? '家庭支出' : '個人支出'}</span
+					></span
 				>
 				{#if history}<strong class="draft-badge"
 						>{d.status === 'approved' ? '已通過' : '已拒絕'}</strong
@@ -272,7 +289,7 @@
 	{/each}
 	{#if selecting && !history && $pendingCount}
 		<div
-			class="sticky bottom-[var(--nav-height)] grid grid-cols-2 gap-2 rounded-xl bg-[var(--c-card)] p-3 shadow-lg"
+			class="fixed inset-x-4 bottom-[var(--nav-height)] z-10 border border-[var(--c-text)] md:sticky md:bottom-0 grid grid-cols-2 gap-2 rounded-xl bg-[var(--c-card)] p-3 shadow-lg"
 		>
 			<Button disabled={busy || !ids.length} onclick={() => batch(ids)}
 				>批次通過 ({ids.length})</Button
