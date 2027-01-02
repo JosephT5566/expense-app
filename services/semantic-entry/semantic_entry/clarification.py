@@ -16,7 +16,8 @@ from .enrich import (
     _resolved_payer,
     infer_unit_amount,
 )
-from .normalize import equal_shares, resolve_member, split_shares
+from .entry_defaults import resolve_member
+from .normalize import equal_shares, split_shares
 from .same_split import historical_shares
 
 QUESTIONS = {

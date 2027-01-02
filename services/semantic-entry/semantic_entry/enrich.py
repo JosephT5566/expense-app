@@ -7,7 +7,8 @@ from copy import deepcopy
 from typing import Any
 
 from .date_parse import conversation_date_text, parse_expense_date
-from .normalize import MAX_EXPENSE_AMOUNT, resolve_member, safe_integer
+from .entry_defaults import resolve_member
+from .normalize import MAX_EXPENSE_AMOUNT, safe_integer
 
 JSON = dict[str, Any]
 

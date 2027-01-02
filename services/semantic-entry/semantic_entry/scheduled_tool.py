@@ -10,10 +10,10 @@ from typing import Any
 
 from .contracts import JSON, safe_integer, trim
 from .enrich import apply_amount_basis
+from .entry_defaults import resolve_member
 from .errors import SemanticError
 from .normalize import (
     MAX_EXPENSE_AMOUNT,
-    resolve_member,
     split_shares,
     valid_date,
     validate_split_fields,
