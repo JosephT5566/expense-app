@@ -9,7 +9,7 @@ import mcp.types as types
 import pytest
 from jsonschema import Draft202012Validator
 
-from semantic_entry import mcp_auth, mcp_endpoint, tracing
+from semantic_entry import mcp_auth, mcp_context, mcp_endpoint, tracing
 from semantic_entry.errors import SemanticError
 from semantic_entry.mcp_endpoint import PRM, VERSION
 from semantic_entry.query_tools import TOOLS
@@ -971,6 +971,24 @@ async def test_member_candidates(backend, monkeypatch, field, code):
     data = await backend.tool("get_household_context")
     assert data["current_user"] == "member-0"
     assert [m["name"] for m in data["members"]] == ["member-0", "member-1"]
+
+
+async def test_repeated_member_candidates(backend, monkeypatch):
+    options = Mock(wraps=mcp_context.entity_options)
+    monkeypatch.setattr(mcp_context, "entity_options", options)
+    shares = {f"unknown-{i}": 1 for i in range(101)}
+    result = await proposal(
+        backend, scope="household", splitMembers=["unknown"] * 101, shares=shares
+    )
+    issues = [i for i in result["issues"] if i["code"] == "unknown_member"]
+    for field in ("splitMembers", "shares"):
+        assert sum(i["field"] == field for i in issues) == 101
+    for issue in issues:
+        assert issue["candidates"] == [{"name": "乙"}, {"name": "甲"}]
+        assert issue["hint"]
+        assert "candidatesTruncated" not in issue
+    options.assert_called_once()
+    assert all(r.method == "GET" for r in backend.requests)
 
 
 @pytest.mark.parametrize(

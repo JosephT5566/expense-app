@@ -40,10 +40,7 @@ async def get_household_context(db: SupabaseAdapter, ctx: JSON, args: JSON) -> J
 
 
 def add_clarification_candidates(issues: list[JSON], ctx: JSON) -> None:
-    labels = member_labels(ctx)
-    members = [{"id": m["id"], "name": labels[m["email"]]} for m in ctx["members"]]
-    categories = public_categories(ctx)
-    safe = {"members": members, "categories": categories}
+    candidates: dict[str, list[JSON]] = {}
     questions = {
         "payer": "payerId",
         "splitMembers": "splitMemberIds",
@@ -53,7 +50,7 @@ def add_clarification_candidates(issues: list[JSON], ctx: JSON) -> None:
         field, code = issue["field"], issue["code"]
         if field == "category" and code == "invalid":
             question = "categoryId"
-            items = categories
+            key = "categories"
             hint = "同名分類請使用 id。"
         elif field in questions and (
             code in ("unknown_member", "ambiguous_member")
@@ -64,17 +61,26 @@ def add_clarification_candidates(issues: list[JSON], ctx: JSON) -> None:
             )
         ):
             question = questions[field]
-            items = members
+            key = "members"
             hint = "請詢問使用者，不要自行猜測。"
         else:
             continue
-        # Chat labels can be truncated or disambiguated. Return reusable values by ID.
-        by_id = {item["id"]: item for item in items}
-        selected = [by_id[o["id"]] for o in entity_options(question, safe)]
-        issue["candidates"] = (
-            selected if field == "category" else [{"name": m["name"]} for m in selected]
-        )
-        if len(items) > MAX_OPTIONS:
+        if key not in candidates:
+            if key == "members":
+                labels = member_labels(ctx)
+                items = [{"id": m["id"], "name": labels[m["email"]]} for m in ctx[key]]
+            else:
+                items = public_categories(ctx)
+            # Chat labels can be truncated or disambiguated. Return reusable values by ID.
+            by_id = {item["id"]: item for item in items}
+            selected = [by_id[o["id"]] for o in entity_options(question, {key: items})]
+            candidates[key] = (
+                selected
+                if key == "categories"
+                else [{"name": m["name"]} for m in selected]
+            )
+        issue["candidates"] = candidates[key]
+        if len(ctx[key]) > MAX_OPTIONS:
             issue["candidatesTruncated"] = True
             hint += "請呼叫 get_household_context 取得完整清單。"
         issue["hint"] = QUESTIONS[question] + hint
