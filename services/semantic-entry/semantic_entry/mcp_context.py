@@ -40,7 +40,7 @@ async def get_household_context(db: SupabaseAdapter, ctx: JSON, args: JSON) -> J
 
 
 def add_clarification_candidates(issues: list[JSON], ctx: JSON) -> None:
-    candidates: dict[str, list[JSON]] = {}
+    attached: set[str] = set()
     questions = {
         "payer": "payerId",
         "splitMembers": "splitMemberIds",
@@ -65,7 +65,9 @@ def add_clarification_candidates(issues: list[JSON], ctx: JSON) -> None:
             hint = "請詢問使用者，不要自行猜測。"
         else:
             continue
-        if key not in candidates:
+        truncated = len(ctx[key]) > MAX_OPTIONS
+        if key not in attached:
+            attached.add(key)
             if key == "members":
                 labels = member_labels(ctx)
                 items = [{"id": m["id"], "name": labels[m["email"]]} for m in ctx[key]]
@@ -74,13 +76,13 @@ def add_clarification_candidates(issues: list[JSON], ctx: JSON) -> None:
             # Chat labels can be truncated or disambiguated. Return reusable values by ID.
             by_id = {item["id"]: item for item in items}
             selected = [by_id[o["id"]] for o in entity_options(question, {key: items})]
-            candidates[key] = (
+            issue["candidates"] = (
                 selected
                 if key == "categories"
                 else [{"name": m["name"]} for m in selected]
             )
-        issue["candidates"] = candidates[key]
-        if len(ctx[key]) > MAX_OPTIONS:
-            issue["candidatesTruncated"] = True
+            if truncated:
+                issue["candidatesTruncated"] = True
+        if truncated:
             hint += "請呼叫 get_household_context 取得完整清單。"
         issue["hint"] = QUESTIONS[question] + hint

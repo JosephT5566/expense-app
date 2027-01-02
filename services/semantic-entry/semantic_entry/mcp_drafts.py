@@ -20,9 +20,26 @@ from .normalize import MAX_EXPENSE_AMOUNT, split_shares
 from .scheduled_tool import _resolve_category_id
 from .supabase import SupabaseAdapter
 
+MAX_SPLIT_MEMBERS = 50
+
+
+def split_limit_issues(args: JSON) -> list[JSON]:
+    return [
+        {
+            "field": field,
+            "code": "invalid",
+            "hint": f"此欄位最多可指定 {MAX_SPLIT_MEMBERS} 位成員。",
+        }
+        for field in ("splitMembers", "shares")
+        if isinstance(value := args.get(field), (list, dict))
+        and len(value) > MAX_SPLIT_MEMBERS
+    ]
+
 
 async def create_expense_draft(db: SupabaseAdapter, ctx: JSON, args: JSON) -> JSON:
-    issues: list[JSON] = []
+    issues = split_limit_issues(args)
+    if issues:
+        return {"untrusted": True, "ok": False, "issues": issues}
 
     def issue(field: str, code: str = "invalid") -> None:
         issues.append({"field": field, "code": code})
