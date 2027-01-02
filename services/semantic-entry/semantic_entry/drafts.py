@@ -18,11 +18,17 @@ from .contracts import (
     safe_integer,
     trim,
 )
+from .entry_defaults import (
+    DEFAULT_CURRENCY,
+    default_payer_email,
+    default_scope,
+    default_split_members,
+    resolve_member,
+)
 from .errors import SemanticError
 from .normalize import (
     MAX_EXPENSE_AMOUNT,
     equal_shares,
-    resolve_member,
     split_shares,
     valid_date,
     validate_split_fields,
@@ -212,7 +218,7 @@ def normalize_draft(
         invalid("note")
     currency = d["currency"]["value"]
     if currency is None:
-        default("currency", "TWD")
+        default("currency", DEFAULT_CURRENCY)
     elif isinstance(currency, str) and re.fullmatch(r"[A-Za-z]{3}", currency):
         d["currency"]["value"] = currency.upper()
     else:
@@ -235,7 +241,7 @@ def normalize_draft(
         text = raw.get("originalAmountText") or str(amount)
         d["originalAmount"] = {
             "text": trim(text)[:200] or str(amount),
-            "currency": currency or "TWD",
+            "currency": currency or DEFAULT_CURRENCY,
         }
     elif client and "originalAmount" in raw:
         d["originalAmount"] = deepcopy(raw["originalAmount"])
@@ -255,12 +261,12 @@ def normalize_draft(
     ] not in {c["id"] for c in ctx["categories"]}:
         invalid("categoryId")
     if d["scope"]["value"] is None:
-        default("scope", "personal")
+        default("scope", default_scope(d["scope"]["value"]))
     elif d["scope"]["value"] not in ("personal", "household"):
         invalid("scope")
     extra_issues: list[JSON] = []
     if d["payerEmail"]["value"] is None:
-        default("payerEmail", ctx["currentUserEmail"])
+        default("payerEmail", default_payer_email(ctx))
     else:
         payer, code = resolve_member(d["payerEmail"]["value"], ctx)
         if code:
@@ -272,9 +278,9 @@ def normalize_draft(
     split = d["splitMemberEmails"]["value"]
     if d["scope"]["value"] == "personal":
         if split is None:
-            default("splitMemberEmails", [ctx["currentUserEmail"]])
+            default("splitMemberEmails", default_split_members("personal", ctx))
         else:
-            d["splitMemberEmails"]["value"] = [ctx["currentUserEmail"]]
+            d["splitMemberEmails"]["value"] = default_split_members("personal", ctx)
     elif split is not None:
         resolved = []
         if not isinstance(split, list):

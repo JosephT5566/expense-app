@@ -11,9 +11,10 @@ import httpx
 from .contracts import JSON, safe_integer
 from .date_parse import DATE_UNCERTAIN, parse_expense_date, strip_date_tokens
 from .enrich import UNIT_PRICE
+from .entry_defaults import resolve_member
 from .errors import SemanticError
 from .gateway import resolve_gateway
-from .normalize import MAX_EXPENSE_AMOUNT, resolve_member
+from .normalize import MAX_EXPENSE_AMOUNT
 from .tracing import observe
 
 Mode = Literal["off", "shadow", "on"]

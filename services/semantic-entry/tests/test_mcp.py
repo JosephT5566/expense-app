@@ -242,7 +242,7 @@ async def test_protocol(backend, monkeypatch):
     assert (await b.rpc(headers={"MCP-Protocol-Version": "old"})).status_code == 400
     assert (await b.rpc("initialize", {"protocolVersion": "old"})).status_code == 400
     tools = (await b.rpc()).json()["result"]["tools"]
-    assert len(tools) == 6
+    assert len(tools) == 7
     for tool in tools:
         assert (
             "note" in tool["description"]
@@ -493,7 +493,7 @@ async def test_sdk_client(backend):
             read_timeout_seconds=3,
         ) as client:
             assert client.protocol_version == VERSION
-            assert len((await client.list_tools()).tools) == 6
+            assert len((await client.list_tools()).tools) == 7
             result = await client.call_tool("search_expenses", {})
             assert result.structured_content["untrusted"]
 
@@ -669,7 +669,7 @@ async def test_proposal_permissions(backend, monkeypatch):
     monkeypatch.setattr(
         mcp_auth, "granted_permissions", lambda claims: frozenset({"expenses:read"})
     )
-    assert len((await backend.rpc()).json()["result"]["tools"]) == 5
+    assert len((await backend.rpc()).json()["result"]["tools"]) == 6
     assert (await proposal(backend))["error"] == "forbidden"
     assert all(r.method == "GET" for r in backend.requests)
 
@@ -849,3 +849,193 @@ async def test_malformed_draft_rpc_result(result):
             "persist_uncertain",
             True,
         )
+
+
+async def test_household_context_permissions(backend, monkeypatch):
+    name = "get_household_context"
+    tools = (await backend.rpc()).json()["result"]["tools"]
+    tool = next(t for t in tools if t["name"] == name)
+    assert tool["annotations"]["readOnlyHint"] is True
+    assert tool["inputSchema"] == {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": False,
+    }
+    params = {"name": name, "arguments": {"user": "other"}}
+    result = (await backend.rpc("tools/call", params)).json()["result"]
+    assert result["structuredContent"]["error"] == "invalid_arguments"
+    backend.allowed = []
+    assert (await backend.rpc("tools/call", {"name": name})).status_code == 403
+    backend.allowed = [ME]
+    monkeypatch.setattr(
+        mcp_auth, "granted_permissions", lambda claims: frozenset({"drafts:write"})
+    )
+    assert name not in [
+        t["name"] for t in (await backend.rpc()).json()["result"]["tools"]
+    ]
+    result = (await backend.rpc("tools/call", {"name": name})).json()["result"]
+    assert result["structuredContent"]["error"] == "forbidden"
+
+
+async def test_household_context_round_trip(backend):
+    data = await backend.tool("get_household_context")
+    assert data == dict(
+        untrusted=True,
+        current_user="乙",
+        members=[dict(name="乙", is_me=True), dict(name="甲", is_me=False)],
+        categories=[dict(id="food", name="餐飲")],
+        defaults=dict(
+            currency="TWD",
+            scope="personal",
+            payer="me",
+            date=backend.today,
+            timezone="Asia/Taipei",
+            split_method="equal",
+            personal_split="current_user",
+            household_split="required",
+            household_min_members=2,
+        ),
+    )
+    assert sorted(r.url.path for r in backend.requests) == [
+        "/auth/v1/user",
+        "/rest/v1/app_settings",
+        "/rest/v1/categories",
+    ]
+    assert all(r.method == "GET" for r in backend.requests)
+    backend.observe.assert_not_called()
+    backend.allowed.append("c@test.invalid")
+    fresh = await backend.tool("get_household_context")
+    assert "@" not in str(fresh)
+    names = [m["name"] for m in fresh["members"]]
+    assert names == ["乙", "甲", "member-2"]
+    category = data["categories"][0]
+    await backend.tool("search_expenses", category=category["name"])
+    partial = await proposal(
+        backend,
+        scope="household",
+        category=category["id"],
+        payer=names[1],
+        splitMembers=names[1:],
+        shares={names[1]: 40, names[2]: 61},
+    )
+    assert partial["expense"]["shares"] == {"甲": 40, "member-2": 61}
+    assert partial["expense"]["payer"] == "甲"
+    full = await proposal(
+        backend, scope="household", category=category["name"], splitMembers=names
+    )
+    assert full["expense"]["shares"] == {"甲": 35, "乙": 33, "member-2": 33}
+
+
+def test_draft_descriptions():
+    fields = TOOLS["create_expense_draft"].input_schema["properties"]
+    assert all(field["description"] for field in fields.values())
+    assert {k: v["default"] for k, v in fields.items() if "default" in v} == dict(
+        currency="TWD", scope="personal", payer="me"
+    )
+    search = TOOLS["search_expenses"]
+    assert (
+        search.input_schema["properties"]["payer"]["description"] == "成員顯示名稱或 me"
+    )
+    for name, tool in TOOLS.items():
+        if name == "create_expense_draft":
+            continue
+        assert "description" not in json.dumps(tool.output_schema)
+        assert all(
+            "description" not in v
+            for k, v in tool.input_schema["properties"].items()
+            if k != "payer"
+        )
+
+
+@pytest.mark.parametrize("field", ["payer", "splitMembers", "shares"])
+@pytest.mark.parametrize("code", ["unknown_member", "ambiguous_member"])
+async def test_member_candidates(backend, monkeypatch, field, code):
+    original = SupabaseAdapter.load_context
+
+    async def duplicate(self, user):
+        ctx = await original(self, user)
+        for m in ctx["members"]:
+            m["name"] = "Twin"
+        return ctx
+
+    monkeypatch.setattr(SupabaseAdapter, "load_context", duplicate)
+    key = "Twin" if code == "ambiguous_member" else "private@test.invalid"
+    value = {"payer": key, "splitMembers": [key], "shares": {key: 101}}[field]
+    result = await proposal(backend, scope="household", **{field: value})
+    issue = result["issues"][0]
+    assert (issue["field"], issue["code"]) == (field, code)
+    assert issue["hint"] and key not in issue["hint"]
+    assert issue["candidates"] == [{"name": "member-0"}, {"name": "member-1"}]
+    assert "candidatesTruncated" not in issue
+    assert all(r.method == "GET" for r in backend.requests)
+    data = await backend.tool("get_household_context")
+    assert data["current_user"] == "member-0"
+    assert [m["name"] for m in data["members"]] == ["member-0", "member-1"]
+
+
+@pytest.mark.parametrize(
+    "change,code",
+    [
+        ({}, "missing"),
+        ({"splitMembers": []}, "invalid"),
+        ({"shares": {}}, "invalid"),
+        ({"splitMembers": ["me"]}, "invalid"),
+        ({"splitMembers": ["me", "乙"]}, "invalid"),
+    ],
+)
+async def test_split_candidates(backend, change, code):
+    result = await proposal(backend, scope="household", **change)
+    issue = next(i for i in result["issues"] if i["field"] == "splitMembers")
+    assert issue["code"] == code and issue["hint"]
+    assert issue["candidates"] == [{"name": "乙"}, {"name": "甲"}]
+    assert all(r.method == "GET" for r in backend.requests)
+
+
+@pytest.mark.parametrize("field", ["splitMembers", "shares"])
+async def test_null_split_schema(backend, field):
+    result = await proposal(backend, scope="household", **{field: None})
+    assert result["issues"] == [dict(field=field, code="invalid")]
+    assert all(r.method == "GET" for r in backend.requests)
+
+
+async def test_context_candidates_complete_labels(backend, monkeypatch):
+    original = SupabaseAdapter.load_context
+    categories = []
+
+    async def changed(self, user):
+        ctx = await original(self, user)
+        ctx["categories"] = categories
+        for i, m in enumerate(ctx["members"]):
+            m["name"] = ["", "name@test.invalid"][i] if i < 2 else "長" * 65 + str(i)
+        return ctx
+
+    monkeypatch.setattr(SupabaseAdapter, "load_context", changed)
+    assert (await backend.tool("get_household_context"))["categories"] == []
+    assert (await proposal(backend))["issues"] == [
+        dict(field="category", code="configuration")
+    ]
+    backend.allowed.extend(f"{i}@test.invalid" for i in range(99))
+    categories.extend(dict(id=str(i), name="餐" * 70) for i in range(101))
+    data = await backend.tool("get_household_context")
+    assert data["categories"] == categories
+    assert len(data["members"]) == 101
+    assert [m["name"] for m in data["members"][:3]] == [
+        "member-0",
+        "member-1",
+        "長" * 65 + "2",
+    ]
+    assert "@" not in str(data)
+    for category in ("unknown", categories[0]["name"]):
+        result = await proposal(backend, category=category, payer="unknown")
+        cat, payer = result["issues"]
+        assert (cat["field"], cat["code"]) == ("category", "invalid")
+        assert cat["candidates"] == categories[:100]
+        assert payer["candidates"] == [
+            dict(name=m["name"]) for m in data["members"][:100]
+        ]
+        for issue in (cat, payer):
+            assert (
+                issue["candidatesTruncated"]
+                and "get_household_context" in issue["hint"]
+            )
+    assert all(r.method == "GET" for r in backend.requests)

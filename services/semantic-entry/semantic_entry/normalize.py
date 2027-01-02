@@ -4,6 +4,8 @@ from fractions import Fraction
 from typing import Any
 
 from .contracts import JSON, exact_keys, object_, safe_integer, trim
+from .entry_defaults import DEFAULT_CURRENCY, default_scope
+from .entry_defaults import resolve_member as resolve_member
 
 # Existing expenses.amount is numeric(12,2); semantic entry accepts whole TWD.
 MAX_EXPENSE_AMOUNT = 9_999_999_999
@@ -156,11 +158,7 @@ def normalize_extraction(raw: Any, ctx: JSON, *, for_draft: bool = False) -> JSO
         if r["payerId"] is None
         else member(r["payerId"], "payerId")
     )
-    scope = (
-        r["scope"]
-        if r["scope"] is not None
-        else ("household" if r["hasSharedIntent"] else "personal")
-    )
+    scope = default_scope(r["scope"], shared_intent=r["hasSharedIntent"])
     if r["unsupportedReason"] in ("unequal_split", "custom_split") or any(
         r.get(k) is not None for k in ("splitDifference", "splitRatio")
     ):
@@ -279,7 +277,7 @@ def normalize_extraction(raw: Any, ctx: JSON, *, for_draft: bool = False) -> JSO
     expense = {
         "note": trim(r["note"]),
         "amount": int(r["amount"]),
-        "currency": "TWD",
+        "currency": DEFAULT_CURRENCY,
         "ts": ts.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
         "payer_email": payer["email"],
         "scope": scope,
@@ -295,33 +293,6 @@ def normalize_extraction(raw: Any, ctx: JSON, *, for_draft: bool = False) -> JSO
             "candidateExpense": expense,
         }
     return {"status": "valid", "expense": expense}
-
-
-def resolve_member(identifier: object, ctx: JSON) -> tuple[JSON | None, str | None]:
-    """Resolve only exact trusted identifiers; never infer relationships or fuzzy names."""
-    if not isinstance(identifier, str):
-        return None, "unknown_member"
-    if identifier == "__ambiguous__":
-        return None, "ambiguous_member"
-    query = identifier.casefold()
-    if identifier == "我":
-        query = ctx["currentUserEmail"].casefold()
-    found = [
-        m
-        for m in ctx["members"]
-        if query in {m[k].casefold() for k in ("id", "email", "name")}
-    ]
-    if len(found) != 1:
-        return None, "ambiguous_member" if found else "unknown_member"
-    if (
-        sum(
-            m["email"].casefold() == found[0]["email"].casefold()
-            for m in ctx["members"]
-        )
-        != 1
-    ):
-        return None, "ambiguous_member"
-    return found[0], None
 
 
 def split_shares(

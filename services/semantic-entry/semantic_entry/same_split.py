@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Any
 
 from .contracts import JSON, safe_integer
+from .entry_defaults import resolve_member
 from .history_tool import (
     HISTORY_TRIGGER,
     explicit_history_split,
@@ -13,7 +14,7 @@ from .history_tool import (
     references_history,
     sanitize_rows,
 )
-from .normalize import equal_shares, resolve_member, split_shares
+from .normalize import equal_shares, split_shares
 
 
 def history_applies(items: list[JSON], request: JSON, queries: int) -> bool:

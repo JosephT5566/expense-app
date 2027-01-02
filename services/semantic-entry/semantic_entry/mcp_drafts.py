@@ -6,9 +6,17 @@ import re
 
 from .contracts import JSON, safe_integer, trim
 from .drafts import draft_issues, expense_from_draft, normalize_draft
+from .entry_defaults import (
+    DEFAULT_CURRENCY,
+    DEFAULT_SCOPE,
+    default_date,
+    default_split_members,
+    resolve_member,
+)
 from .errors import SemanticError
 from .expense_queries import member_labels
-from .normalize import MAX_EXPENSE_AMOUNT, resolve_member, split_shares
+from .mcp_context import add_clarification_candidates
+from .normalize import MAX_EXPENSE_AMOUNT, split_shares
 from .scheduled_tool import _resolve_category_id
 from .supabase import SupabaseAdapter
 
@@ -20,7 +28,7 @@ async def create_expense_draft(db: SupabaseAdapter, ctx: JSON, args: JSON) -> JS
         issues.append({"field": field, "code": code})
 
     def member(key: str, field: str) -> str:
-        found, code = resolve_member("我" if key == "me" else key, ctx)
+        found, code = resolve_member(key, ctx, allow_me=True)
         if not found:
             issue(field, code or "unknown_member")
             return ""
@@ -37,7 +45,7 @@ async def create_expense_draft(db: SupabaseAdapter, ctx: JSON, args: JSON) -> JS
 
     if not trim(args["note"]):
         issue("note")
-    if not re.fullmatch(r"[A-Za-z]{3}", args.get("currency", "TWD")):
+    if not re.fullmatch(r"[A-Za-z]{3}", args.get("currency", DEFAULT_CURRENCY)):
         issue("currency")
     if not args["idempotencyKey"].strip():
         issue("idempotencyKey")
@@ -47,7 +55,7 @@ async def create_expense_draft(db: SupabaseAdapter, ctx: JSON, args: JSON) -> JS
     if code:
         issue("category", code)
     payer = member(args.get("payer", "me"), "payer")
-    scope = args.get("scope", "personal")
+    scope = args.get("scope", DEFAULT_SCOPE)
     shares = {member(k, "shares"): v for k, v in args.get("shares", {}).items()}
     if len(shares) != len(args.get("shares", {})):
         issue("shares")
@@ -56,20 +64,22 @@ async def create_expense_draft(db: SupabaseAdapter, ctx: JSON, args: JSON) -> JS
         if "splitMembers" in args
         else list(shares)
     )
-    if scope == "personal" and "splitMembers" not in args and "shares" not in args:
-        members = [ctx["currentUserEmail"]]
+    split_omitted = "splitMembers" not in args and "shares" not in args
+    if split_omitted:
+        members = default_split_members(scope, ctx) or []
     if len(set(members)) != len(members) or (
         scope == "personal" and members != [ctx["currentUserEmail"]]
     ):
         issue("splitMembers")
     if issues:
+        add_clarification_candidates(issues, {**ctx, "scope": scope})
         return {"untrusted": True, "ok": False, "issues": issues}
 
     values = dict(
         note=args["note"],
         amount=args["amount"],
-        currency=args.get("currency", "TWD"),
-        date=args.get("date", ctx["today"]),
+        currency=args.get("currency", DEFAULT_CURRENCY),
+        date=args.get("date", default_date(ctx)),
         categoryId=category,
         payerEmail=payer,
         scope=scope,
@@ -95,6 +105,15 @@ async def create_expense_draft(db: SupabaseAdapter, ctx: JSON, args: JSON) -> JS
             draft["shares"] = custom
     for item in draft_issues(draft, ctx, commit=True):
         field = str(item["field"])
+        # The draft validator sees [] for both omitted and explicitly empty lists.
+        if (
+            field == "splitMemberEmails"
+            and scope == "household"
+            and split_omitted
+            and item["code"] == "invalid"
+        ):
+            issue("splitMembers", "missing")
+            continue
         issue(
             {
                 "payerEmail": "payer",
@@ -104,6 +123,7 @@ async def create_expense_draft(db: SupabaseAdapter, ctx: JSON, args: JSON) -> JS
             item["code"],
         )
     if issues:
+        add_clarification_candidates(issues, {**ctx, "scope": scope})
         return {"untrusted": True, "ok": False, "issues": issues}
     expense = expense_from_draft(draft, ctx)
     # Only the first execution resolves an omitted date for storage.
